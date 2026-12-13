@@ -120,6 +120,15 @@ enum Command {
         #[arg(long)]
         finalize: bool,
     },
+    /// Check the IMPORTS graph for cycles; exits 1 on cycles, quarantined files, or errors.
+    GraphCheck {
+        /// Output format.
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
+        /// Check for import cycles (the default and only check).
+        #[arg(long)]
+        cycles: bool,
+    },
     /// Ingest a Scry repository digest JSON file to populate co-change edges.
     IngestScry {
         /// Path to the Scry repo digest JSON file.
@@ -150,7 +159,8 @@ fn main() -> Result<ExitCode> {
     let format = match &cli.command {
         Command::Find { format, .. }
         | Command::Deps { format, .. }
-        | Command::Read { format, .. } => *format,
+        | Command::Read { format, .. }
+        | Command::GraphCheck { format, .. } => *format,
         _ => Format::Json,
     };
     let (tool, mut args) = match cli.command {
@@ -199,6 +209,11 @@ fn main() -> Result<ExitCode> {
                 json!({"claims":items,"action":action,"finalize":finalize}),
             )
         }
+        Command::GraphCheck { format: _, cycles } => {
+            // Default to cycle checking when invoked as `leyline graph-check` or `leyline graph-check --cycles`.
+            let _ = cycles;
+            ("graph-check", json!({"cycles": true}))
+        }
         Command::IngestScry { file } => (
             "ingest-scry",
             json!({"data":serde_json::from_reader::<_,Value>(fs::File::open(file)?)?}),
@@ -213,6 +228,8 @@ fn main() -> Result<ExitCode> {
     println!("{text}");
     Ok(if tool == "claim-check" && result["status"] != "ok" {
         ExitCode::from(5)
+    } else if tool == "graph-check" && result["ok"] != true {
+        ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     })
@@ -222,7 +239,8 @@ fn tools(verify_only: bool) -> Value {
     let spec = |name: &str, desc: &str, mut props: Value, mut required: Vec<&str>| {
         props["task_id"] = string.clone();
         if name != "claim_check" {
-            props["format"] = json!({"type":"string","enum":["marain","marain-v03","json"],"default":"marain"});
+            props["format"] =
+                json!({"type":"string","enum":["marain","marain-v03","json"],"default":"marain"});
         }
         required.push("task_id");
         json!({"name":format!("leyline_{name}"),"description":desc,"annotations":{"readOnlyHint":verify_only||name!="claim_check"},"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})

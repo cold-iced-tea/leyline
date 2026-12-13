@@ -99,11 +99,15 @@ Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and 
 ## Verification
 
 ```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked
+cargo test --locked -j 4 -- --test-threads=4
+cargo clippy --locked --all-targets -j 4 -- -D warnings
+cargo build --locked -j 4
+target/debug/leyline --root . graph-check --cycles --format marain
 python3 scripts/parity.py ../scry ../summonr
+python3 scripts/tier1_oracle.py --marain-dir ../marain --parity-target ../scry --parity-target ../summonr
 (cd ../summonr && cargo test --locked -p summonr-core --lib core::petition_tests)
 ```
+
+`graph-check --cycles` resolves Rust and Python `IMPORTS` edges in the working tree and exits `1` on any directed module cycle (`ok: false`, `cycles: [...]`) or `0` when acyclic. `scripts/tier1_oracle.py` runs the fail-closed Tier 1 deterministic oracles (`marain` 10,000-case seeded round-trip + grammar, `leyline` contract matrix + parity) and emits a `leyline-tier1-oracle/1` JSON receipt.
 
 The parity script copies indexed sources to temporary directories, adds a caller and target, deletes and restores the target, and compares all nodes, identifier slots and edges including metadata against a clean build. It also checks WAL, foreign keys and FTS consistency. It excludes imported co-change data from both sides.

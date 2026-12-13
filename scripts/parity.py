@@ -1,16 +1,30 @@
 """Compare clean and incremental graphs in disposable copies of indexed sources."""
+import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 
-bin_path = Path(__file__).resolve().parents[1] / 'target/debug/leyline'
+repo_root = Path(__file__).resolve().parents[1]
 
 
-def check(project):
+def resolve_bin(explicit_bin: Path | None = None) -> Path:
+    if explicit_bin is not None:
+        return explicit_bin.resolve()
+    target_dir_env = os.environ.get('CARGO_TARGET_DIR', '').strip()
+    if target_dir_env:
+        target_dir = Path(target_dir_env)
+        if not target_dir.is_absolute():
+            target_dir = repo_root / target_dir
+    else:
+        target_dir = repo_root / 'target'
+    return target_dir / 'debug/leyline'
+
+
+def check(project: Path, bin_path: Path):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         root = work / 'repo'
@@ -55,5 +69,23 @@ def check(project):
         print(project.name, 'baseline', original, 'edited', live['nodes'], live['edges'], 'matched', flush=True)
 
 
-for arg in sys.argv[1:]:
-    check(Path(arg).resolve())
+def main():
+    parser = argparse.ArgumentParser(
+        description='Compare clean and incremental graphs in disposable copies of indexed sources.'
+    )
+    parser.add_argument(
+        '--bin',
+        dest='bin_path',
+        type=Path,
+        default=None,
+        help='Optional explicit path to leyline binary (otherwise respects CARGO_TARGET_DIR).',
+    )
+    parser.add_argument('projects', nargs='*', type=Path)
+    args = parser.parse_args()
+    bin_path = resolve_bin(args.bin_path)
+    for project in args.projects:
+        check(project.resolve(), bin_path)
+
+
+if __name__ == '__main__':
+    main()
