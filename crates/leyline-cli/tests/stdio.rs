@@ -177,7 +177,13 @@ fn marain_stdio_and_cli() {
         text(&read)
     );
     // Track D3: every MCP marain/marain-v03 response must decode cleanly via marain::decode
-    for wire in [text(&fold), text(&full), text(&deps), text(&deps_v03), text(&read)] {
+    for wire in [
+        text(&fold),
+        text(&full),
+        text(&deps),
+        text(&deps_v03),
+        text(&read),
+    ] {
         leyline_core::marain_codec::decode(&wire)
             .unwrap_or_else(|e| panic!("marain::decode failed: {e}\nwire:\n{wire}"));
     }
@@ -453,7 +459,13 @@ fn d3_cli_marain_stdout_roundtrips_through_marain_decode() {
             vec!["find", "alpha", "--detail", "fold", "--format", format],
             vec!["find", "alpha", "--detail", "full", "--format", format],
             vec!["find", "nonexistent_xyz", "--format", format],
-            vec!["read", "lib.rs:alpha", "--include-imports", "--format", format],
+            vec![
+                "read",
+                "lib.rs:alpha",
+                "--include-imports",
+                "--format",
+                format,
+            ],
             vec!["deps", "lib.rs:alpha", "--format", format],
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
@@ -478,4 +490,255 @@ fn d3_cli_marain_stdout_roundtrips_through_marain_decode() {
             );
         }
     }
+}
+
+#[test]
+fn graph_check_cli_exit_codes_and_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.py"), "import b\ndef f(): return b.g()\n").unwrap();
+    std::fs::write(dir.path().join("b.py"), "def g(): return 1\n").unwrap();
+
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+        cmd.arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(dir.path().join("db"));
+        cmd
+    };
+
+    // Acyclic fixture exits 0 in both JSON and Marain formats.
+    let ok_json = cli().args(["graph-check", "--cycles"]).output().unwrap();
+    assert_eq!(ok_json.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&ok_json.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["cycles"], json!([]));
+
+    let ok_marain = cli()
+        .args(["graph-check", "--cycles", "--format", "marain"])
+        .output()
+        .unwrap();
+    assert_eq!(ok_marain.status.code(), Some(0));
+    let ok_text = String::from_utf8(ok_marain.stdout).unwrap();
+    assert!(ok_text.starts_with("@ok task=cli "), "{ok_text}");
+    assert!(
+        ok_text.contains("@graph_check ok=true cycles=0"),
+        "{ok_text}"
+    );
+
+    // Introducing a Python circular import fails closed with exit 1.
+    std::fs::write(dir.path().join("b.py"), "import a\ndef g(): return a.f()\n").unwrap();
+    let fail_json = cli().args(["graph-check", "--cycles"]).output().unwrap();
+    assert_eq!(fail_json.status.code(), Some(1));
+    let fv: Value = serde_json::from_slice(&fail_json.stdout).unwrap();
+    assert_eq!(fv["ok"], false);
+    assert_eq!(fv["cycles"][0]["nodes"], json!(["a.py", "b.py", "a.py"]));
+
+    let fail_marain = cli()
+        .args(["graph-check", "--cycles", "--format", "marain"])
+        .output()
+        .unwrap();
+    assert_eq!(fail_marain.status.code(), Some(1));
+    let fail_text = String::from_utf8(fail_marain.stdout).unwrap();
+    assert!(
+        fail_text.contains("@graph_check ok=false cycles=1")
+            && fail_text.contains("@cycle [python] a.py -> b.py -> a.py"),
+        "{fail_text}"
+    );
+
+    // A syntax-error (quarantined) file fails closed with exit 1, ok=false, and quarantined_files.
+    std::fs::write(dir.path().join("b.py"), "def g(): return 1\n").unwrap();
+    std::fs::write(dir.path().join("broken.py"), "def nope(:\n    pass\n").unwrap();
+    let q_json = cli().args(["graph-check", "--cycles"]).output().unwrap();
+    assert_eq!(q_json.status.code(), Some(1));
+    let qv: Value = serde_json::from_slice(&q_json.stdout).unwrap();
+    assert_eq!(qv["ok"], false, "{qv}");
+    assert_eq!(qv["quarantined_files"], json!(["broken.py"]), "{qv}");
+
+    let q_marain = cli()
+        .args(["graph-check", "--cycles", "--format", "marain"])
+        .output()
+        .unwrap();
+    assert_eq!(q_marain.status.code(), Some(1));
+    let q_text = String::from_utf8(q_marain.stdout).unwrap();
+    assert!(
+        q_text.contains("@graph_check ok=false") && q_text.contains("@quarantined_file broken.py"),
+        "{q_text}"
+    );
+}
+
+#[test]
+fn tier1_oracle_runner_fails_closed() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let script = repo_root.join("scripts/tier1_oracle.py");
+    assert!(script.is_file(), "missing {}", script.display());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_marain = tmp.path().join("does-not-exist-marain");
+
+    // 1. Missing marain repo fails closed with non-zero exit and ok=false receipt.
+    let out = Command::new("python3")
+        .arg(&script)
+        .arg("--marain-dir")
+        .arg(&missing_marain)
+        .arg("--leyline-dir")
+        .arg(repo_root)
+        .arg("--parity-target")
+        .arg(repo_root)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when marain dir is missing"
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["format"], "leyline-tier1-oracle/1");
+    assert_eq!(receipt["ok"], false);
+    assert_eq!(receipt["oracles"]["marain_roundtrip"]["ok"], false);
+
+    // 2. Tampered / weakened marain roundtrip oracle (lowered case count) fails closed
+    //    specifically on `unexpected roundtrip spec` (with valid preflight & parity target).
+    let fake_leyline = tmp.path().join("fake-leyline");
+    std::fs::create_dir_all(fake_leyline.join("scripts")).unwrap();
+    std::fs::create_dir_all(fake_leyline.join("crates/leyline-core/tests")).unwrap();
+    std::fs::write(
+        fake_leyline.join("Cargo.toml"),
+        "[package]\nname = \"fake-leyline\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(fake_leyline.join("scripts/parity.py"), "").unwrap();
+    std::fs::write(
+        fake_leyline.join("crates/leyline-core/tests/contract.rs"),
+        "",
+    )
+    .unwrap();
+
+    let fake_marain = tmp.path().join("fake-marain");
+    std::fs::create_dir_all(fake_marain.join("tests")).unwrap();
+    std::fs::write(
+        fake_marain.join("Cargo.toml"),
+        "[package]\nname = \"fake-marain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_marain.join("tests/roundtrip.rs"),
+        "fn seeded_10000_case_generative_roundtrip() { let _ = Rng::new(0x0213_CAFE_BABE_1337); for case in 0..10 {} }\n",
+    )
+    .unwrap();
+    std::fs::write(fake_marain.join("tests/grammar.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let out_tampered = Command::new("python3")
+        .arg(&script)
+        .arg("--marain-dir")
+        .arg(&fake_marain)
+        .arg("--leyline-dir")
+        .arg(&fake_leyline)
+        .arg("--parity-target")
+        .arg(&fake_leyline)
+        .output()
+        .unwrap();
+    assert!(
+        !out_tampered.status.success(),
+        "expected non-zero exit when roundtrip spec is weakened"
+    );
+    let receipt2: Value = serde_json::from_slice(&out_tampered.stdout).unwrap();
+    assert_eq!(receipt2["ok"], false, "{receipt2}");
+    let rt_err = receipt2["oracles"]["marain_roundtrip"]["error"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        rt_err.contains("unexpected roundtrip spec"),
+        "expected unexpected roundtrip spec error, got: {receipt2}"
+    );
+
+    // 2b. Comment-spoofed and decoy-function-spoofed roundtrip specs are also rejected.
+    for spoofed in [
+        "// Rng::new(0x0213_CAFE_BABE_1337) for case in 0..10_000\nfn seeded_10000_case_generative_roundtrip() { let _ = Rng::new(0x0213_CAFE_BABE_1337); for case in 0..1 {} }\n",
+        "fn decoy() { let _ = Rng::new(0x0213_CAFE_BABE_1337); for case in 0..10_000 {} }\nfn seeded_10000_case_generative_roundtrip() {}\n",
+    ] {
+        std::fs::write(fake_marain.join("tests/roundtrip.rs"), spoofed).unwrap();
+        let out_spoof = Command::new("python3")
+            .arg(&script)
+            .arg("--marain-dir")
+            .arg(&fake_marain)
+            .arg("--leyline-dir")
+            .arg(&fake_leyline)
+            .arg("--parity-target")
+            .arg(&fake_leyline)
+            .output()
+            .unwrap();
+        assert!(!out_spoof.status.success());
+        let r: Value = serde_json::from_slice(&out_spoof.stdout).unwrap();
+        let err = r["oracles"]["marain_roundtrip"]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            err.contains("unexpected roundtrip spec"),
+            "spoofed spec was not rejected: {r}"
+        );
+    }
+
+    // 2c. Verify ignored-test parsing and CARGO_TARGET_DIR resolution in tier1_oracle.py & parity.py.
+    let py_check = Command::new("python3")
+        .env("CARGO_TARGET_DIR", "custom-target")
+        .args([
+            "-B",
+            "-c",
+            &format!(
+                "import sys; from pathlib import Path; sys.path.insert(0, {:?}); \
+                 import tier1_oracle as t, parity as p; \
+                 assert t.parse_cargo_test_counts('test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured') == (1, 0, 2, True); \
+                 root = Path({:?}); \
+                 assert t.resolve_leyline_bin(root) == root / 'custom-target/debug/leyline'; \
+                 assert p.resolve_bin() == root / 'custom-target/debug/leyline'",
+                repo_root.join("scripts").to_str().unwrap(),
+                repo_root.to_str().unwrap(),
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py_check.status.success(),
+        "python helper check failed: {}",
+        String::from_utf8_lossy(&py_check.stdout)
+    );
+
+    // 3. Missing cargo binary (empty PATH) fails closed with non-zero exit and error in receipt.
+    let py_exe = String::from_utf8(
+        Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable, end='')"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let out_no_cargo = Command::new(&py_exe)
+        .env("PATH", "")
+        .arg(&script)
+        .arg("--marain-dir")
+        .arg(&fake_marain)
+        .arg("--leyline-dir")
+        .arg(repo_root)
+        .arg("--parity-target")
+        .arg(repo_root)
+        .output()
+        .unwrap();
+    assert!(
+        !out_no_cargo.status.success(),
+        "expected non-zero exit when cargo binary is missing"
+    );
+    let receipt3: Value = serde_json::from_slice(&out_no_cargo.stdout).unwrap();
+    assert_eq!(receipt3["ok"], false);
+    assert!(
+        receipt3["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("cargo")),
+        "{receipt3}"
+    );
 }

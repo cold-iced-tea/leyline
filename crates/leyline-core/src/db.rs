@@ -213,9 +213,10 @@ impl Engine {
             )?,
             "deps" => query::deps(&tx, args)?,
             "claim-check" => query::claims(&tx, args, task)?,
+            "graph-check" => graph::check(&tx, &self.root, args)?,
             _ => anyhow::bail!("unknown tool"),
         };
-        let signal = if matches!(tool, "index" | "ingest-scry") {
+        let signal = if matches!(tool, "index" | "ingest-scry" | "graph-check") {
             json!({"action":"ok","hit_count":0,"repeated_exact":false,"near_duplicate_score":0.0})
         } else {
             query::frontier(&tx, task, tool, args, &result)?

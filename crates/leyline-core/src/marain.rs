@@ -7,6 +7,7 @@ use ::marain::{
     NavFrame, Provenance, SymbolRecord,
 };
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 impl Engine {
     pub fn run_marain(&mut self, tool: &str, args: &V) -> Result<(V, String)> {
@@ -22,7 +23,7 @@ impl Engine {
 
     fn run_marain_inner(&mut self, tool: &str, args: &V, v03: bool) -> Result<(V, String)> {
         ensure!(
-            matches!(tool, "find" | "read" | "deps"),
+            matches!(tool, "find" | "read" | "deps" | "graph-check"),
             "Marain requires a read tool"
         );
         // A JSON fold drops kind and hashes. Fetch them in the same query, then
@@ -130,8 +131,7 @@ fn build_header(result: &V, v03: bool) -> Header {
         .filter_map(V::as_str)
         .map(str::to_owned)
         .collect();
-    let is_petition =
-        result["status"] == "quarantined" || quarantined_count > 0 || !inv.is_empty();
+    let is_petition = result["status"] == "quarantined" || quarantined_count > 0 || !inv.is_empty();
 
     Header {
         version: v03.then(|| ::marain::PROTOCOL_VERSION.to_owned()),
@@ -321,10 +321,7 @@ fn build_nav(id: &V, args: &V, result: &V, include_cpg: bool) -> NavFrame {
 
 fn build_ego(id: &V, args: &V, result: &V) -> EgoMap {
     let root_str = id.as_str().unwrap_or_default();
-    let edges_arr = result["edges"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let edges_arr = result["edges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
 
     const MAX_NODES: usize = 64;
     const MAX_EDGES: usize = 128;
@@ -482,13 +479,85 @@ pub fn render_ego_v03(id: &V, args: &V, result: &V) -> Result<String> {
 }
 
 fn render(tool: &str, args: &V, result: &V) -> Result<String> {
+    if tool == "graph-check" {
+        return render_graph_check(result, false);
+    }
     ::marain::try_encode(&build_frame(tool, args, result, false))
         .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
+}
+
+// Keep untrusted identifiers on one line.
+fn atom(v: &V) -> String {
+    match v.as_str() {
+        Some(s)
+            if !s.is_empty()
+                && !s.contains(|c: char| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\')
+                }) =>
+        {
+            s.to_owned()
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// Project a `graph-check` result as the canonical Marain header followed by a
+/// `@graph_check` gate summary. The header comes from the shared `marain` codec;
+/// the gate lines are a Leyline extension that the codec has no frame body for.
+fn render_graph_check(result: &V, v03: bool) -> Result<String> {
+    let header = ::marain::try_encode(&Frame {
+        header: build_header(result, v03),
+        body: FrameBody::Empty,
+        markers: Vec::new(),
+    })
+    .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))?;
+    let mut out = header.trim_end().to_owned();
+    out.push('\n');
+    let ok = result["ok"].as_bool().unwrap_or(false);
+    let cycles = result["cycles"].as_array();
+    let cycle_count = cycles.map_or(0, Vec::len);
+    let quarantined = result["quarantined_files"].as_array();
+    let quarantined_count = quarantined.map_or(0, Vec::len);
+    let symlinks = result["symlinked_files"].as_array();
+    let symlink_count = symlinks.map_or(0, Vec::len);
+    let errors = result["errors"].as_array();
+    write!(
+        out,
+        "@graph_check ok={ok} cycles={cycle_count} files={} edges={}",
+        result["checked_files"], result["resolved_import_edges"]
+    )
+    .unwrap();
+    if quarantined_count > 0 {
+        write!(out, " quarantined={quarantined_count}").unwrap();
+    }
+    if symlink_count > 0 {
+        write!(out, " symlinks={symlink_count}").unwrap();
+    }
+    for cycle in cycles.into_iter().flatten() {
+        let path = cycle["nodes"]
+            .as_array()
+            .map(|nodes| nodes.iter().map(atom).collect::<Vec<_>>().join(" -> "))
+            .unwrap_or_else(|| atom(&cycle["path"]));
+        write!(out, "\n  @cycle [{}] {path}", atom(&cycle["language"])).unwrap();
+    }
+    for file in quarantined.into_iter().flatten() {
+        write!(out, "\n  @quarantined_file {}", atom(file)).unwrap();
+    }
+    for file in symlinks.into_iter().flatten() {
+        write!(out, "\n  @symlinked_file {}", atom(file)).unwrap();
+    }
+    for err in errors.into_iter().flatten() {
+        write!(out, "\n  @error {}", atom(err)).unwrap();
+    }
+    Ok(out)
 }
 
 /// Full Marain v0.3 serializer (`@ok/0.3`, `act=ASSERT|PETITION`, `dur=...`,
 /// Exp 18 explicit-framing emission, CPG roles, and optional `@ego` projection).
 pub fn render_v03(tool: &str, args: &V, result: &V) -> Result<String> {
+    if tool == "graph-check" {
+        return render_graph_check(result, true);
+    }
     ::marain::try_encode(&build_frame(tool, args, result, true))
         .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
 }
@@ -651,7 +720,12 @@ mod tests {
         let mut v = fixture();
         v["edges"] = V::Array(edges);
 
-        let nav = build_nav(&json!("a.rs:target"), &json!({"symbol_id":"a.rs:target"}), &v, true);
+        let nav = build_nav(
+            &json!("a.rs:target"),
+            &json!({"symbol_id":"a.rs:target"}),
+            &v,
+            true,
+        );
         assert_eq!(nav.groups.len(), 1);
         let group = &nav.groups[0];
         assert_eq!(group.entries.len(), cap);
@@ -668,5 +742,40 @@ mod tests {
             }
             other => panic!("expected Navigation body, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn graph_check_marain_escapes_nodes_and_renders_quarantined() {
+        let v = json!({
+            "status": "cycles_detected",
+            "ok": false,
+            "checked_files": 3,
+            "resolved_import_edges": 2,
+            "cycles": [{
+                "language": "python",
+                "nodes": ["a b.py", "bad\nfile.py", "a b.py"],
+                "path": "a b.py -> bad\nfile.py -> a b.py"
+            }],
+            "quarantined_files": ["broken file.py"],
+            "symlinked_files": ["link.py"],
+            "_meta": fixture()["_meta"],
+        });
+        let text = render("graph-check", &json!({"cycles": true}), &v).unwrap();
+        assert!(text.starts_with("@ok task=r7 "), "{text}");
+        assert!(
+            text.contains(
+                "@graph_check ok=false cycles=1 files=3 edges=2 quarantined=1 symlinks=1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  @cycle [python] \"a b.py\" -> \"bad\\nfile.py\" -> \"a b.py\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  @quarantined_file \"broken file.py\""),
+            "{text}"
+        );
+        assert!(text.contains("\n  @symlinked_file link.py"), "{text}");
     }
 }

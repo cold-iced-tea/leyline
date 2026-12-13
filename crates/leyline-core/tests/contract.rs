@@ -387,14 +387,18 @@ fn body_fts_fallback_ranking_and_incremental_refresh() {
         assert_eq!(m["symbol_id"], "buf.rs:helper");
         assert_eq!(m["match_kind"], "body");
         if detail == "full" {
-            assert!(m["source"].as_str().unwrap().contains("unique_internal_token"));
+            assert!(
+                m["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unique_internal_token")
+            );
         }
     }
 
     // Marain projection tags body matches concisely and keeps fold structuredContent clean.
-    let (val, text) = r
-        .1
-        .run_marain(
+    let (val, text) =
+        r.1.run_marain(
             "find",
             &json!({"query":"unique_internal_token","detail":"fold"}),
         )
@@ -456,7 +460,10 @@ fn body_fts_skips_qualified_short_and_prefix_false_positives() {
         "struct Engine;\nimpl Engine {\n    pub fn open() {}\n}\nfn caller() {\n    let self_ref = 1;\n    let meth_val = 2;\n    let foo = Engine;\n    let bar = open_other();\n    let ab = unique_internal_token(self_ref, meth_val, foo, bar);\n}\n",
     );
     // Qualified symbol lookups must stay header/symbol-scoped and never fall back to body FTS.
-    assert_eq!(r.run("find", json!({"query":"S::m"}))["status"], "not_found");
+    assert_eq!(
+        r.run("find", json!({"query":"S::m"}))["status"],
+        "not_found"
+    );
     assert_eq!(
         r.run("find", json!({"query":"Foo::bar"}))["status"],
         "not_found"
@@ -524,9 +531,11 @@ fn tier3_relaxed_or_fallback_for_prose_queries() {
     }
 
     // Body-only prose query with an extra English word matches via Tier 3 in both JSON and Marain.
-    let (body_prose, marain) = r
-        .1
-        .run_marain("find", &json!({"query":"saturating_add unexpected overflow"}))
+    let (body_prose, marain) =
+        r.1.run_marain(
+            "find",
+            &json!({"query":"saturating_add unexpected overflow"}),
+        )
         .unwrap();
     assert_eq!(body_prose["status"], "ok", "{body_prose}");
     assert_eq!(
@@ -541,7 +550,10 @@ fn tier3_relaxed_or_fallback_for_prose_queries() {
     );
 
     // Strict qualified lookups with no whitespace STILL return not_found.
-    assert_eq!(r.run("find", json!({"query":"S::m"}))["status"], "not_found");
+    assert_eq!(
+        r.run("find", json!({"query":"S::m"}))["status"],
+        "not_found"
+    );
     assert_eq!(
         r.run("find", json!({"query":"Foo::bar"}))["status"],
         "not_found"
@@ -569,7 +581,10 @@ fn tier3_relaxed_or_fallback_for_prose_queries() {
         "pub struct BytesMut;\nimpl BytesMut {\n    pub fn reserve(&mut self, additional: usize) -> usize {\n",
     );
     assert_eq!(
-        r.run("find", json!({"query":"saturating_add unexpected overflow"}))["status"],
+        r.run(
+            "find",
+            json!({"query":"saturating_add unexpected overflow"})
+        )["status"],
         "not_found"
     );
 }
@@ -629,7 +644,8 @@ fn threat5_sqlite_schema_version_mismatch_rebuilds_cleanly() {
     }
     let err = Engine::open(&other_dir, &foreign_db).err().unwrap();
     assert!(
-        err.to_string().contains("database belongs to another project"),
+        err.to_string()
+            .contains("database belongs to another project"),
         "unexpected error: {err}"
     );
 }
@@ -825,5 +841,327 @@ pub fn parse_many(s: &str) -> Result<Option<Token>, String> {
     assert!(
         parse_deps["edges"].as_array().unwrap().is_empty(),
         "Ok/Err/Some constructors must not emit false-positive CALLS edges: {parse_deps}"
+    );
+}
+
+#[test]
+fn graph_check_python_cycles_and_acyclic() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("pkg/sub")).unwrap();
+    r.write("pkg/__init__.py", "");
+    r.write(
+        "pkg/a.py",
+        "from . import b\ndef helper(): return b.val()\n",
+    );
+    r.write("pkg/b.py", "import os\ndef val(): return os.name\n");
+    r.write("pkg/sub/__init__.py", "");
+    r.write(
+        "pkg/sub/c.py",
+        "from .. import a\ndef run(): return a.helper()\n",
+    );
+
+    let clean = r.run("graph-check", json!({"cycles": true}));
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["status"], "ok", "{clean}");
+    assert_eq!(clean["cycles"], json!([]), "{clean}");
+    assert!(
+        clean["resolved_import_edges"].as_u64().unwrap() >= 2,
+        "{clean}"
+    );
+
+    // Uncommitted working-tree edit introducing a relative Python circular import.
+    r.write(
+        "pkg/b.py",
+        "from .a import (\n    helper,\n)\ndef val(): return helper()\n",
+    );
+    let cyclic = r.run("graph-check", json!({"cycles": true}));
+    assert_eq!(cyclic["ok"], false, "{cyclic}");
+    assert_eq!(cyclic["status"], "cycles_detected", "{cyclic}");
+    let cycles = cyclic["cycles"].as_array().unwrap();
+    assert_eq!(cycles.len(), 1, "{cyclic}");
+    assert_eq!(cycles[0]["language"], "python");
+    assert_eq!(
+        cycles[0]["nodes"],
+        json!(["pkg/a.py", "pkg/b.py", "pkg/a.py"])
+    );
+    assert_eq!(cycles[0]["path"], "pkg/a.py -> pkg/b.py -> pkg/a.py");
+
+    // Removing the cycle restores ok=true on the next check.
+    r.write("pkg/b.py", "import os\ndef val(): return os.name\n");
+    let fixed = r.run("graph-check", json!({"cycles": true}));
+    assert_eq!(fixed["ok"], true, "{fixed}");
+    assert_eq!(fixed["cycles"], json!([]), "{fixed}");
+
+    // Direct top-level `import` cycle is also caught.
+    r.write("alpha.py", "import beta\n");
+    r.write("beta.py", "import alpha\n");
+    let flat = r.run("graph-check", json!({"cycles": true}));
+    assert_eq!(flat["ok"], false, "{flat}");
+    assert_eq!(
+        flat["cycles"][0]["nodes"],
+        json!(["alpha.py", "beta.py", "alpha.py"])
+    );
+}
+
+#[test]
+fn graph_check_rust_module_cycles_and_facade_reexports() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src")).unwrap();
+    r.write("src/lib.rs", "mod a;\nmod b;\npub use a::Foo;\n");
+    r.write(
+        "src/a.rs",
+        "use super::*;\npub struct Foo;\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn smoke() { let _ = Foo; }\n}\n",
+    );
+    r.write("src/b.rs", "use crate::a::Foo;\npub struct Bar(pub Foo);\n");
+
+    let (clean, clean_marain) =
+        r.1.run_marain("graph-check", &json!({"cycles": true}))
+            .unwrap();
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["cycles"], json!([]), "{clean}");
+    assert!(
+        clean_marain.contains("@graph_check ok=true cycles=0"),
+        "{clean_marain}"
+    );
+
+    // Introduce a directed Rust module cycle between src/a.rs and src/b.rs.
+    r.write("src/a.rs", "use crate::b::Bar;\npub struct Foo;\n");
+    let (cyclic, cyclic_marain) =
+        r.1.run_marain("graph-check", &json!({"cycles": true}))
+            .unwrap();
+    assert_eq!(cyclic["ok"], false, "{cyclic}");
+    assert_eq!(cyclic["status"], "cycles_detected", "{cyclic}");
+    assert_eq!(
+        cyclic["cycles"][0]["nodes"],
+        json!(["src/a.rs", "src/b.rs", "src/a.rs"])
+    );
+    assert_eq!(cyclic["cycles"][0]["language"], "rust");
+    assert!(
+        cyclic_marain.contains("@graph_check ok=false cycles=1")
+            && cyclic_marain.contains("@cycle [rust] src/a.rs -> src/b.rs -> src/a.rs"),
+        "{cyclic_marain}"
+    );
+}
+
+#[test]
+fn graph_check_fails_closed_on_quarantined_syntax_error_files() {
+    let mut r = Repo::new();
+    r.write("a.py", "def ok():\n    return 1\n");
+    r.write("broken.py", "def broken(:\n    pass\n");
+
+    let (res, marain) =
+        r.1.run_marain("graph-check", &json!({"cycles": true}))
+            .unwrap();
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["status"], "quarantined_files", "{res}");
+    assert_eq!(res["quarantined_files"], json!(["broken.py"]), "{res}");
+    assert!(
+        marain.contains("@graph_check ok=false cycles=0")
+            && marain.contains("quarantined=1")
+            && marain.contains("@quarantined_file broken.py"),
+        "{marain}"
+    );
+}
+
+#[test]
+fn graph_check_catches_python_import_evasions_and_ancestor_init() {
+    // 1. `from .a import(helper)` (no space before paren)
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("pkg")).unwrap();
+        r.write("pkg/__init__.py", "");
+        r.write("pkg/a.py", "from . import b\ndef helper(): return b.v()\n");
+        r.write(
+            "pkg/b.py",
+            "from .a import(helper)\ndef v(): return helper()\n",
+        );
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "import( evasion missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["pkg/a.py", "pkg/b.py", "pkg/a.py"])
+        );
+    }
+
+    // 2. `from .a import*` (no space before star)
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("pkg")).unwrap();
+        r.write("pkg/__init__.py", "");
+        r.write("pkg/a.py", "from . import b\n");
+        r.write("pkg/b.py", "from .a import*\n");
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "import* evasion missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["pkg/a.py", "pkg/b.py", "pkg/a.py"])
+        );
+    }
+
+    // 3. `import\tb` and `from . import a\tas b` (tabs instead of spaces)
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("pkg")).unwrap();
+        r.write("pkg/__init__.py", "");
+        r.write("pkg/a.py", "import\tb\n");
+        r.write("pkg/b.py", "from . import a\tas alias_a\n");
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "tab import evasion missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["pkg/a.py", "pkg/b.py", "pkg/a.py"])
+        );
+    }
+
+    // 4. Ancestor package `__init__.py` edge on dotted import
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("pkg")).unwrap();
+        r.write("pkg/__init__.py", "from . import sub\n");
+        r.write("pkg/other.py", "X = 1\n");
+        r.write("pkg/sub.py", "import pkg.other\n");
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "ancestor __init__.py cycle missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["pkg/__init__.py", "pkg/sub.py", "pkg/__init__.py"])
+        );
+    }
+}
+
+#[test]
+fn graph_check_catches_rust_import_evasions_and_depth_overflow() {
+    // 1. Nested block comment + Unicode + tab `as` + `r#` raw identifier
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "mod a;\nmod b;\n");
+        r.write(
+            "src/a.rs",
+            "use /* outer /* nested café */ end */ crate::r#b\tas\tB;\npub struct Foo;\n",
+        );
+        r.write("src/b.rs", "use crate::r#a::Foo;\npub struct Bar;\n");
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "Rust evasion missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["src/a.rs", "src/b.rs", "src/a.rs"])
+        );
+    }
+
+    // 2. Deeply nested `use` tree (>64 braces) fails closed.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        let mut deep = String::from("use crate::");
+        for _ in 0..70 {
+            deep.push_str("{a::");
+        }
+        deep.push('X');
+        for _ in 0..70 {
+            deep.push('}');
+        }
+        deep.push_str(";\n");
+        r.write("src/lib.rs", &deep);
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "expected depth overflow to fail closed: {res}"
+        );
+        assert_eq!(res["status"], "parse_limit_exceeded", "{res}");
+    }
+}
+
+#[test]
+fn graph_check_rust_facade_scope_cargo_toml_and_main_vs_lib_roots() {
+    // 1. Grandchild `pub use` from lib.rs is NOT exempted if grandchild imports lib.rs.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src/a")).unwrap();
+        r.write(
+            "src/lib.rs",
+            "pub struct Root;\nmod a;\npub use a::b::Leaf;\n",
+        );
+        r.write("src/a/mod.rs", "pub mod b;\n");
+        r.write(
+            "src/a/b.rs",
+            "use crate::Root;\npub struct Leaf(pub Root);\n",
+        );
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], false, "grandchild facade cycle missed: {res}");
+        assert_eq!(
+            res["cycles"][0]["nodes"],
+            json!(["src/a/b.rs", "src/lib.rs", "src/a/b.rs"])
+        );
+    }
+
+    // 2. Root Cargo.toml crate name + main.rs vs lib.rs ownership.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        fs::create_dir_all(r.0.path().join("crates/my-dir/src")).unwrap();
+        r.write(
+            "Cargo.toml",
+            "[package]\nname = \"root-pkg\"\nversion = \"0.1.0\"\n",
+        );
+        r.write(
+            "crates/my-dir/Cargo.toml",
+            "[package]\nname = \"ignored-pkg\"\n[lib]\nname = \"custom_lib\"\n",
+        );
+        // main.rs references `crate::Local` (its own root) and `root_pkg::Api` (lib.rs) — acyclic.
+        r.write(
+            "src/lib.rs",
+            "use custom_lib::Helper;\npub struct Api(pub Helper);\n",
+        );
+        r.write(
+            "src/main.rs",
+            "struct Local;\nuse crate::Local as L;\nuse root_pkg::Api;\nfn main() {}\n",
+        );
+        r.write("crates/my-dir/src/lib.rs", "pub struct Helper;\n");
+
+        let clean = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(clean["ok"], true, "{clean}");
+        // Expect edges: src/main.rs -> src/lib.rs (via root_pkg) and src/lib.rs -> crates/my-dir/src/lib.rs (via custom_lib)
+        assert_eq!(clean["resolved_import_edges"], 2, "{clean}");
+
+        // Now create a cross-crate cycle via Cargo.toml `[lib] name` and root `Cargo.toml` package name.
+        r.write(
+            "crates/my-dir/src/lib.rs",
+            "use root_pkg::Api;\npub struct Helper(pub Api);\n",
+        );
+        let cyclic = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            cyclic["ok"], false,
+            "Cargo.toml crate cycle missed: {cyclic}"
+        );
+        assert_eq!(
+            cyclic["cycles"][0]["nodes"],
+            json!([
+                "crates/my-dir/src/lib.rs",
+                "src/lib.rs",
+                "crates/my-dir/src/lib.rs"
+            ])
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn graph_check_fails_closed_on_symlinked_source_files() {
+    let mut r = Repo::new();
+    r.write("a.py", "def f(): return 1\n");
+    std::os::unix::fs::symlink(r.0.path().join("a.py"), r.0.path().join("link.py")).unwrap();
+
+    let (res, marain) =
+        r.1.run_marain("graph-check", &json!({"cycles": true}))
+            .unwrap();
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["status"], "symlinked_files", "{res}");
+    assert_eq!(res["symlinked_files"], json!(["link.py"]), "{res}");
+    assert!(
+        marain.contains("@graph_check ok=false cycles=0")
+            && marain.contains("symlinks=1")
+            && marain.contains("@symlinked_file link.py"),
+        "{marain}"
     );
 }
