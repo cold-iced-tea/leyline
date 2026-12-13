@@ -169,6 +169,17 @@ impl Extract<'_> {
                     start.start_byte(),
                     n.end_byte()
                 ])?;
+            if !dirty
+                && !file
+                && let Some(b) = body
+            {
+                let body_text = read(b);
+                if !body_text.is_empty() {
+                    self.db
+                        .prepare_cached("INSERT INTO node_bodies(node_id,body) VALUES(?,?)")?
+                        .execute(params![owner, body_text])?;
+                }
+            }
 
             for (i, name) in sigil.names.iter().enumerate() {
                 self.db

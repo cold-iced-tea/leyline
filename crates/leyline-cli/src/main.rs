@@ -189,7 +189,7 @@ fn tools(verify_only: bool) -> Value {
     json!([
         spec(
             "find",
-            "Search True Names, signatures and files.",
+            "Search True Names, signatures, files, and symbol bodies.",
             json!({"query":string,"kind":string,"detail":{"enum":["fold","preview","full"]},"limit":{"type":"integer","minimum":1}}),
             vec!["query"]
         ),

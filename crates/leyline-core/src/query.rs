@@ -58,6 +58,20 @@ pub fn read(db: &Connection, root: &Path, id: &str, imports: bool) -> Result<V> 
     }
     Ok(v)
 }
+fn fts_terms(q: &str, keep_colon: bool) -> String {
+    q.split(|c: char| !c.is_alphanumeric() && c != '_' && (!keep_colon || c != ':'))
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !q.contains(' ')
+                || !matches!(
+                    s.to_lowercase().as_str(),
+                    "find" | "show" | "me" | "the" | "please" | "function" | "where" | "is"
+                )
+        })
+        .map(|s| format!("\"{s}\"*"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
 pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     let q = required(a, "query")?.trim();
     let detail = a["detail"].as_str().unwrap_or("preview");
@@ -69,19 +83,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         .as_u64()
         .unwrap_or(10)
         .min(if detail == "full" { 3 } else { 100 });
-    let terms = q
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
-        .filter(|s| !s.is_empty())
-        .filter(|s| {
-            !q.contains(' ')
-                || !matches!(
-                    s.to_lowercase().as_str(),
-                    "find" | "show" | "me" | "the" | "please" | "function" | "where" | "is"
-                )
-        })
-        .map(|s| format!("\"{s}\"*"))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+    let terms = fts_terms(q, true);
     if terms.is_empty() {
         return Ok(miss());
     }
@@ -95,12 +97,47 @@ ORDER BY n.id=?3 DESC,n.name=?3 DESC,h.rank IS NULL,h.rank,n.id LIMIT ?4");
             node(r, detail == "fold")
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if matches.len() < limit as usize {
+        let body_terms = fts_terms(q, false);
+        if !body_terms.is_empty() {
+            let seen: HashSet<String> = matches
+                .iter()
+                .filter_map(|v| v["symbol_id"].as_str().map(str::to_owned))
+                .collect();
+            let body_sql = format!(
+                "WITH body_hits AS MATERIALIZED (SELECT nb.node_id,f.rank FROM nodes_body_fts f JOIN node_bodies nb ON nb.rowid=f.rowid WHERE nodes_body_fts MATCH ?1)
+SELECT {COLUMNS} FROM nodes n JOIN body_hits b ON b.node_id=n.id
+WHERE (?2 IS NULL OR n.kind=?2)
+ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
+            );
+            let body_matches = db
+                .prepare(&body_sql)?
+                .query_map(params![body_terms, a["kind"].as_str(), limit], |r| {
+                    node(r, detail == "fold")
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for mut row in body_matches {
+                if row["symbol_id"].as_str().is_some_and(|id| seen.contains(id)) {
+                    continue;
+                }
+                row["match_kind"] = json!("body");
+                matches.push(row);
+                if matches.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+    }
     if matches.is_empty() {
         return Ok(miss());
     }
     if detail == "full" {
         for v in &mut matches {
+            let match_kind = v.get("match_kind").cloned();
             *v = read(db, root, required(v, "symbol_id")?, false)?;
+            if let Some(mk) = match_kind {
+                v["match_kind"] = mk;
+            }
         }
     }
     Ok(json!({"status":"ok","matches":matches}))

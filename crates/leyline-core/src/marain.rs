@@ -23,7 +23,10 @@ impl Engine {
             for row in rows {
                 if let Some(fields) = row.as_object_mut() {
                     fields.retain(|k, _| {
-                        matches!(k.as_str(), "symbol_id" | "start_line" | "end_line")
+                        matches!(
+                            k.as_str(),
+                            "symbol_id" | "start_line" | "end_line" | "match_kind"
+                        )
                     });
                 }
             }
@@ -65,6 +68,9 @@ fn symbol(row: &V, read: bool, detail: &str) -> String {
         row["start_line"],
         row["end_line"]
     );
+    if !read && row["match_kind"] == "body" {
+        out.push_str(" match=body");
+    }
     if read {
         write!(out, " doc={}", short(&row["doc_hash"])).unwrap();
         if let Some(imports) = row["imports"].as_array() {
@@ -171,6 +177,19 @@ mod tests {
         ] {
             assert_eq!(
                 render("find", &json!({"detail":detail}), &hits),
+                format!("{header}{span}{suffix}")
+            );
+        }
+        let mut body_row = fixture();
+        body_row["match_kind"] = json!("body");
+        let body_hits = json!({"matches":[body_row],"_meta":body_row["_meta"]});
+        for (detail, suffix) in [
+            ("fold", " match=body"),
+            ("preview", " match=body :: def f():"),
+            ("full", " match=body :: def f():\n  def f():\n      pass"),
+        ] {
+            assert_eq!(
+                render("find", &json!({"detail":detail}), &body_hits),
                 format!("{header}{span}{suffix}")
             );
         }

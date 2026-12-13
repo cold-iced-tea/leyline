@@ -356,3 +356,81 @@ fn additional_canonical_cases() {
         "",
     );
 }
+
+#[test]
+fn body_fts_fallback_ranking_and_incremental_refresh() {
+    let mut r = Repo::new();
+    r.write(
+        "buf.rs",
+        "fn reserve(n: usize) -> usize { usize::next_power_of_two(n) }\nfn next_power_of_two(x: usize) -> usize { x }\nfn helper() -> usize { unique_internal_token() }\n",
+    );
+    // Header match strictly outranks body match, and only body matches carry match_kind="body".
+    let both = r.run("find", json!({"query":"next_power_of_two"}));
+    assert_eq!(both["status"], "ok");
+    let hits = both["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{both}");
+    assert_eq!(hits[0]["symbol_id"], "buf.rs:next_power_of_two");
+    assert!(hits[0].get("match_kind").is_none());
+    assert_eq!(hits[1]["symbol_id"], "buf.rs:reserve");
+    assert_eq!(hits[1]["match_kind"], "body");
+
+    // Body-only token returns the enclosing symbol instead of not_found across detail modes.
+    for detail in ["fold", "preview", "full"] {
+        let res = r.run(
+            "find",
+            json!({"query":"unique_internal_token","detail":detail}),
+        );
+        assert_eq!(res["status"], "ok", "{detail}: {res}");
+        let m = &res["matches"][0];
+        assert_eq!(m["symbol_id"], "buf.rs:helper");
+        assert_eq!(m["match_kind"], "body");
+        if detail == "full" {
+            assert!(m["source"].as_str().unwrap().contains("unique_internal_token"));
+        }
+    }
+
+    // Marain projection tags body matches concisely and keeps fold structuredContent clean.
+    let (val, text) = r
+        .1
+        .run_marain(
+            "find",
+            &json!({"query":"unique_internal_token","detail":"fold"}),
+        )
+        .unwrap();
+    assert!(text.contains("buf.rs:helper [function L3-3]"), "{text}");
+    assert!(text.contains(" match=body"), "{text}");
+    assert_eq!(val["matches"][0]["match_kind"], "body");
+
+    // Incremental edit updating a body token refreshes FTS cleanly.
+    r.write(
+        "buf.rs",
+        "fn reserve(n: usize) -> usize { usize::next_power_of_two(n) }\nfn next_power_of_two(x: usize) -> usize { x }\nfn helper() -> usize { replacement_body_token() }\n",
+    );
+    assert_eq!(
+        r.run("find", json!({"query":"unique_internal_token"}))["status"],
+        "not_found"
+    );
+    let updated = r.run("find", json!({"query":"replacement_body_token"}));
+    assert_eq!(updated["status"], "ok");
+    assert_eq!(updated["matches"][0]["symbol_id"], "buf.rs:helper");
+    assert_eq!(updated["matches"][0]["match_kind"], "body");
+
+    // Quarantine preserves last clean body FTS until fixed; file deletion removes body FTS.
+    r.write("buf.rs", "fn helper() -> usize {");
+    let quarantined = r.run("find", json!({"query":"replacement_body_token"}));
+    assert_eq!(quarantined["status"], "ok");
+    assert_eq!(quarantined["matches"][0]["quarantined"], true);
+    fs::remove_file(r.0.path().join("buf.rs")).unwrap();
+    assert_eq!(
+        r.run("find", json!({"query":"replacement_body_token"}))["status"],
+        "not_found"
+    );
+
+    // FTS5 integrity check on nodes_body_fts after edits, quarantine, and cascade delete.
+    let conn = rusqlite::Connection::open(r.0.path().join("db")).unwrap();
+    conn.execute(
+        "INSERT INTO nodes_body_fts(nodes_body_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )
+    .unwrap();
+}
