@@ -19,7 +19,19 @@ impl Repo {
         self.run("read", json!({"symbol_id":id}))
     }
     fn anchor(&mut self, n: &V, tier: &str, status: &str) -> V {
-        self.run("claim-check",json!({"action":"anchor","claims":[{"claim_id":tier,"tier":tier,"status":status,"symbol_id":n["symbol_id"],"expected_sig_hash":n["signature_hash"],"expected_body_hash":n["body_hash"],"expected_doc_hash":n["doc_hash"],"bound_ident":"temp"}]}))
+        let mut claim = json!({
+            "claim_id": tier,
+            "tier": tier,
+            "status": status,
+            "symbol_id": n["symbol_id"],
+            "expected_sig_hash": n["signature_hash"],
+            "expected_body_hash": n["body_hash"],
+            "expected_doc_hash": n["doc_hash"]
+        });
+        if tier == "ident" {
+            claim["bound_ident"] = json!("temp");
+        }
+        self.run("claim-check", json!({"action":"anchor","claims":[claim]}))
     }
     fn verify(&mut self, id: &str) -> V {
         self.run(
@@ -274,15 +286,20 @@ fn graph() {
 fn hedge_expansion_resets_streak() {
     let mut r = Repo::new();
     r.write("a.py", "def x(): pass\ndef y(): pass");
+    // Unrelated expansion on `y` must NOT wipe `x`'s loop history.
     for (q, expected) in [
         ("x", "ok"),
         ("please show me the function X", "warn"),
         ("y", "ok"),
-        ("x", "ok"),
+        ("x", "halt"),
     ] {
         let v = r.run("find", json!({"query":q,"limit":1}));
         assert_eq!(v["_meta"]["loop_signal"]["action"], expected, "{v}");
     }
+    // When `x` itself discovers a new graph node, its own streak resets to `ok`.
+    r.write("a.py", "def x(): pass\ndef x_new(): pass\ndef y(): pass");
+    let v = r.run("find", json!({"query":"x","limit":2}));
+    assert_eq!(v["_meta"]["loop_signal"]["action"], "ok", "{v}");
 }
 
 #[test]
@@ -1068,7 +1085,11 @@ fn graph_check_catches_rust_import_evasions_and_depth_overflow() {
             res["ok"], false,
             "expected depth overflow to fail closed: {res}"
         );
-        assert_eq!(res["status"], "parse_limit_exceeded", "{res}");
+        // The indexer's visit-depth guard trips before the use-tree limit and
+        // quarantines the whole file, so the gate reports the quarantine. The
+        // use-tree limit itself is covered by the graph.rs unit test.
+        assert_eq!(res["status"], "quarantined_files", "{res}");
+        assert_eq!(res["quarantined_files"], json!(["src/lib.rs"]), "{res}");
     }
 }
 
@@ -1163,5 +1184,342 @@ fn graph_check_fails_closed_on_symlinked_source_files() {
             && marain.contains("symlinks=1")
             && marain.contains("@symlinked_file link.py"),
         "{marain}"
+    );
+}
+
+#[test]
+fn r9_bb_r7_deps_quarantined_k3_and_self_recursive_in_arrow() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src")).unwrap();
+    r.write(
+        "src/lib.rs",
+        "pub fn helper() {}\npub fn rec(n: u32) -> u32 { if n == 0 { 0 } else { rec(n - 1) } }\npub fn broken_fn() { helper(); }\n",
+    );
+
+    // 1. Self-recursive edge with direction=in must label tree arrow as "<-" (not "->").
+    let rec_in = r.run(
+        "deps",
+        json!({"symbol_id": "src/lib.rs:rec", "direction": "in", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(rec_in["status"], "ok", "{rec_in}");
+    let tree_in = rec_in["tree"].as_str().unwrap();
+    assert!(
+        tree_in.contains("<- CALLS src/lib.rs:rec"),
+        "self-recursive direction=in must use <- arrow: {tree_in}"
+    );
+    assert!(
+        !tree_in.contains("-> CALLS src/lib.rs:rec"),
+        "self-recursive direction=in must not use -> arrow: {tree_in}"
+    );
+
+    let rec_out = r.run(
+        "deps",
+        json!({"symbol_id": "src/lib.rs:rec", "direction": "out", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(rec_out["status"], "ok", "{rec_out}");
+    assert!(
+        rec_out["tree"]
+            .as_str()
+            .unwrap()
+            .contains("-> CALLS src/lib.rs:rec")
+    );
+
+    // 2. Introduce syntax error in broken_fn -> query::deps must fail closed (K3 quarantined/unknown, never ok/@none).
+    r.write(
+        "src/lib.rs",
+        "pub fn helper() {}\npub fn rec(n: u32) -> u32 { if n == 0 { 0 } else { rec(n - 1) } }\npub fn broken_fn() { helper(\n}\n",
+    );
+    let args = json!({"symbol_id": "src/lib.rs:broken_fn", "direction": "out"});
+    let json_res = r.run("deps", args.clone());
+    assert_eq!(
+        json_res["status"], "quarantined",
+        "deps on quarantined symbol must return status=quarantined: {json_res}"
+    );
+    assert_eq!(json_res["quarantined"], true);
+
+    let (_, wire_v021) = r.1.run_marain("deps", &args).unwrap();
+    assert!(
+        wire_v021.contains("@quarantined sym=src/lib.rs:broken_fn"),
+        "Marain deps on quarantined symbol must emit @quarantined: {wire_v021}"
+    );
+    assert!(
+        wire_v021.contains("@unknown scope=src/lib.rs:broken_fn dir=out"),
+        "Marain deps on quarantined symbol must emit @unknown: {wire_v021}"
+    );
+    assert!(
+        !wire_v021.contains("@none"),
+        "Marain deps on quarantined symbol must never assert @none: {wire_v021}"
+    );
+    let decoded = leyline_core::marain_codec::decode(&wire_v021).unwrap();
+    assert!(decoded.is_unknown_abstain());
+
+    let (_, wire_v03) = r.1.run_marain_v03("deps", &args).unwrap();
+    assert!(wire_v03.contains("act=PETITION"), "{wire_v03}");
+    assert!(wire_v03.contains("@quarantined sym=src/lib.rs:broken_fn"));
+    assert!(wire_v03.contains("@unknown scope=src/lib.rs:broken_fn dir=out"));
+    assert!(!wire_v03.contains("@none"));
+    leyline_core::marain_codec::decode(&wire_v03).unwrap();
+}
+
+#[test]
+fn r9_bb_r7_parse_error_preserves_quarantine_purges_deleted_and_drops_refs() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src")).unwrap();
+    r.write("src/target.rs", "pub fn target() {}\n");
+    r.write(
+        "src/lib.rs",
+        "pub fn helper() {}\npub fn deleted_fn() { helper(); }\npub fn broken_fn() { target(); }\npub fn sibling_fn() { target(); }\n",
+    );
+    assert_eq!(r.read("src/lib.rs:deleted_fn")["status"], "ok");
+    assert_eq!(r.read("src/lib.rs:sibling_fn")["status"], "ok");
+    assert_eq!(r.read("src/lib.rs:broken_fn")["status"], "ok");
+    let before_in = r.run(
+        "deps",
+        json!({"symbol_id": "src/target.rs:target", "direction": "in", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(before_in["edges"].as_array().unwrap().len(), 2);
+
+    // Delete deleted_fn and introduce a syntax error inside broken_fn.
+    r.write(
+        "src/lib.rs",
+        "pub fn helper() {}\npub fn broken_fn() { target(); let x = ; }\npub fn sibling_fn() { target(); }\n",
+    );
+
+    // 1. Deleted symbol must NOT remain as a quarantined ghost.
+    let del_read = r.read("src/lib.rs:deleted_fn");
+    assert_eq!(
+        del_read["status"], "not_found",
+        "deleted symbol must not remain as a quarantined ghost: {del_read}"
+    );
+    let q_syms = del_read["_meta"]["quarantined_symbols"].as_array().unwrap();
+    assert!(
+        !q_syms.iter().any(|s| s == "src/lib.rs:deleted_fn"),
+        "deleted_fn must not appear in quarantined_symbols: {q_syms:?}"
+    );
+
+    // 2. Sibling symbol in the syntax-broken file must remain quarantined (not cleared to ok).
+    let sib_read = r.read("src/lib.rs:sibling_fn");
+    assert_eq!(
+        sib_read["status"], "quarantined",
+        "sibling_fn in syntax-broken file must stay quarantined: {sib_read}"
+    );
+
+    // 3. Corrupted partial refs must NOT be re-inserted into SQLite (clean target sees 0 callers from broken file).
+    let after_in = r.run(
+        "deps",
+        json!({"symbol_id": "src/target.rs:target", "direction": "in", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(after_in["status"], "ok", "{after_in}");
+    assert!(
+        after_in["edges"].as_array().unwrap().is_empty(),
+        "syntax-broken file must not re-insert partial refs: {after_in}"
+    );
+
+    // 4. Fixing syntax restores sibling_fn, broken_fn, and refs cleanly without deleted_fn.
+    r.write(
+        "src/lib.rs",
+        "pub fn helper() {}\npub fn broken_fn() { target(); }\npub fn sibling_fn() { target(); }\n",
+    );
+    assert_eq!(r.read("src/lib.rs:sibling_fn")["status"], "ok");
+    assert_eq!(r.read("src/lib.rs:broken_fn")["status"], "ok");
+    assert_eq!(r.read("src/lib.rs:deleted_fn")["status"], "not_found");
+    let restored_in = r.run(
+        "deps",
+        json!({"symbol_id": "src/target.rs:target", "direction": "in", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(restored_in["edges"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn r11_bb_r8_find_excludes_quarantined_and_fold_preserves_quarantined_flag() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src")).unwrap();
+    r.write("src/healthy.rs", "pub fn healthy_fn() -> i32 { 1 }\n");
+    r.write("src/broken.rs", "pub fn ghost_fn() -> i32 { 2 }\n");
+
+    // 1. Healthy symbol in fold mode explicitly preserves quarantined=false (JSON + Marain structuredContent).
+    let healthy_fold = r.run("find", json!({"query": "healthy_fn", "detail": "fold"}));
+    assert_eq!(healthy_fold["status"], "ok");
+    assert_eq!(
+        healthy_fold["matches"][0]["symbol_id"],
+        "src/healthy.rs:healthy_fn"
+    );
+    assert_eq!(
+        healthy_fold["matches"][0]["quarantined"],
+        json!(false),
+        "fold detail must preserve quarantined boolean: {healthy_fold}"
+    );
+    let (marain_fold_json, _wire) =
+        r.1.run_marain_v03("find", &json!({"query": "healthy_fn", "detail": "fold"}))
+            .unwrap();
+    assert_eq!(
+        marain_fold_json["matches"][0]["quarantined"],
+        json!(false),
+        "Marain fold structuredContent must preserve quarantined boolean: {marain_fold_json}"
+    );
+
+    // 2. Corrupt src/broken.rs so ghost_fn is quarantined.
+    r.write("src/broken.rs", "pub fn ghost_fn() -> i32 { let x = ; }\n");
+    assert_eq!(r.read("src/broken.rs:ghost_fn")["status"], "quarantined");
+
+    // 3. find must report status=quarantined across every detail level (no K3 collapse to ok or not_found).
+    for detail in ["fold", "preview", "full"] {
+        let res = r.run("find", json!({"query": "ghost_fn", "detail": detail}));
+        assert_eq!(
+            res["status"], "quarantined",
+            "find({detail}) must return status=quarantined for quarantined ghost_fn: {res}"
+        );
+        assert_eq!(res["quarantined"], json!(true));
+        assert_eq!(res["do_not_infer"], json!(true));
+    }
+}
+
+#[test]
+fn r11_bb_r8_max_visit_depth_quarantines_file_fail_closed() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src")).unwrap();
+    let opens = "{ ".repeat(135);
+    let closes = " }".repeat(135);
+    let deep_src = format!(
+        "pub fn target_fn() {{}}\npub fn deep_caller() {{\n{opens}\nfn hidden_deep_fn() {{ target_fn(); }}\ntarget_fn();\n{closes}\n}}\n"
+    );
+    r.write("src/lib.rs", &deep_src);
+
+    // 1. Indexing a file that exceeds MAX_VISIT_DEPTH must quarantine the file/symbols fail-closed.
+    let idx = r.run("index", json!({}));
+    let q_syms = idx["_meta"]["quarantined_symbols"]
+        .as_array()
+        .expect("quarantined_symbols array");
+    assert!(
+        q_syms.iter().any(|s| s == "src/lib.rs:deep_caller"),
+        "deep_caller exceeding MAX_VISIT_DEPTH must be quarantined: {idx}"
+    );
+
+    // 2. deps on deep_caller must report quarantined/UNKNOWN (never ok / quarantined=0 / @none).
+    let deps_json = r.run("deps", json!({"symbol_id": "src/lib.rs:deep_caller"}));
+    assert_eq!(
+        deps_json["status"], "quarantined",
+        "deps on depth-truncated symbol must fail closed as quarantined: {deps_json}"
+    );
+    assert_eq!(deps_json["quarantined"], json!(true));
+
+    let (_v, wire_v03) =
+        r.1.run_marain_v03("deps", &json!({"symbol_id": "src/lib.rs:deep_caller"}))
+            .unwrap();
+    assert!(
+        !wire_v03.contains("quarantined=0"),
+        "Marain header must not claim quarantined=0 on depth-truncated file: {wire_v03}"
+    );
+    assert!(
+        wire_v03.contains("@quarantined sym=src/lib.rs:deep_caller"),
+        "Marain deps must emit @quarantined: {wire_v03}"
+    );
+    assert!(
+        wire_v03.contains("@unknown"),
+        "Marain deps must emit @unknown: {wire_v03}"
+    );
+    assert!(
+        !wire_v03.contains("@none"),
+        "Marain deps must never assert @none for depth-truncated symbol: {wire_v03}"
+    );
+
+    // 3. Reducing nesting depth below MAX_VISIT_DEPTH clears quarantine cleanly.
+    r.write(
+        "src/lib.rs",
+        "pub fn target_fn() {}\npub fn deep_caller() { target_fn(); }\n",
+    );
+    let restored = r.run(
+        "deps",
+        json!({"symbol_id": "src/lib.rs:deep_caller", "direction": "out", "edge_kinds": ["CALLS"]}),
+    );
+    assert_eq!(restored["status"], "ok", "{restored}");
+    assert_eq!(restored["edges"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn r14_db_link_rust_relative_anchors_reexports_py_rel_imports_and_find_limit_zero() {
+    let mut r = Repo::new();
+    fs::create_dir_all(r.0.path().join("src/a")).unwrap();
+    fs::create_dir_all(r.0.path().join("py/pkg")).unwrap();
+    r.write("src/lib.rs", "pub mod a;\npub fn root_helper() {}\n");
+    r.write(
+        "src/a/mod.rs",
+        "pub mod child;\npub use child::reexported_fn;\npub fn parent_fn() {}\n",
+    );
+    r.write(
+        "src/a/child.rs",
+        "pub fn reexported_fn() {}\nfn local_fn() {}\npub fn caller() {\n    crate::root_helper();\n    super::parent_fn();\n    self::local_fn();\n}\n",
+    );
+    r.write("src/main.rs", "fn main() {\n    a::reexported_fn();\n}\n");
+    r.write("py/pkg/__init__.py", "");
+    r.write("py/pkg/sib.py", "def dup_helper():\n    return 1\n");
+    r.write("py/pkg/other.py", "def dup_helper():\n    return 2\n");
+    r.write(
+        "py/pkg/user.py",
+        "from .sib import dup_helper\ndef use_it():\n    return dup_helper()\n",
+    );
+
+    r.run("index", json!({}));
+
+    let caller_deps = r.run(
+        "deps",
+        json!({"symbol_id": "src/a/child.rs:caller", "direction": "out", "edge_kinds": ["CALLS"]}),
+    );
+    let mut dsts: Vec<String> = caller_deps["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["dst_id"].as_str().unwrap().to_owned())
+        .collect();
+    dsts.sort();
+    assert_eq!(
+        dsts,
+        vec![
+            "src/a/child.rs:local_fn",
+            "src/a/mod.rs:parent_fn",
+            "src/lib.rs:root_helper",
+        ],
+        "crate::, super::, and self:: calls must resolve cleanly"
+    );
+
+    let main_deps = r.run(
+        "deps",
+        json!({"symbol_id": "src/main.rs:main", "direction": "out", "edge_kinds": ["CALLS"]}),
+    );
+    let main_dsts: Vec<&str> = main_deps["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["dst_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        main_dsts,
+        vec!["src/a/child.rs:reexported_fn"],
+        "mod.rs pub use re-export must resolve a::reexported_fn"
+    );
+
+    let py_deps = r.run(
+        "deps",
+        json!({"symbol_id": "py/pkg/user.py:use_it", "direction": "out", "edge_kinds": ["CALLS"]}),
+    );
+    let py_dsts: Vec<&str> = py_deps["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["dst_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        py_dsts,
+        vec!["py/pkg/sib.py:dup_helper"],
+        "Python relative import `from .sib import dup_helper` must disambiguate duplicate names"
+    );
+
+    // leyline-wave3-r14-0003: limit=0 must error instead of falsely returning not_found
+    let err =
+        r.1.run("find", &json!({"query": "root_helper", "limit": 0}))
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("limit must be >= 1"),
+        "expected limit >= 1 error, got: {err}"
     );
 }

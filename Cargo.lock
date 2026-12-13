@@ -485,7 +485,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "marain"
 version = "0.3.0"
-source = "git+https://github.com/cold-iced-tea/marain.git?rev=ea7146d4507e5f6a18fdf01ed31aa76cb6e2712b#ea7146d4507e5f6a18fdf01ed31aa76cb6e2712b"
+source = "git+https://github.com/cold-iced-tea/marain.git?rev=dcb56d20cda20638e04f9de83dfc42ec6bfcfaa2#dcb56d20cda20638e04f9de83dfc42ec6bfcfaa2"
 
 [[package]]
 name = "memchr"

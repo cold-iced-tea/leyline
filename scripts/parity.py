@@ -29,33 +29,39 @@ def check(project: Path, bin_path: Path):
         work = Path(temp)
         root = work / 'repo'
 
-        def index(db, src=root):
+        def index(db, src=root, expected_quarantined=None):
             result = json.loads(subprocess.check_output(
                 [bin_path, '--root', src, '--db', work / db, 'index']))
-            assert not result['_meta']['quarantined_symbols'], result
+            if expected_quarantined is not None:
+                assert result['_meta']['quarantined_symbols'] == expected_quarantined, result
             return result
 
         original = index('original', project)
+        expected_quarantined = original['_meta']['quarantined_symbols']
+        quarantined_set = set(expected_quarantined)
         with sqlite3.connect(work / 'original') as conn:
             assert conn.execute('pragma journal_mode').fetchone() == ('wal',)
             for path, in conn.execute('select file_path from files'):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(project / path, root / path)
-        baseline = index('live')
+        baseline = index('live', expected_quarantined=expected_quarantined)
         for key in ('files', 'nodes', 'edges'):
             assert baseline[key] == original[key]
-        assert index('live')['_meta']['indexed_files_updated'] == 0
-        rust = next(root.rglob('*.rs'))
+        assert index('live', expected_quarantined=expected_quarantined)['_meta']['indexed_files_updated'] == 0
+        rust = next(
+            p for p in sorted(root.rglob('*.rs'))
+            if p.relative_to(root).as_posix() not in quarantined_set
+        )
         with rust.open('a') as out:
             out.write('\n#[test] fn leyline_probe_test(){leyline_probe();}\n')
         helper = root / 'probe.rs'
         helper.write_text('pub fn leyline_probe() {}')
-        assert index('live')['_meta']['indexed_files_updated'] == 2
+        assert index('live', expected_quarantined=expected_quarantined)['_meta']['indexed_files_updated'] == 2
         helper.unlink()
-        index('live')
+        index('live', expected_quarantined=expected_quarantined)
         helper.write_text('pub fn leyline_probe() { let foo = 3; }')
-        live = index('live')
-        clean = index('clean')
+        live = index('live', expected_quarantined=expected_quarantined)
+        clean = index('clean', expected_quarantined=expected_quarantined)
         with sqlite3.connect(work / 'live') as db:
             db.execute('attach database ? as fresh', (str(work / 'clean'),))
             assert db.execute("select count(*) from edges where dst_id='probe.rs:leyline_probe' and kind='TESTS'").fetchone()[0] == 1

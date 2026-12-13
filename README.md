@@ -28,6 +28,8 @@ Pass `--task-id` to isolate loop tracking. MCP requires `task_id` in every call.
 | leyline_deps | deps SYMBOL | One hop, direction in/out/both and optional edge_kinds array (comma-separated on CLI). |
 | leyline_read | read SYMBOL | Optional include_imports. A quarantined symbol returns frozen hashes without source. |
 | leyline_claim_check | claim-check | Required action anchor/verify and claims array. Use --claims - to read JSON from stdin. |
+| — | aspect TARGETS | Compact surface digest (50–150 B Marain v0.3 `@aspect`) for file paths or unified diff (`-` for stdin). |
+| — | writ-match TARGETS | Match a diff's compact surface digest and thresholds against indexed prior owner rulings (`writ`s). |
 
 Files use the path as their ID. Other nodes use `path:scope::name`. Repeated definitions with the same name get occurrence suffixes. IDs survive line changes, though reordering duplicate definitions can change their identity. Imports store the source declaration. Static call and type resolution uses unique names, qualification and file locality. Method dispatch through objects, import aliases, macros that generate definitions, and ambiguous targets can leave gaps. TESTS describes direct static calls, so a missing TESTS edge cannot establish lack of coverage.
 
@@ -35,7 +37,9 @@ BLAKE3 hashes separate the interface, implementation and documentation. Position
 
 ## Marain output
 
-The CLI defaults to JSON for existing scripts. Use `--format marain` or `--format marain-v03` on `find`, `deps` or `read` for compact text. `marain-v03` emits explicit `@ok/0.3` framing with `act=ASSERT|PETITION`, `dur=...`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
+The CLI defaults to JSON for existing scripts. Use `--format marain` or `--format marain-v03` on `find`, `deps` or `read` for compact text. `marain-v03` emits explicit `@ok/0.3` framing with `act=ASSERT|PETITION`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. Compact `marain-v03` omits default `dur=durable` and `conf=exact` tokens (emitting `dur=`/`conf=` only when non-default), trims full docstrings in `find` unless `--with-docs` is passed, and caps `deps` at 8 peers per group (configurable via `--max-peers` / `--limit`) with explicit Marain truncation markers. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
+
+Wave 3 Plain Engineering Twin glosses: `aspect` = compact surface digest (`@aspect`, `<= 150 B`), `tally` = hash-pinned primary evidence (`@tally`), `hearsay` = unpinned secondary prose claim (`@hearsay`), `writ` = indexed prior owner ruling (`leyline writ-match`).
 
 ```sh
 id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
@@ -48,7 +52,7 @@ id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
 The header reports the task ID, file update count, invalidated claim IDs and loop action with hit count. A search might return
 
 ```text
-@ok task=review updated=0 inv=[] loop=ok(1)
+@ok task=review updated=0 inv=[] quarantined=0 loop=ok(1)
 src/lib.rs:add [function L1-3] sig=095ad267 body=619caab0 :: pub fn add(x: u32) -> u32
 ```
 
@@ -90,11 +94,22 @@ The map is keyed by originating ritual, then claim ID, with each value naming th
 ## Scry
 
 ```sh
-scry digest repo ../summonr --commits 60 > ~/.cache/leyline/digest.json
+scry-cli digest repo ../summonr --commits 60 > ~/.cache/leyline/digest.json # requires scry-cli on PATH
 "$bin" --root ../summonr ingest-scry ~/.cache/leyline/digest.json
 ```
 
-Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and focused.file_co_changes with a, b and co_commits. File pairs link directly. Module pairs link representative file nodes in both directions, preferring entry files. Endpoints without indexed source remain in the snapshot for future resolution. Claim checks emit scry-trace/1 JSON suitable for `scry digest trace FILE`. Suspension is represented as unknown truth with the original status retained on the node.
+Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and focused.file_co_changes with a, b and co_commits. File pairs link directly. Module pairs link representative file nodes in both directions, preferring entry files. Endpoints without indexed source remain in the snapshot for future resolution. Claim checks emit scry-trace/1 JSON suitable for `scry-cli digest trace FILE`. Suspension is represented as unknown truth with the original status retained on the node.
+
+## Precursor Telemetry, Cloister Boundary, and Inoculation
+
+- **`strain`** (rolling precursor stress score from near-miss `tremor` tags on passing runs):
+  `leyline --root <repo> strain <path-or-symbol> [--tremors <path>] [--window 20] [--format json|marain-v03]`
+  emits `format: "leyline-strain/1"` (or a canonical Marain v0.3 `@strain` + `@tremor` frame) computed from per-model baseline-centered observables `(value - mu_0).max(0.0)` strictly clamped to `[0.0, 1.0]`.
+- **`orth`** (strict bijective wire boundary):
+  pass `--orth` to any Marain v0.3 command or run `leyline orth-check <file|->` to enforce canonical bijective v0.3 wire payloads across cloister walls, failing closed with `E_ORTH_VIOLATION` (exit 1) on loose prose, unpinned `@hearsay`, duplicate attributes, or non-canonical re-encodings.
+- **`foil`** (AST-forged synthetic defect mutant carrying unforgeable simulation marker `@foil sim=true`):
+  `leyline --root <repo> foil <path-or-symbol> [--count 4] [--format json|marain-v03]`
+  emits `format: "leyline-foil/1"` (capped at `<= 16` mutants) tagged with unforgeable `@foil sim=true` and `foil_digest`.
 
 ## Verification
 
