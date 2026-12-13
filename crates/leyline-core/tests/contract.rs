@@ -1,0 +1,358 @@
+use leyline_core::Engine;
+use serde_json::{Value as V, json};
+use std::fs;
+use tempfile::{TempDir, tempdir};
+struct Repo(TempDir, Engine);
+impl Repo {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let e = Engine::open(dir.path(), &dir.path().join("db")).unwrap();
+        Self(dir, e)
+    }
+    fn write(&self, path: &str, s: &str) {
+        fs::write(self.0.path().join(path), s).unwrap();
+    }
+    fn run(&mut self, t: &str, v: V) -> V {
+        self.1.run(t, &v).unwrap()
+    }
+    fn read(&mut self, id: &str) -> V {
+        self.run("read", json!({"symbol_id":id}))
+    }
+    fn anchor(&mut self, n: &V, tier: &str, status: &str) -> V {
+        self.run("claim-check",json!({"action":"anchor","claims":[{"claim_id":tier,"tier":tier,"status":status,"symbol_id":n["symbol_id"],"expected_sig_hash":n["signature_hash"],"expected_body_hash":n["body_hash"],"expected_doc_hash":n["doc_hash"],"bound_ident":"temp"}]}))
+    }
+    fn verify(&mut self, id: &str) -> V {
+        self.run(
+            "claim-check",
+            json!({"action":"verify","claims":[{"claim_id":id}]}),
+        )
+    }
+}
+fn case(label: &str, before: &str, after: &str, change: &str) {
+    let path = if before.contains("def f") {
+        "a.py"
+    } else {
+        "a.rs"
+    };
+    let id = format!("{path}:f");
+    let mut repo = Repo::new();
+    repo.write(path, before);
+    let a = repo.read(&id);
+    assert_eq!(a["status"], "ok", "{label} {a}");
+    for tier in ["impl", "doc", "interface"] {
+        assert_eq!(repo.anchor(&a, tier, "TRUE")["status"], "ok");
+    }
+    if label == "C-10" {
+        assert_eq!(repo.anchor(&a, "ident", "TRUE")["status"], "ok");
+    }
+    repo.write(path, after);
+    let b = repo.read(&id);
+    assert_eq!(b["status"], "ok", "{label} {b}");
+    for field in ["signature_hash", "body_hash", "doc_hash"] {
+        assert_eq!(a[field] != b[field], field == change, "{label} {field} {b}");
+    }
+    for (tier, broken) in [
+        ("impl", matches!(change, "signature_hash" | "body_hash")),
+        ("interface", change == "signature_hash"),
+        ("doc", change == "doc_hash"),
+        ("ident", label == "C-10"),
+    ] {
+        if tier == "ident" && label != "C-10" {
+            continue;
+        }
+        assert_eq!(
+            repo.verify(tier)["nodes"][0]["status"],
+            if broken { "UNKNOWN" } else { "TRUE" },
+            "{label} {tier}"
+        );
+        assert_eq!(
+            b["_meta"]["invalidated_claims"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(tier)),
+            broken
+        );
+    }
+}
+macro_rules! matrix{($(($test:ident,$id:literal,$a:literal,$b:literal,$c:literal)),*)=>{$(#[test]fn $test(){case($id,$a,$b,$c);})*}}
+matrix!(
+    (
+        c01,
+        "C-01",
+        "def f():\n return 1+2",
+        "def f():\n # Add two numbers\n return 1+2",
+        ""
+    ),
+    (
+        c02,
+        "C-02",
+        "def f():\n return [1,\n 2,]",
+        "def f():\n return [1,2]",
+        ""
+    ),
+    (
+        c03,
+        "C-03",
+        "def f():\n \"\"\"Old doc.\"\"\"\n pass",
+        "def f():\n \"\"\"New doc.\"\"\"\n pass",
+        "doc_hash"
+    ),
+    (
+        c04,
+        "C-04",
+        "def f(): return 'hello world'",
+        "def f(): return \"hello world\"",
+        ""
+    ),
+    (
+        c05,
+        "C-05",
+        "def f():\n x=1\n return x",
+        "def f():\n x=1\n\n return x",
+        ""
+    ),
+    (c06, "C-06", "fn f(){inc();}", "fn f(){// inc\ninc();}", ""),
+    (
+        c07,
+        "C-07",
+        "fn f(a:u8,b:u8){}",
+        "fn f(\n a:u8,\n b:u8,\n){}",
+        ""
+    ),
+    (
+        c08,
+        "C-08",
+        "/// Computes result\nfn f(){}",
+        "/// New result\nfn f(){}",
+        "doc_hash"
+    ),
+    (
+        c09,
+        "C-09",
+        "fn f(){let x=10;let y=20;}",
+        "fn f(){let y=20;let x=10;}",
+        "body_hash"
+    ),
+    (
+        c10,
+        "C-10",
+        "fn f(){let temp=2;g(temp);}",
+        "fn f(){let alpha=2;g(alpha);}",
+        ""
+    ),
+    (
+        s01,
+        "S-01",
+        "def f():\n if cond:\n  stmt1()\n  stmt2()",
+        "def f():\n if cond:\n  stmt1()\n stmt2()",
+        "body_hash"
+    ),
+    (
+        s02,
+        "S-02",
+        "def f(port=80): pass",
+        "def f(port=8080): pass",
+        "signature_hash"
+    ),
+    (
+        s03,
+        "S-03",
+        "def f(uid:int): pass",
+        "def f(uid:str): pass",
+        "signature_hash"
+    ),
+    (
+        s04,
+        "S-04",
+        "def f(): return f'{x+1}'",
+        "def f(): return f'{x+2}'",
+        "body_hash"
+    ),
+    (
+        s05,
+        "S-05",
+        "def f(): pass",
+        "@cache\ndef f(): pass",
+        "signature_hash"
+    ),
+    (
+        s06,
+        "S-06",
+        "fn f()->u32{0}",
+        "fn f()->u64{0}",
+        "signature_hash"
+    ),
+    (
+        s07,
+        "S-07",
+        "fn f<T>(){}",
+        "fn f<T: Send>(){}",
+        "signature_hash"
+    ),
+    (s08, "S-08", "fn f(){a+b}", "fn f(){a-b}", "body_hash"),
+    (
+        s09,
+        "S-09",
+        "#[cfg(feature=\"std\")] fn f(){}",
+        "#[cfg(feature=\"alloc\")] fn f(){}",
+        "signature_hash"
+    ),
+    (s10, "S-10", "fn f(){}", "pub fn f(){}", "signature_hash")
+);
+#[test]
+fn quarantine() {
+    let mut r = Repo::new();
+    let id = "a.rs:f";
+    r.write("a.rs", "fn f(){1}");
+    let n = r.read(id);
+    r.anchor(&n, "impl", "FALSE");
+    r.write("a.rs", "fn f(){");
+    let q = r.read(id);
+    assert_eq!(q["body_hash"], n["body_hash"]);
+    assert_eq!(r.verify("impl")["status"], "quarantined");
+    r.write("a.rs", "fn f(){1}");
+    assert_eq!(r.verify("impl")["nodes"][0]["status"], "FALSE");
+    r.write("a.rs", "fn f(){");
+    r.read(id);
+    r.write("a.rs", "fn f(){2}");
+    assert_eq!(
+        r.verify("impl")["_meta"]["invalidated_claims"],
+        json!(["impl"])
+    );
+    assert_eq!(r.verify("impl")["status"], "stale_detected");
+    r.anchor(&n, "interface", "TRUE");
+    fs::remove_file(r.0.path().join("a.rs")).unwrap();
+    assert_eq!(r.verify("interface")["status"], "stale_detected");
+}
+#[test]
+fn hedge() {
+    let mut r = Repo::new();
+    r.write("a.py", "def foo_bar(): pass");
+    for (query, action, exact) in [
+        ("foo_bar", "ok", false),
+        ("foo_bar", "warn", true),
+        ("FOO_BAR", "halt", false),
+    ] {
+        let v = r.run("find", json!({"query":query}));
+        assert_eq!(v["matches"][0]["symbol_id"], "a.py:foo_bar");
+        let signal = &v["_meta"]["loop_signal"];
+        assert_eq!(signal["action"], action);
+        assert_eq!(signal["repeated_exact"], exact);
+    }
+    assert_eq!(r.read("missing")["do_not_infer"], true);
+}
+#[test]
+fn graph() {
+    let mut r = Repo::new();
+    r.write("a.py", "import math\ndef test_x(): x()");
+    let args = json!({"symbol_id":"b.py:x","edge_kinds":["TESTS"],"direction":"in"});
+    assert_eq!(r.run("deps", args.clone())["status"], "not_found");
+    r.write("b.py", "def x(): pass");
+    assert_eq!(
+        r.run("deps", args.clone())["edges"][0]["src_id"],
+        "a.py:test_x"
+    );
+    r.write("c.py", "def x(): pass");
+    assert_eq!(r.run("deps", args)["status"], "not_found");
+    r.run(
+        "ingest-scry",
+        json!({"co_change_ghost_arches":[{"a":"a","b":"b","co_commits":7}]}),
+    );
+    r.write("b.py", "def y(): pass");
+    assert_eq!(
+        r.run(
+            "deps",
+            json!({"symbol_id":"a.py","edge_kinds":["CO_CHANGES_WITH"]})
+        )["edges"][0]["metadata"]["co_commits"],
+        7
+    );
+}
+
+#[test]
+fn hedge_expansion_resets_streak() {
+    let mut r = Repo::new();
+    r.write("a.py", "def x(): pass\ndef y(): pass");
+    for (q, expected) in [
+        ("x", "ok"),
+        ("please show me the function X", "warn"),
+        ("y", "ok"),
+        ("x", "ok"),
+    ] {
+        let v = r.run("find", json!({"query":q,"limit":1}));
+        assert_eq!(v["_meta"]["loop_signal"]["action"], expected, "{v}");
+    }
+}
+
+#[test]
+fn same_mtime_and_persistent_syntax_fault() {
+    let mut r = Repo::new();
+    r.write("a.rs", "fn f(){1}");
+    let file = fs::File::options()
+        .write(true)
+        .open(r.0.path().join("a.rs"))
+        .unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    let a = r.read("a.rs:f");
+    r.anchor(&a, "impl", "TRUE");
+    r.write("a.rs", "fn f(){2}");
+    file.set_modified(time).unwrap();
+    let b = r.read("a.rs:f");
+    assert_ne!(a["body_hash"], b["body_hash"]);
+    assert_eq!(r.anchor(&b, "impl", "TRUE")["status"], "stale_detected");
+    r.anchor(&b, "interface", "TRUE");
+    r.write("a.rs", "fn f(){");
+    assert_eq!(r.verify("interface")["status"], "quarantined");
+    assert_eq!(
+        r.run("index", json!({"finalize":true}))["_meta"]["invalidated_claims"],
+        json!(["interface"])
+    );
+    r.write("a.rs", "fn f(){2}");
+    assert_eq!(r.verify("interface")["status"], "stale_detected");
+}
+
+#[test]
+fn qualified_names_and_bounded_read() {
+    let mut r = Repo::new();
+    r.write("a.py","import math\nclass A:\n @staticmethod\n def f(): return 2\ndef f(): pass\ndef foo(): pass\ndef foos(): pass");
+    let n = r.run(
+        "read",
+        json!({"symbol_id":"a.py:A::f","include_imports":true}),
+    );
+    assert_eq!(n["imports"], json!(["import math"]));
+    assert_eq!(n["source"], "@staticmethod\n def f(): return 2");
+    assert_eq!(
+        r.run("find", json!({"query":"f","detail":"full","limit":10}))["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    r.write("b.rs","struct Bar; impl Bar { pub fn baz(){} } #[cfg(test)] mod tests { #[test] fn check(){Bar::baz();} }");
+    let v = r.run(
+        "deps",
+        json!({"symbol_id":"b.rs:Bar::baz","edge_kinds":["TESTS"]}),
+    );
+    assert_eq!(v["edges"][0]["src_id"], "b.rs:tests::check", "{v}");
+}
+#[test]
+fn additional_canonical_cases() {
+    case("float", "def f(): return 1.0000", "def f(): return 1.0", "");
+    case(
+        "local",
+        "def f():\n t=1\n return t",
+        "def f():\n temp=1\n return temp",
+        "",
+    );
+    case(
+        "attr",
+        "#[doc=\"old\"] fn f(){}",
+        "#[doc=\"new\"] fn f(){}",
+        "doc_hash",
+    );
+    case(
+        "shadow",
+        "fn f(){let x=1; {let x=x+1;} g(x);}",
+        "fn f(){let a=1; {let b=a+1;} g(a);}",
+        "",
+    );
+}

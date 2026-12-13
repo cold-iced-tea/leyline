@@ -1,0 +1,8 @@
+mcp_reagents:
+  leyline:
+    command: ["/absolute/path/leyline", "--root", "/absolute/path/repo", "--db", "/absolute/path/graph.sqlite", "mcp", "--verify-only"]
+    tools:
+      leyline_find: {effect: read}
+      leyline_deps: {effect: read}
+      leyline_read: {effect: read}
+      leyline_claim_check: {effect: read}

@@ -1,0 +1,17 @@
+[package]
+name="leyline-core"
+version="0.1.0"
+edition.workspace=true
+rust-version.workspace=true
+[dependencies]
+anyhow="1"
+serde_json="1"
+rusqlite={version="0.32",features=["bundled"]}
+tree-sitter="0.25"
+tree-sitter-python="0.25"
+tree-sitter-rust="0.24"
+blake3="1"
+sha2="0.10"
+ignore="0.4"
+[dev-dependencies]
+tempfile="3"

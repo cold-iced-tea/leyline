@@ -1,0 +1,26 @@
+mod db;
+mod parse;
+mod query;
+mod sigil;
+use anyhow::{Context, Result, ensure};
+pub use db::Engine;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value as V, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn required<'a>(v: &'a V, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("expected nonempty {key}"))
+}

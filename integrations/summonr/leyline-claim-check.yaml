@@ -1,0 +1,22 @@
+ritual: leyline-claim-check
+description: Query Leyline claim_check in the configured source tree.
+inputs:
+  task_id: {type: string}
+  claims: {type: list}
+reagents:
+  leyline: {select: [leyline_claim_check]}
+requires:
+  - {reagent: leyline, action: leyline_claim_check}
+mana: {requests: 0, tokens: 8192, tool_calls: 1, time: 60s}
+steps:
+  - id: graph
+    operation: leyline.leyline_claim_check
+    arguments:
+      task_id: "${inputs.task_id}"
+      claims: "${inputs.claims}"
+      action: verify
+  - id: fresh
+    assert: steps.graph.output.status == "ok"
+    message: "Leyline verification failed"
+return:
+  result: "${steps.graph.output}"

@@ -1,0 +1,22 @@
+ritual: leyline-deps
+description: Query Leyline deps in the configured source tree.
+inputs:
+  task_id: {type: string}
+  symbol_id: {type: string}
+  direction: {type: string, default: both}
+  edge_kinds: {type: list, default: [CALLS, TESTS, USES_TYPE, CO_CHANGES_WITH]}
+reagents:
+  leyline: {select: [leyline_deps]}
+requires:
+  - {reagent: leyline, action: leyline_deps}
+mana: {requests: 0, tokens: 8192, tool_calls: 1, time: 60s}
+steps:
+  - id: graph
+    operation: leyline.leyline_deps
+    arguments:
+      task_id: "${inputs.task_id}"
+      symbol_id: "${inputs.symbol_id}"
+      direction: "${inputs.direction}"
+      edge_kinds: "${inputs.edge_kinds}"
+return:
+  result: "${steps.graph.output}"

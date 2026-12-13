@@ -1,0 +1,20 @@
+ritual: leyline-read
+description: Query Leyline read in the configured source tree.
+inputs:
+  task_id: {type: string}
+  symbol_id: {type: string}
+  include_imports: {type: boolean, default: false}
+reagents:
+  leyline: {select: [leyline_read]}
+requires:
+  - {reagent: leyline, action: leyline_read}
+mana: {requests: 0, tokens: 8192, tool_calls: 1, time: 60s}
+steps:
+  - id: graph
+    operation: leyline.leyline_read
+    arguments:
+      task_id: "${inputs.task_id}"
+      symbol_id: "${inputs.symbol_id}"
+      include_imports: "${inputs.include_imports}"
+return:
+  result: "${steps.graph.output}"

@@ -1,0 +1,22 @@
+ritual: leyline-find
+description: Query Leyline find in the configured source tree.
+inputs:
+  task_id: {type: string}
+  query: {type: string}
+  limit: {type: integer, default: 10}
+  detail: {type: string, default: preview}
+reagents:
+  leyline: {select: [leyline_find]}
+requires:
+  - {reagent: leyline, action: leyline_find}
+mana: {requests: 0, tokens: 8192, tool_calls: 1, time: 60s}
+steps:
+  - id: graph
+    operation: leyline.leyline_find
+    arguments:
+      task_id: "${inputs.task_id}"
+      query: "${inputs.query}"
+      limit: "${inputs.limit}"
+      detail: "${inputs.detail}"
+return:
+  result: "${steps.graph.output}"
