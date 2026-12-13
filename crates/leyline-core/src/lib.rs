@@ -4,7 +4,9 @@ mod parse;
 mod query;
 mod sigil;
 use anyhow::{Context, Result, ensure};
-pub use db::Engine;
+pub use ::marain as marain_codec;
+pub use db::{CURRENT_SCHEMA_VERSION, Engine};
+pub use marain::{parse_v03_illocution, render_ego_v03, render_v03};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
 use std::{

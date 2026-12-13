@@ -208,7 +208,25 @@ impl Extract<'_> {
                         f = f.child_by_field_name("function").unwrap_or(f)
                     }
                     if matches!(f.kind(), "identifier" | "scoped_identifier") {
-                        self.reference(parent, read(f), "CALLS", n)?;
+                        let target = read(f);
+                        let is_rust_prelude_variant = self.rust
+                            && matches!(
+                                target,
+                                "Ok" | "Err"
+                                    | "Some"
+                                    | "Result::Ok"
+                                    | "Result::Err"
+                                    | "Option::Some"
+                                    | "std::result::Result::Ok"
+                                    | "std::result::Result::Err"
+                                    | "std::option::Option::Some"
+                                    | "core::result::Result::Ok"
+                                    | "core::result::Result::Err"
+                                    | "core::option::Option::Some"
+                            );
+                        if !is_rust_prelude_variant {
+                            self.reference(parent, target, "CALLS", n)?;
+                        }
                     }
                 }
             }

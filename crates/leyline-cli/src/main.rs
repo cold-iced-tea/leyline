@@ -12,6 +12,8 @@ use std::{
 enum Format {
     Json,
     Marain,
+    #[value(name = "marain-v03")]
+    MarainV03,
 }
 
 fn execute(
@@ -22,6 +24,7 @@ fn execute(
 ) -> Result<(Value, String)> {
     match format {
         Format::Marain => engine.run_marain(tool, args),
+        Format::MarainV03 => engine.run_marain_v03(tool, args),
         Format::Json => {
             let value = engine.run(tool, args)?;
             let text = value.to_string();
@@ -30,12 +33,20 @@ fn execute(
     }
 }
 
+/// On-demand Rust and Python symbol indexer, graph query engine, and MCP server.
 #[derive(Parser)]
+#[command(
+    version,
+    about = "On-demand Rust and Python symbol indexer, dependency graph, and claim verifier"
+)]
 struct Cli {
+    /// Repository root directory to index and query.
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
+    /// Path to the SQLite WAL cache database (defaults to ~/.cache/leyline/<hash>.sqlite).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
+    /// Task identifier used to isolate loop-detection and claim-check tracking.
     #[arg(long, global = true, default_value = "cli")]
     task_id: String,
     #[command(subcommand)]
@@ -43,51 +54,80 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Index or refresh Rust and Python source files under --root.
     Index {
+        /// Finalize suspended parse faults and invalidate stale claims.
         #[arg(long)]
         finalize: bool,
     },
+    /// Search symbols, signatures, files, and bodies by query string.
     Find {
+        /// Output format (json, marain, or marain-v03).
         #[arg(long, value_enum, default_value = "json")]
         format: Format,
+        /// Search query (symbol name, path fragment, or keywords).
         query: String,
+        /// Restrict matches to a specific symbol kind (e.g. function, method, struct, file).
         #[arg(long)]
         kind: Option<String>,
+        /// Level of detail to return: fold, preview, or full.
         #[arg(long, default_value = "preview")]
         detail: String,
+        /// Maximum number of matches to return (capped at 3 for full detail).
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Read a symbol's full source code and interface/body/doc hashes.
     Read {
+        /// Output format (json, marain, or marain-v03).
         #[arg(long, value_enum, default_value = "json")]
         format: Format,
+        /// Exact symbol ID (path:scope::name) or repository-relative file path.
         symbol_id: String,
+        /// Include file-level import declarations alongside the symbol source.
         #[arg(long)]
         include_imports: bool,
     },
+    /// Inspect one-hop dependency edges for an indexed symbol or file.
     Deps {
+        /// Output format (json, marain, or marain-v03).
         #[arg(long, value_enum, default_value = "json")]
         format: Format,
+        /// Exact symbol ID (path:scope::name) or repository-relative file path.
         symbol_id: String,
+        /// Edge traversal direction: in, out, or both.
         #[arg(long, default_value = "both")]
         direction: String,
+        /// Comma-separated edge kinds to include (e.g. CALLS,TESTS,USES_TYPE,CO_CHANGES_WITH).
         #[arg(long, value_delimiter = ',')]
         edge_kinds: Option<Vec<String>>,
+        /// Traversal depth (currently fixed at 1 hop).
         #[arg(long, default_value_t = 1)]
         hops: u8,
+        /// Emit a bounded @ego neighborhood view (with --format marain-v03).
+        #[arg(long)]
+        ego: bool,
     },
+    /// Anchor or verify hash-pinned claims against live indexed symbols.
     ClaimCheck {
+        /// Action to perform: anchor or verify.
         #[arg(long)]
         action: String,
+        /// JSON array of claim objects, or '-' to read JSON from stdin.
         #[arg(long)]
         claims: String,
+        /// Finalize suspended parse faults before evaluating claims.
         #[arg(long)]
         finalize: bool,
     },
+    /// Ingest a Scry repository digest JSON file to populate co-change edges.
     IngestScry {
+        /// Path to the Scry repo digest JSON file.
         file: PathBuf,
     },
+    /// Run the Leyline MCP server over stdio.
     Mcp {
+        /// Disable claim anchoring and allow read/verify operations only.
         #[arg(long)]
         verify_only: bool,
     },
@@ -139,9 +179,10 @@ fn main() -> Result<ExitCode> {
             direction,
             edge_kinds,
             hops,
+            ego,
         } => (
             "deps",
-            json!({"symbol_id":symbol_id,"direction":direction,"edge_kinds":edge_kinds,"hops":hops}),
+            json!({"symbol_id":symbol_id,"direction":direction,"edge_kinds":edge_kinds,"hops":hops,"ego":ego}),
         ),
         Command::ClaimCheck {
             action,
@@ -181,7 +222,7 @@ fn tools(verify_only: bool) -> Value {
     let spec = |name: &str, desc: &str, mut props: Value, mut required: Vec<&str>| {
         props["task_id"] = string.clone();
         if name != "claim_check" {
-            props["format"] = json!({"type":"string","enum":["marain","json"],"default":"marain"});
+            props["format"] = json!({"type":"string","enum":["marain","marain-v03","json"],"default":"marain"});
         }
         required.push("task_id");
         json!({"name":format!("leyline_{name}"),"description":desc,"annotations":{"readOnlyHint":verify_only||name!="claim_check"},"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
@@ -189,14 +230,14 @@ fn tools(verify_only: bool) -> Value {
     json!([
         spec(
             "find",
-            "Search True Names, signatures, files, and symbol bodies.",
+            "Search symbol IDs, signatures, files, and symbol bodies.",
             json!({"query":string,"kind":string,"detail":{"enum":["fold","preview","full"]},"limit":{"type":"integer","minimum":1}}),
             vec!["query"]
         ),
         spec(
             "deps",
             "Read one hop of typed graph edges.",
-            json!({"symbol_id":string,"direction":{"enum":["in","out","both"]},"edge_kinds":{"type":"array","items":string},"hops":{"const":1}}),
+            json!({"symbol_id":string,"direction":{"enum":["in","out","both"]},"edge_kinds":{"type":"array","items":string},"hops":{"const":1},"ego":{"type":"boolean"}}),
             vec!["symbol_id"]
         ),
         spec(
@@ -244,7 +285,8 @@ fn call(engine: &mut Engine, p: &Value, verify_only: bool) -> Result<Value> {
         None => Format::Marain,
         Some(v) if v == "json" => Format::Json,
         Some(v) if v == "marain" => Format::Marain,
-        _ => anyhow::bail!("format must be marain or json"),
+        Some(v) if v == "marain-v03" => Format::MarainV03,
+        _ => anyhow::bail!("format must be marain, marain-v03, or json"),
     };
     let (value, text) = execute(engine, &name[8..].replace('_', "-"), &args, format)?;
     Ok(

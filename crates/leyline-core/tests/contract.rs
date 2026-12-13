@@ -253,7 +253,9 @@ fn graph() {
         "a.py:test_x"
     );
     r.write("c.py", "def x(): pass");
-    assert_eq!(r.run("deps", args)["status"], "not_found");
+    let empty_deps = r.run("deps", args);
+    assert_eq!(empty_deps["status"], "ok");
+    assert_eq!(empty_deps["edges"], json!([]));
     r.run(
         "ingest-scry",
         json!({"co_change_ghost_arches":[{"a":"a","b":"b","co_commits":7}]}),
@@ -569,5 +571,259 @@ fn tier3_relaxed_or_fallback_for_prose_queries() {
     assert_eq!(
         r.run("find", json!({"query":"saturating_add unexpected overflow"}))["status"],
         "not_found"
+    );
+}
+
+#[test]
+fn threat5_sqlite_schema_version_mismatch_rebuilds_cleanly() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("lib.rs"), "pub fn alpha() -> u32 { 42 }\n").unwrap();
+    let db_path = dir.path().join("cache.sqlite");
+    let canonical_root = src_dir.canonicalize().unwrap();
+
+    // Seed a mismatched-version SQLite DB (user_version=99) belonging to this repo.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE project(root TEXT PRIMARY KEY);
+             CREATE TABLE future_only_table(x INT);
+             PRAGMA user_version=99;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project VALUES(?)",
+            [canonical_root.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+
+    // Engine::open must rebuild cleanly instead of failing with `unsupported schema version`.
+    let mut engine = Engine::open(&src_dir, &db_path).expect("schema mismatch should rebuild");
+    let found = engine.run("find", &json!({"query": "alpha"})).unwrap();
+    assert_eq!(found["status"], "ok");
+    assert_eq!(found["matches"][0]["symbol_id"], "lib.rs:alpha");
+
+    // Verify the rebuilt DB has CURRENT_SCHEMA_VERSION.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, leyline_core::CURRENT_SCHEMA_VERSION);
+    drop(conn);
+
+    // Cross-project safety: a mismatched DB belonging to ANOTHER root must still be rejected.
+    let other_dir = dir.path().join("other_repo");
+    fs::create_dir_all(&other_dir).unwrap();
+    let foreign_db = dir.path().join("foreign.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project(root TEXT PRIMARY KEY);
+             INSERT INTO project VALUES('/nonexistent/other/project');
+             PRAGMA user_version=99;",
+        )
+        .unwrap();
+    }
+    let err = Engine::open(&other_dir, &foreign_db).err().unwrap();
+    assert!(
+        err.to_string().contains("database belongs to another project"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn stage4_foreign_db_and_symlink_guards_fail_closed() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("lib.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+    // 1. Foreign SQLite DB with user_version=20 and no `project` table must error and remain intact.
+    let foreign_v20 = dir.path().join("foreign_v20.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign_v20).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE secrets(k TEXT PRIMARY KEY, v TEXT);
+             INSERT INTO secrets VALUES('token', 'keep_me');
+             PRAGMA user_version=20;",
+        )
+        .unwrap();
+    }
+    assert!(
+        Engine::open(&src_dir, &foreign_v20).is_err(),
+        "foreign user_version=20 DB without project table must fail closed"
+    );
+    {
+        let conn = rusqlite::Connection::open(&foreign_v20).unwrap();
+        let val: String = conn
+            .query_row("SELECT v FROM secrets WHERE k='token'", [], |r| r.get(0))
+            .expect("foreign DB table must remain intact");
+        assert_eq!(val, "keep_me");
+    }
+
+    // 2. Non-empty user_version=0 foreign DB must error and remain intact.
+    let foreign_v0 = dir.path().join("foreign_v0.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign_v0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes(body TEXT);
+             INSERT INTO notes VALUES('do_not_clobber');",
+        )
+        .unwrap();
+    }
+    assert!(
+        Engine::open(&src_dir, &foreign_v0).is_err(),
+        "non-empty user_version=0 foreign DB must fail closed"
+    );
+    {
+        let conn = rusqlite::Connection::open(&foreign_v0).unwrap();
+        let val: String = conn
+            .query_row("SELECT body FROM notes", [], |r| r.get(0))
+            .expect("non-empty v0 foreign DB must remain intact");
+        assert_eq!(val, "do_not_clobber");
+    }
+
+    // 3. Symlinked --db and -wal must error without modifying or unlinking the target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let target_file = dir.path().join("victim.txt");
+        fs::write(&target_file, "precious-data").unwrap();
+
+        let symlink_db = dir.path().join("link.sqlite");
+        symlink(&target_file, &symlink_db).unwrap();
+        assert!(
+            Engine::open(&src_dir, &symlink_db).is_err(),
+            "symlinked --db must be rejected"
+        );
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "precious-data");
+
+        let real_db = dir.path().join("real.sqlite");
+        let wal_target = dir.path().join("wal_victim.txt");
+        fs::write(&wal_target, "precious-wal").unwrap();
+        let symlink_wal = dir.path().join("real.sqlite-wal");
+        symlink(&wal_target, &symlink_wal).unwrap();
+        assert!(
+            Engine::open(&src_dir, &real_db).is_err(),
+            "symlinked -wal must be rejected"
+        );
+        assert_eq!(fs::read_to_string(&wal_target).unwrap(), "precious-wal");
+    }
+}
+
+#[test]
+fn stage4_deps_empty_filtered_edges_vs_missing_symbol_and_clean_notes() {
+    let mut r = Repo::new();
+    r.write("lib.rs", "pub fn isolated() -> u32 { 7 }\n");
+
+    // Existing symbol with 0 matching filtered edges returns status=ok and @none (not @not_found).
+    let args = json!({
+        "symbol_id": "lib.rs:isolated",
+        "direction": "in",
+        "edge_kinds": ["CALLS", "TESTS"]
+    });
+    let (res, wire) = r.1.run_marain("deps", &args).unwrap();
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["edges"], json!([]), "{res}");
+    assert!(
+        wire.contains("@none scope=lib.rs:isolated dir=in kind=\"CALLS,TESTS\""),
+        "expected @none marker, got:\n{wire}"
+    );
+    assert!(!wire.contains("@not_found"), "{wire}");
+    assert!(marain::decode(&wire).is_ok());
+
+    let (_, wire_v03) = r.1.run_marain_v03("deps", &args).unwrap();
+    assert!(
+        wire_v03.contains("@none scope=lib.rs:isolated dir=in kind=\"CALLS,TESTS\""),
+        "{wire_v03}"
+    );
+    assert!(marain::decode(&wire_v03).is_ok());
+
+    // Genuinely missing symbol still returns not_found with clean user-facing note (no "True Name").
+    let missing = r.run(
+        "deps",
+        json!({
+            "symbol_id": "lib.rs:does_not_exist",
+            "direction": "in",
+            "edge_kinds": ["CALLS", "TESTS"]
+        }),
+    );
+    assert_eq!(missing["status"], "not_found", "{missing}");
+    assert_eq!(missing["do_not_infer"], true, "{missing}");
+    let note = missing["note"].as_str().unwrap_or_default();
+    assert!(
+        !note.contains("True Name"),
+        "note must not contain unexplained jargon: {note}"
+    );
+}
+
+#[test]
+fn stage4_rust_err_constructor_does_not_emit_false_calls_to_fromstr_err() {
+    let mut r = Repo::new();
+    r.write(
+        "lib.rs",
+        r#"use std::str::FromStr;
+
+pub struct Token;
+
+impl FromStr for Token {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err("empty".to_owned());
+        }
+        if s == "a" {
+            return Err("a".to_owned());
+        }
+        if s == "b" {
+            return Err("b".to_owned());
+        }
+        Ok(Token)
+    }
+}
+
+pub fn parse_many(s: &str) -> Result<Option<Token>, String> {
+    if s.is_empty() {
+        return Err("bad".to_owned());
+    }
+    Ok(Some(Token))
+}
+"#,
+    );
+
+    let deps = r.run(
+        "deps",
+        json!({
+            "symbol_id": "lib.rs:Token as FromStr::from_str",
+            "direction": "out",
+            "edge_kinds": ["CALLS"]
+        }),
+    );
+    assert_eq!(deps["status"], "ok", "{deps}");
+    let edges = deps["edges"].as_array().unwrap();
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e["dst_id"].as_str().unwrap_or_default().ends_with("::Err")),
+        "Err(...) must not emit false-positive CALLS edges to FromStr::Err: {edges:?}"
+    );
+
+    let parse_deps = r.run(
+        "deps",
+        json!({
+            "symbol_id": "lib.rs:parse_many",
+            "direction": "out",
+            "edge_kinds": ["CALLS"]
+        }),
+    );
+    assert_eq!(parse_deps["status"], "ok", "{parse_deps}");
+    assert!(
+        parse_deps["edges"].as_array().unwrap().is_empty(),
+        "Ok/Err/Some constructors must not emit false-positive CALLS edges: {parse_deps}"
     );
 }
