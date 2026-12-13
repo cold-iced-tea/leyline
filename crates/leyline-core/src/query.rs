@@ -70,7 +70,7 @@ fn query_tokens(q: &str, keep_colon: bool) -> Vec<&str> {
         })
         .collect()
 }
-fn fts_terms(tokens: &[&str], prefix: bool) -> String {
+fn fts_terms(tokens: &[&str], prefix: bool, op: &str) -> String {
     tokens
         .iter()
         .map(|s| {
@@ -81,7 +81,99 @@ fn fts_terms(tokens: &[&str], prefix: bool) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" AND ")
+        .join(op)
+}
+fn is_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "of"
+            | "with"
+            | "by"
+            | "from"
+            | "into"
+            | "onto"
+            | "when"
+            | "where"
+            | "which"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "and"
+            | "or"
+            | "not"
+            | "no"
+            | "if"
+            | "can"
+            | "may"
+            | "will"
+            | "does"
+            | "do"
+            | "did"
+            | "has"
+            | "have"
+            | "had"
+            | "it"
+            | "its"
+            | "as"
+            | "via"
+            | "over"
+            | "under"
+            | "after"
+            | "before"
+            | "during"
+            | "without"
+            | "within"
+            | "than"
+            | "then"
+            | "also"
+            | "only"
+            | "more"
+            | "most"
+            | "some"
+            | "any"
+            | "all"
+            | "each"
+            | "every"
+            | "both"
+            | "either"
+            | "neither"
+            | "but"
+            | "so"
+            | "yet"
+            | "because"
+            | "while"
+            | "until"
+            | "unless"
+    )
+}
+fn relaxed_tokens(q: &str) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for tok in q.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if tok.len() < 3 {
+            continue;
+        }
+        let lower = tok.to_lowercase();
+        if is_stopword(&lower) || !seen.insert(lower) {
+            continue;
+        }
+        out.push(tok);
+    }
+    out
 }
 pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     let q = required(a, "query")?.trim();
@@ -94,7 +186,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         .as_u64()
         .unwrap_or(10)
         .min(if detail == "full" { 3 } else { 100 });
-    let terms = fts_terms(&query_tokens(q, true), true);
+    let terms = fts_terms(&query_tokens(q, true), true, " AND ");
     if terms.is_empty() {
         return Ok(miss());
     }
@@ -111,7 +203,7 @@ ORDER BY n.id=?3 DESC,n.name=?3 DESC,h.rank IS NULL,h.rank,n.id LIMIT ?4");
     if matches.len() < limit as usize && !q.contains("::") {
         let body_tokens = query_tokens(q, false);
         if body_tokens.iter().any(|t| t.len() >= 3) {
-            let body_terms = fts_terms(&body_tokens, false);
+            let body_terms = fts_terms(&body_tokens, false, " AND ");
             let seen: HashSet<String> = matches
                 .iter()
                 .filter_map(|v| v["symbol_id"].as_str().map(str::to_owned))
@@ -136,6 +228,59 @@ ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
                 matches.push(row);
                 if matches.len() >= limit as usize {
                     break;
+                }
+            }
+        }
+    }
+    if matches.is_empty() && q.contains(char::is_whitespace) {
+        let tokens = relaxed_tokens(q);
+        if tokens.len() >= 2 {
+            let or_terms = fts_terms(&tokens, false, " OR ");
+            let mut seen = HashSet::new();
+            let header_sql = format!(
+                "WITH relaxed_header AS MATERIALIZED (SELECT rowid,bm25(nodes_fts) AS rank FROM nodes_fts WHERE nodes_fts MATCH ?1)
+SELECT {COLUMNS} FROM nodes n JOIN relaxed_header h ON h.rowid=n.rowid
+WHERE n.quarantined=0 AND n.kind!='file' AND (?2 IS NULL OR n.kind=?2)
+ORDER BY h.rank,n.id LIMIT ?3"
+            );
+            let header_matches = db
+                .prepare(&header_sql)?
+                .query_map(params![or_terms, a["kind"].as_str(), limit], |r| {
+                    node(r, detail == "fold")
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for mut row in header_matches {
+                if let Some(id) = row["symbol_id"].as_str() {
+                    seen.insert(id.to_owned());
+                }
+                row["match_kind"] = json!("relaxed");
+                matches.push(row);
+                if matches.len() >= limit as usize {
+                    break;
+                }
+            }
+            if matches.len() < limit as usize {
+                let body_sql = format!(
+                    "WITH relaxed_body AS MATERIALIZED (SELECT nb.node_id,bm25(nodes_body_fts) AS rank FROM nodes_body_fts f JOIN node_bodies nb ON nb.rowid=f.rowid WHERE nodes_body_fts MATCH ?1)
+SELECT {COLUMNS} FROM nodes n JOIN relaxed_body b ON b.node_id=n.id
+WHERE n.quarantined=0 AND n.kind!='file' AND (?2 IS NULL OR n.kind=?2)
+ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
+                );
+                let body_matches = db
+                    .prepare(&body_sql)?
+                    .query_map(params![or_terms, a["kind"].as_str(), limit], |r| {
+                        node(r, detail == "fold")
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for mut row in body_matches {
+                    if row["symbol_id"].as_str().is_some_and(|id| seen.contains(id)) {
+                        continue;
+                    }
+                    row["match_kind"] = json!("relaxed");
+                    matches.push(row);
+                    if matches.len() >= limit as usize {
+                        break;
+                    }
                 }
             }
         }

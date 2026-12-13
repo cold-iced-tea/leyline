@@ -68,8 +68,14 @@ fn symbol(row: &V, read: bool, detail: &str) -> String {
         row["start_line"],
         row["end_line"]
     );
-    if !read && row["match_kind"] == "body" {
-        out.push_str(" match=body");
+    if !read
+        && let Some(kind) = row["match_kind"].as_str()
+    {
+        match kind {
+            "body" => out.push_str(" match=body"),
+            "relaxed" => out.push_str(" match=relaxed"),
+            _ => {}
+        }
     }
     if read {
         write!(out, " doc={}", short(&row["doc_hash"])).unwrap();
@@ -180,18 +186,20 @@ mod tests {
                 format!("{header}{span}{suffix}")
             );
         }
-        let mut body_row = fixture();
-        body_row["match_kind"] = json!("body");
-        let body_hits = json!({"matches":[body_row],"_meta":body_row["_meta"]});
-        for (detail, suffix) in [
-            ("fold", " match=body"),
-            ("preview", " match=body :: def f():"),
-            ("full", " match=body :: def f():\n  def f():\n      pass"),
-        ] {
-            assert_eq!(
-                render("find", &json!({"detail":detail}), &body_hits),
-                format!("{header}{span}{suffix}")
-            );
+        for (match_kind, tag) in [("body", " match=body"), ("relaxed", " match=relaxed")] {
+            let mut tagged = fixture();
+            tagged["match_kind"] = json!(match_kind);
+            let tagged_hits = json!({"matches":[tagged],"_meta":tagged["_meta"]});
+            for (detail, suffix) in [
+                ("fold", tag.to_owned()),
+                ("preview", format!("{tag} :: def f():")),
+                ("full", format!("{tag} :: def f():\n  def f():\n      pass")),
+            ] {
+                assert_eq!(
+                    render("find", &json!({"detail":detail}), &tagged_hits),
+                    format!("{header}{span}{suffix}")
+                );
+            }
         }
     }
 

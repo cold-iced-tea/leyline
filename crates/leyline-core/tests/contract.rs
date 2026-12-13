@@ -494,3 +494,80 @@ fn body_fts_skips_qualified_short_and_prefix_false_positives() {
     )
     .unwrap();
 }
+
+#[test]
+fn tier3_relaxed_or_fallback_for_prose_queries() {
+    let mut r = Repo::new();
+    r.write(
+        "bytes_mut.rs",
+        "pub struct BytesMut;\nimpl BytesMut {\n    pub fn reserve(&mut self, additional: usize) -> usize {\n        additional.saturating_add(16)\n    }\n}\nfn unrelated() -> usize { let foo = 1; let bar = 2; foo + bar }\n",
+    );
+
+    // Multi-word prose query with extra English words not in code triggers Tier 3 (header hit before body hit).
+    let prose = r.run(
+        "find",
+        json!({"query":"BytesMut::reserve integer overflow"}),
+    );
+    assert_eq!(prose["status"], "ok", "{prose}");
+    let prose_hits = prose["matches"].as_array().unwrap();
+    assert!(
+        prose_hits
+            .iter()
+            .any(|m| m["symbol_id"] == "bytes_mut.rs:BytesMut::reserve"),
+        "{prose}"
+    );
+    for m in prose_hits {
+        assert_eq!(m["match_kind"], "relaxed", "{prose}");
+        assert_ne!(m["kind"], "file", "{prose}");
+    }
+
+    // Body-only prose query with an extra English word matches via Tier 3 in both JSON and Marain.
+    let (body_prose, marain) = r
+        .1
+        .run_marain("find", &json!({"query":"saturating_add unexpected overflow"}))
+        .unwrap();
+    assert_eq!(body_prose["status"], "ok", "{body_prose}");
+    assert_eq!(
+        body_prose["matches"][0]["symbol_id"],
+        "bytes_mut.rs:BytesMut::reserve"
+    );
+    assert_eq!(body_prose["matches"][0]["match_kind"], "relaxed");
+    assert!(
+        marain.contains("bytes_mut.rs:BytesMut::reserve [method L3-5]")
+            && marain.contains(" match=relaxed :: "),
+        "{marain}"
+    );
+
+    // Strict qualified lookups with no whitespace STILL return not_found.
+    assert_eq!(r.run("find", json!({"query":"S::m"}))["status"], "not_found");
+    assert_eq!(
+        r.run("find", json!({"query":"Foo::bar"}))["status"],
+        "not_found"
+    );
+
+    // When Tier 1 or Tier 2 matches, Tier 3 does NOT fire even if limit > matches.len().
+    let tier1 = r.run("find", json!({"query":"reserve","limit":10}));
+    assert_eq!(tier1["status"], "ok");
+    assert!(
+        tier1["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("match_kind") != Some(&json!("relaxed"))),
+        "{tier1}"
+    );
+    let tier2 = r.run("find", json!({"query":"saturating_add","limit":10}));
+    assert_eq!(tier2["status"], "ok");
+    assert_eq!(tier2["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(tier2["matches"][0]["match_kind"], "body");
+
+    // Quarantined symbols are excluded from Tier 3.
+    r.write(
+        "bytes_mut.rs",
+        "pub struct BytesMut;\nimpl BytesMut {\n    pub fn reserve(&mut self, additional: usize) -> usize {\n",
+    );
+    assert_eq!(
+        r.run("find", json!({"query":"saturating_add unexpected overflow"}))["status"],
+        "not_found"
+    );
+}
