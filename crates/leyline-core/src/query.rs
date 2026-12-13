@@ -221,7 +221,10 @@ ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for mut row in body_matches {
-                if row["symbol_id"].as_str().is_some_and(|id| seen.contains(id)) {
+                if row["symbol_id"]
+                    .as_str()
+                    .is_some_and(|id| seen.contains(id))
+                {
                     continue;
                 }
                 row["match_kind"] = json!("body");
@@ -273,7 +276,10 @@ ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for mut row in body_matches {
-                    if row["symbol_id"].as_str().is_some_and(|id| seen.contains(id)) {
+                    if row["symbol_id"]
+                        .as_str()
+                        .is_some_and(|id| seen.contains(id))
+                    {
                         continue;
                     }
                     row["match_kind"] = json!("relaxed");
@@ -306,11 +312,10 @@ pub fn deps(db: &Connection, a: &V) -> Result<V> {
         matches!(dir, "in" | "out" | "both") && a["hops"].as_u64().unwrap_or(1) == 1,
         "expected one hop and in/out/both"
     );
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?)",
-        [id],
-        |r| r.get(0),
-    )?;
+    let exists: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?)", [id], |r| {
+            r.get(0)
+        })?;
     if !exists {
         return Ok(miss());
     }
