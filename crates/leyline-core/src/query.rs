@@ -1,6 +1,6 @@
 use super::*;
 fn miss() -> V {
-    json!({"status":"not_found","do_not_infer":true,"note":"Try an exact True Name or repository-relative file path."})
+    json!({"status":"not_found","do_not_infer":true,"note":"Try an exact symbol ID (path:scope::name) or repository-relative file path."})
 }
 const COLUMNS: &str = "n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte";
 fn node(r: &rusqlite::Row, fold: bool) -> rusqlite::Result<V> {
@@ -306,6 +306,14 @@ pub fn deps(db: &Connection, a: &V) -> Result<V> {
         matches!(dir, "in" | "out" | "both") && a["hops"].as_u64().unwrap_or(1) == 1,
         "expected one hop and in/out/both"
     );
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(miss());
+    }
     let mut edges = vec![];
     let mut tree = id.to_string();
     let mut stmt=db.prepare("SELECT src_id,dst_id,kind,confidence,metadata_json FROM edges WHERE src_id=? OR dst_id=? ORDER BY kind,src_id,dst_id,id")?;
@@ -327,9 +335,6 @@ pub fn deps(db: &Connection, a: &V) -> Result<V> {
         };
         tree.push_str(&format!("\n  {arrow} {k} {other}"));
         edges.push(json!({"src_id":src,"dst_id":dst,"kind":k,"confidence":r.get::<_,String>(3)?,"metadata":serde_json::from_str::<V>(&r.get::<_,String>(4)?)?}));
-    }
-    if edges.is_empty() {
-        return Ok(miss());
     }
     Ok(json!({"status":"ok","tree":tree,"edges":edges}))
 }

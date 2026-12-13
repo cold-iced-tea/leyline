@@ -145,18 +145,42 @@ fn marain_stdio_and_cli() {
         "find",
         json!({"query":"lib.rs:f","detail":"full","limit":1}),
     );
-    assert!(text(&full).ends_with(" :: fn f()\n  fn f(){ g(); }"));
+    assert!(
+        text(&full).ends_with(" :: fn f()\n@src 14\nfn f(){ g(); }"),
+        "{}",
+        text(&full)
+    );
     let deps = call(
         "deps",
         json!({"format":"marain","symbol_id":"lib.rs:f","edge_kinds":["CALLS"]}),
     );
-    assert!(text(&deps).ends_with("  --[CALLS static_heuristic]--> lib.rs:g"));
+    assert!(
+        text(&deps).ends_with("@ lib.rs:f\n  heuristic out CALLS 1 sites=1\n    lib.rs:g"),
+        "{}",
+        text(&deps)
+    );
+    let deps_v03 = call(
+        "deps",
+        json!({"format":"marain-v03","symbol_id":"lib.rs:f","edge_kinds":["CALLS"],"ego":true}),
+    );
+    assert!(text(&deps_v03).starts_with("@ok/0.3 task=m "));
+    assert!(text(&deps_v03).contains(" act=ASSERT dur=durable\n@ego focus=lib.rs:f "));
+    assert!(text(&deps_v03).contains("  current-attention lib.rs:g "));
     let read = call(
         "read",
         json!({"format":"marain","symbol_id":"lib.rs:f","include_imports":true}),
     );
     assert!(text(&read).contains("\n@sym lib.rs:f "));
-    assert!(text(&read).ends_with("@imports\nuse std::fs;\n@src\nfn f(){ g(); }"));
+    assert!(
+        text(&read).ends_with("@imports 1\n  use std::fs;\n@src 14\nfn f(){ g(); }"),
+        "{}",
+        text(&read)
+    );
+    // Track D3: every MCP marain/marain-v03 response must decode cleanly via marain::decode
+    for wire in [text(&fold), text(&full), text(&deps), text(&deps_v03), text(&read)] {
+        leyline_core::marain_codec::decode(&wire)
+            .unwrap_or_else(|e| panic!("marain::decode failed: {e}\nwire:\n{wire}"));
+    }
     let json_read = call(
         "read",
         json!({"format":"json","symbol_id":"lib.rs:f","include_imports":true}),
@@ -167,7 +191,12 @@ fn marain_stdio_and_cli() {
         json_read["structuredContent"]
     );
     let missing = call("find", json!({"query":"absent","format":"marain"}));
-    assert!(text(&missing).ends_with(r#"@not_found do_not_infer=true query="absent""#));
+    assert!(
+        text(&missing).ends_with("@not_found do_not_infer=true query=absent"),
+        "{}",
+        text(&missing)
+    );
+    leyline_core::marain_codec::decode(&text(&missing)).unwrap();
     assert_eq!(
         call("read", json!({"symbol_id":"lib.rs:f","format":"yaml"}))["isError"],
         true
@@ -289,4 +318,164 @@ fn body_fts_cli_and_mcp_formats() {
 
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn d3_cli_version_flag() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(env!("CARGO_PKG_VERSION")),
+            "{flag} stdout `{stdout}` missing version {}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+}
+
+#[test]
+fn d3_wal_rebuild_diagnostic_and_fail_closed_claim_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn verify() -> bool { true }\n").unwrap();
+    let db = dir.path().join("cache.sqlite");
+    let canonical = repo.canonicalize().unwrap();
+
+    // Seed a valid DB first, anchor a claim, then bump user_version to simulate schema mismatch.
+    let read_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(&repo)
+        .arg("--db")
+        .arg(&db)
+        .args(["read", "lib.rs:verify"])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success());
+    let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    let anchor_claims = json!([{
+        "claim_id": "c1",
+        "symbol_id": "lib.rs:verify",
+        "tier": "impl",
+        "expected_sig_hash": read_json["signature_hash"],
+        "expected_body_hash": read_json["body_hash"]
+    }]);
+    let anchor_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(&repo)
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "claim-check",
+            "--action",
+            "anchor",
+            "--claims",
+            &anchor_claims.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(anchor_out.status.success());
+
+    // Corrupt user_version to 99 (unsupported schema version) while preserving project root.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA user_version=99;").unwrap();
+        let stored: String = conn
+            .query_row("SELECT root FROM project", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(std::path::Path::new(&stored), canonical.as_path());
+    }
+
+    // 1. Opening via `find` auto-rebuilds cleanly and emits explicit rebuild diagnostic on stderr.
+    let find_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(&repo)
+        .arg("--db")
+        .arg(&db)
+        .args(["find", "verify", "--format", "marain"])
+        .output()
+        .unwrap();
+    assert!(
+        find_out.status.success(),
+        "find failed after schema mismatch: {}",
+        String::from_utf8_lossy(&find_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&find_out.stderr);
+    assert!(
+        stderr.contains("schema version mismatch") && stderr.contains("rebuilding cache"),
+        "expected rebuild diagnostic on stderr, got: {stderr}"
+    );
+    let find_wire = String::from_utf8(find_out.stdout).unwrap();
+    leyline_core::marain_codec::decode(find_wire.trim_end()).unwrap();
+
+    // 2. Subsequent `claim-check --action verify` MUST fail closed with exit code 5 (never TRUE).
+    let verify_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(&repo)
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "claim-check",
+            "--action",
+            "verify",
+            "--claims",
+            r#"[{"claim_id":"c1"}]"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        verify_out.status.code(),
+        Some(5),
+        "claim-check must fail closed with exit 5 after rebuild; stdout={}",
+        String::from_utf8_lossy(&verify_out.stdout)
+    );
+    let verify_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(verify_json["status"], "stale_detected");
+}
+
+#[test]
+fn d3_cli_marain_stdout_roundtrips_through_marain_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "use std::fmt;\npub fn alpha() -> &'static str { beta(); \"⚙é\" }\npub fn beta() {}\n",
+    )
+    .unwrap();
+    let db = dir.path().join("db");
+
+    for format in ["marain", "marain-v03"] {
+        for args in [
+            vec!["find", "alpha", "--format", format],
+            vec!["find", "alpha", "--detail", "fold", "--format", format],
+            vec!["find", "alpha", "--detail", "full", "--format", format],
+            vec!["find", "nonexistent_xyz", "--format", format],
+            vec!["read", "lib.rs:alpha", "--include-imports", "--format", format],
+            vec!["deps", "lib.rs:alpha", "--format", format],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+                .arg("--root")
+                .arg(dir.path())
+                .arg("--db")
+                .arg(&db)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "args={args:?} failed");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let trimmed = stdout.strip_suffix('\n').unwrap_or(&stdout);
+            let frame = leyline_core::marain_codec::decode(trimmed)
+                .unwrap_or_else(|e| panic!("args={args:?}: marain::decode failed: {e}\n{trimmed}"));
+            let reencoded = leyline_core::marain_codec::try_encode(&frame)
+                .unwrap_or_else(|e| panic!("args={args:?}: try_encode failed: {e}"));
+            assert_eq!(
+                leyline_core::marain_codec::decode(&reencoded).unwrap(),
+                frame,
+                "args={args:?}: roundtrip mismatch"
+            );
+        }
+    }
 }

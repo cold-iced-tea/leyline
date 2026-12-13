@@ -12,7 +12,7 @@ bin=target/debug/leyline
 "$bin" --root ../summonr index
 "$bin" --root ../summonr find apply_held_write --detail fold
 "$bin" --root ../summonr read 'crates/summonr-core/src/core/petitions.rs:Core::apply_held_write' --include-imports
-"$bin" --root ../summonr deps 'crates/summonr-core/src/core/petitions.rs:Core::apply_held_write' --direction in --edge-kinds CALLS,TESTS
+"$bin" --root ../summonr deps 'crates/summonr-core/src/core/petitions.rs:Core::apply_held_write' --direction out --edge-kinds CALLS --format marain-v03
 "$bin" --root ../summonr mcp
 ```
 
@@ -35,13 +35,14 @@ BLAKE3 hashes separate the interface, implementation and documentation. Position
 
 ## Marain output
 
-The CLI defaults to JSON for existing scripts. Use `--format marain` on `find`, `deps` or `read` for compact text. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
+The CLI defaults to JSON for existing scripts. Use `--format marain` or `--format marain-v03` on `find`, `deps` or `read` for compact text. `marain-v03` emits explicit `@ok/0.3` framing with `act=ASSERT|PETITION`, `dur=...`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
 
 ```sh
 id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
-"$bin" --root ../summonr --task-id review find apply_held_write --limit 1 --format marain
-"$bin" --root ../summonr deps "$id" --format marain
-"$bin" --root ../summonr read "$id" --include-imports --format marain
+"$bin" --root ../summonr --task-id review find apply_held_write --limit 1 --format marain-v03
+"$bin" --root ../summonr deps "$id" --format marain-v03
+"$bin" --root ../summonr deps "$id" --format marain-v03 --ego
+"$bin" --root ../summonr read "$id" --include-imports --format marain-v03
 ```
 
 The header reports the task ID, file update count, invalidated claim IDs and loop action with hit count. A search might return
@@ -89,8 +90,8 @@ The map is keyed by originating ritual, then claim ID, with each value naming th
 ## Scry
 
 ```sh
-scry digest repo ../summonr --commits 60 > /tmp/leyline-digest.json
-"$bin" --root ../summonr ingest-scry /tmp/leyline-digest.json
+scry digest repo ../summonr --commits 60 > ~/.cache/leyline/digest.json
+"$bin" --root ../summonr ingest-scry ~/.cache/leyline/digest.json
 ```
 
 Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and focused.file_co_changes with a, b and co_commits. File pairs link directly. Module pairs link representative file nodes in both directions, preferring entry files. Endpoints without indexed source remain in the snapshot for future resolution. Claim checks emit scry-trace/1 JSON suitable for `scry digest trace FILE`. Suspension is represented as unknown truth with the original status retained on the node.

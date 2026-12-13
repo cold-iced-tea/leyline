@@ -1,36 +1,166 @@
 use super::*;
 use rusqlite::TransactionBehavior::Immediate;
 use sha2::{Digest, Sha256};
+/// Current SQLite cache schema version supported by this build of Leyline.
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+
 pub struct Engine {
     db: Connection,
     root: PathBuf,
+    rebuilt_from_schema: Option<i64>,
 }
 pub(crate) fn sha(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
+
+fn init_fresh_schema(tx: &rusqlite::Transaction<'_>, root: &Path) -> Result<()> {
+    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute("CREATE TABLE project(root TEXT PRIMARY KEY)", [])?;
+    tx.execute(
+        "INSERT INTO project VALUES(?)",
+        [root.to_str().context("non UTF-8 root")?],
+    )?;
+    tx.execute_batch(include_str!("v2.sql"))?;
+    tx.execute_batch(include_str!("v3.sql"))?;
+    Ok(())
+}
+
+fn ensure_safe_sqlite_paths(path: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "refusing to open symlinked SQLite file {}",
+                    candidate.display()
+                );
+                ensure!(
+                    meta.file_type().is_file(),
+                    "refusing to open non-regular SQLite path {}",
+                    candidate.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspecting SQLite path {}", candidate.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_sqlite_files(path: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "refusing to remove symlinked SQLite file {}",
+                    candidate.display()
+                );
+                ensure!(
+                    meta.file_type().is_file(),
+                    "refusing to remove non-regular SQLite path {}",
+                    candidate.display()
+                );
+                match fs::remove_file(&candidate) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("removing stale cache file {}", candidate.display())
+                        });
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspecting stale cache file {}", candidate.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn open(root: &Path, path: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "invalid root");
+        ensure_safe_sqlite_paths(path)?;
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let tx = db.transaction_with_behavior(Immediate)?;
-        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute("CREATE TABLE project(root TEXT PRIMARY KEY)", [])?;
-            tx.execute(
-                "INSERT INTO project VALUES(?)",
-                [root.to_str().context("non UTF-8 root")?],
+        let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+
+        if version == 0 {
+            let existing_objects: i64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index', 'trigger', 'view')",
+                [],
+                |r| r.get(0),
             )?;
+            ensure!(
+                existing_objects == 0,
+                "refusing to initialize non-empty foreign database at {}",
+                path.display()
+            );
+            init_fresh_schema(&tx, &root)?;
+            tx.commit()?;
+            return Ok(Self {
+                db,
+                root,
+                rebuilt_from_schema: None,
+            });
         }
+
+        if !(1..=CURRENT_SCHEMA_VERSION).contains(&version) {
+            // Threat 5 / Track D3 guard: if the cache DB was written by an incompatible schema
+            // version, require a valid leyline `project` table belonging to this root before
+            // deleting or rebuilding anything.
+            let existing_root: String = tx
+                .query_row("SELECT root FROM project", [], |r| r.get::<_, String>(0))
+                .context(
+                    "refusing to rebuild unrecognized database without a valid leyline project table",
+                )?;
+            ensure!(
+                Path::new(&existing_root) == root,
+                "database belongs to another project"
+            );
+            eprintln!(
+                "leyline: cache schema version mismatch (found {version}, expected {CURRENT_SCHEMA_VERSION}); rebuilding cache at {} (prior anchored claims invalidated; claim-check remains fail-closed)",
+                path.display()
+            );
+            drop(tx);
+            drop(db);
+            remove_sqlite_files(path)?;
+            ensure_safe_sqlite_paths(path)?;
+            let mut fresh = Connection::open(path)?;
+            fresh.busy_timeout(std::time::Duration::from_secs(30))?;
+            fresh.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+            let fresh_tx = fresh.transaction_with_behavior(Immediate)?;
+            init_fresh_schema(&fresh_tx, &root)?;
+            fresh_tx.commit()?;
+            return Ok(Self {
+                db: fresh,
+                root,
+                rebuilt_from_schema: Some(version),
+            });
+        }
+
         ensure!(
             Path::new(&tx.query_row("SELECT root FROM project", [], |r| r.get::<_, String>(0))?)
                 == root,
             "database belongs to another project"
         );
-        let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 3, "unsupported schema version");
         if version == 1 {
             tx.execute_batch(include_str!("v2.sql"))?;
         }
@@ -38,7 +168,16 @@ impl Engine {
             tx.execute_batch(include_str!("v3.sql"))?;
         }
         tx.commit()?;
-        Ok(Self { db, root })
+        Ok(Self {
+            db,
+            root,
+            rebuilt_from_schema: None,
+        })
+    }
+
+    /// Returns `Some(previous_version)` if opening the cache triggered a schema-mismatch rebuild.
+    pub fn rebuilt_from_schema(&self) -> Option<i64> {
+        self.rebuilt_from_schema
     }
     pub fn run(&mut self, tool: &str, args: &V) -> Result<V> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
@@ -221,7 +360,7 @@ fn link(db: &Connection, changed: &Changed) -> Result<()> {
         delete.execute([src])?;
     }
 
-    let mut names: HashMap<String, Vec<String>> = HashMap::new();
+    let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut modules = HashMap::new();
     let mut files = HashSet::new();
     let mut nodes =
@@ -230,7 +369,8 @@ fn link(db: &Connection, changed: &Changed) -> Result<()> {
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         let name: String = r.get(1)?;
-        if r.get::<_, String>(2)? == "file" {
+        let node_kind: String = r.get(2)?;
+        if node_kind == "file" {
             files.insert(id.clone());
             let parts = id.split('/').collect::<Vec<_>>();
             let module = match parts.as_slice() {
@@ -258,7 +398,7 @@ fn link(db: &Connection, changed: &Changed) -> Result<()> {
                 .entry(name.split('.').next().unwrap().to_owned())
                 .or_insert(id);
         } else {
-            names.entry(name).or_default().push(id);
+            names.entry(name).or_default().push((id, node_kind));
         }
     }
     let mut insert=db.prepare("INSERT INTO edges(src_id,dst_id,kind,src_file,confidence,metadata_json) VALUES(?,?,?,?,?,?)")?;
@@ -281,14 +421,19 @@ fn link(db: &Connection, changed: &Changed) -> Result<()> {
             };
             let mut candidates = opts
                 .iter()
-                .filter(|id| {
-                    !target.contains("::")
-                        || id.ends_with(&format!(":{target}"))
-                        || id.ends_with(&format!("::{target}"))
-                        || target.rsplit_once("::").is_some_and(|(m, _)| {
-                            id.ends_with(&format!("{}.rs:{simple}", m.rsplit("::").next().unwrap()))
-                        })
+                .filter(|(id, node_kind)| {
+                    (k != "CALLS" || node_kind != "type")
+                        && (!target.contains("::")
+                            || id.ends_with(&format!(":{target}"))
+                            || id.ends_with(&format!("::{target}"))
+                            || target.rsplit_once("::").is_some_and(|(m, _)| {
+                                id.ends_with(&format!(
+                                    "{}.rs:{simple}",
+                                    m.rsplit("::").next().unwrap()
+                                ))
+                            }))
                 })
+                .map(|(id, _)| id)
                 .collect::<Vec<_>>();
             if candidates.len() > 1 {
                 candidates.retain(|id| id.split_once(':').is_some_and(|(p, _)| p == path));
