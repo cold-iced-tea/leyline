@@ -33,6 +33,28 @@ Files use the path as their ID. Other nodes use `path:scope::name`. Repeated def
 
 BLAKE3 hashes separate the interface, implementation and documentation. Positional slots normalize simple Rust let bindings and Python assignments. Complex patterns, captures and Python dynamic scope lack complete compiler-level binding analysis. Tree-sitter reports syntax faults, not type errors. During malformed edits unresolved prior definitions in the affected file stay suspended until recovery. Run `index --finalize` or `claim-check --finalize` at the end of an edit stream to invalidate persistent faults.
 
+## Marain output
+
+The CLI defaults to JSON for existing scripts. Use `--format marain` on `find`, `deps` or `read` for compact text. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
+
+```sh
+id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
+"$bin" --root ../summonr --task-id review find apply_held_write --limit 1 --format marain
+"$bin" --root ../summonr deps "$id" --format marain
+"$bin" --root ../summonr read "$id" --include-imports --format marain
+```
+
+The header reports the task ID, file update count, invalidated claim IDs and loop action with hit count. A search might return
+
+```text
+@ok task=review updated=0 inv=[] loop=ok(1)
+src/lib.rs:add [function L1-3] sig=095ad267 body=619caab0 :: pub fn add(x: u32) -> u32
+```
+
+Fold omits the signature text. Full indents each source block under its match. Dependency arrows show direction, edge kind and confidence. Reads use `@sym`, optional `@imports` and `@src` sections. A miss emits `@not_found do_not_infer=true` with the quoted lookup. Quarantined reads and search matches show `@quarantined` with frozen hash prefixes or `-` if no valid hash exists.
+
+Marain shows eight-character hash prefixes. Use a JSON read for the full hashes required when anchoring a claim.
+
 ## Claims
 
 This example uses jq to pin a claim to a live implementation.

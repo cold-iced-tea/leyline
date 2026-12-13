@@ -79,3 +79,115 @@ fn stdio_contract() {
     assert_eq!(results[6]["isError"], true);
     assert_eq!(results[7]["isError"], true);
 }
+
+#[test]
+fn marain_stdio_and_cli() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    std::fs::write(&path, "use std::fs;\nfn f(){ g(); }\nfn g(){}").unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+        cmd.arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(dir.path().join("db"));
+        cmd
+    };
+    let default = cli().args(["read", "lib.rs:f"]).output().unwrap();
+    let baseline: Value = serde_json::from_slice(&default.stdout).unwrap();
+    let sig = &baseline["signature_hash"].as_str().unwrap()[..8];
+    let body = &baseline["body_hash"].as_str().unwrap()[..8];
+    for (tool, key) in [("read", "lib.rs:f"), ("deps", "lib.rs:f"), ("find", "f")] {
+        for format in ["json", "marain"] {
+            let response = cli()
+                .args([tool, key, "--format", format])
+                .output()
+                .unwrap();
+            assert!(response.status.success());
+            if format == "json" {
+                let v: Value = serde_json::from_slice(&response.stdout).unwrap();
+                assert_eq!(v["status"], "ok");
+            } else {
+                assert!(response.stdout.starts_with(b"@ok task=cli "));
+            }
+        }
+    }
+    let mut child = cli()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0;
+    let mut call = |name: &str, mut args: Value| {
+        id += 1;
+        args["task_id"] = json!("m");
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":format!("leyline_{name}"),"arguments":args}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+    let text = |v: &Value| v["content"][0]["text"].as_str().unwrap().to_owned();
+    let fold = call(
+        "find",
+        json!({"format":"marain","detail":"fold","query":"lib.rs:f","limit":1}),
+    );
+    assert!(text(&fold).ends_with(&format!("lib.rs:f [function L2-2] sig={sig} body={body}")));
+    assert_eq!(
+        fold["structuredContent"]["matches"][0],
+        json!({"symbol_id":"lib.rs:f","start_line":2,"end_line":2})
+    );
+    let full = call(
+        "find",
+        json!({"query":"lib.rs:f","detail":"full","limit":1}),
+    );
+    assert!(text(&full).ends_with(" :: fn f()\n  fn f(){ g(); }"));
+    let deps = call(
+        "deps",
+        json!({"format":"marain","symbol_id":"lib.rs:f","edge_kinds":["CALLS"]}),
+    );
+    assert!(text(&deps).ends_with("  --[CALLS static_heuristic]--> lib.rs:g"));
+    let read = call(
+        "read",
+        json!({"format":"marain","symbol_id":"lib.rs:f","include_imports":true}),
+    );
+    assert!(text(&read).contains("\n@sym lib.rs:f "));
+    assert!(text(&read).ends_with("@imports\nuse std::fs;\n@src\nfn f(){ g(); }"));
+    let json_read = call(
+        "read",
+        json!({"format":"json","symbol_id":"lib.rs:f","include_imports":true}),
+    );
+    assert_eq!(json_read["_meta"]["loop_signal"]["repeated_exact"], true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(&json_read)).unwrap(),
+        json_read["structuredContent"]
+    );
+    let missing = call("find", json!({"query":"absent","format":"marain"}));
+    assert!(text(&missing).ends_with(r#"@not_found do_not_infer=true query="absent""#));
+    assert_eq!(
+        call("read", json!({"symbol_id":"lib.rs:f","format":"yaml"}))["isError"],
+        true
+    );
+    let claims = json!({"action":"verify","claims":[{"claim_id":"c"}]});
+    let trace = call("claim_check", claims.clone());
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(&trace)).unwrap()["format"],
+        "scry-trace/1"
+    );
+    let mut invalid = claims;
+    invalid["format"] = json!("marain");
+    assert_eq!(call("claim_check", invalid)["isError"], true);
+    std::fs::write(path, "fn f(){").unwrap();
+    let dirty = call("read", json!({"symbol_id":"lib.rs:f","format":"marain"}));
+    assert!(text(&dirty).ends_with(&format!("@quarantined sym=lib.rs:f sig={sig} body={body}")));
+    assert_eq!(
+        dirty["structuredContent"]["body_hash"],
+        baseline["body_hash"]
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

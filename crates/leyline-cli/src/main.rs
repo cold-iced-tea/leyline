@@ -8,6 +8,28 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Format {
+    Json,
+    Marain,
+}
+
+fn execute(
+    engine: &mut Engine,
+    tool: &str,
+    args: &Value,
+    format: Format,
+) -> Result<(Value, String)> {
+    match format {
+        Format::Marain => engine.run_marain(tool, args),
+        Format::Json => {
+            let value = engine.run(tool, args)?;
+            let text = value.to_string();
+            Ok((value, text))
+        }
+    }
+}
+
 #[derive(Parser)]
 struct Cli {
     #[arg(long, global = true, default_value = ".")]
@@ -26,6 +48,8 @@ enum Command {
         finalize: bool,
     },
     Find {
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
         query: String,
         #[arg(long)]
         kind: Option<String>,
@@ -35,11 +59,15 @@ enum Command {
         limit: usize,
     },
     Read {
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
         symbol_id: String,
         #[arg(long)]
         include_imports: bool,
     },
     Deps {
+        #[arg(long, value_enum, default_value = "json")]
+        format: Format,
         symbol_id: String,
         #[arg(long, default_value = "both")]
         direction: String,
@@ -79,9 +107,16 @@ fn main() -> Result<ExitCode> {
         dir.join(format!("{:x}.sqlite", hash.finish()))
     };
     let mut engine = Engine::open(&cli.root, &db)?;
+    let format = match &cli.command {
+        Command::Find { format, .. }
+        | Command::Deps { format, .. }
+        | Command::Read { format, .. } => *format,
+        _ => Format::Json,
+    };
     let (tool, mut args) = match cli.command {
         Command::Index { finalize } => ("index", json!({ "finalize":finalize })),
         Command::Find {
+            format: _,
             query,
             kind,
             detail,
@@ -91,6 +126,7 @@ fn main() -> Result<ExitCode> {
             json!({ "query":query,"kind":kind,"detail":detail,"limit":limit }),
         ),
         Command::Read {
+            format: _,
             symbol_id,
             include_imports,
         } => (
@@ -98,6 +134,7 @@ fn main() -> Result<ExitCode> {
             json!({"symbol_id":symbol_id,"include_imports":include_imports}),
         ),
         Command::Deps {
+            format: _,
             symbol_id,
             direction,
             edge_kinds,
@@ -131,8 +168,8 @@ fn main() -> Result<ExitCode> {
         }
     };
     args["task_id"] = json!(cli.task_id);
-    let result = engine.run(tool, &args)?;
-    println!("{result}");
+    let (result, text) = execute(&mut engine, tool, &args, format)?;
+    println!("{text}");
     Ok(if tool == "claim-check" && result["status"] != "ok" {
         ExitCode::from(5)
     } else {
@@ -143,6 +180,9 @@ fn tools(verify_only: bool) -> Value {
     let string = json!({"type":"string","minLength":1});
     let spec = |name: &str, desc: &str, mut props: Value, mut required: Vec<&str>| {
         props["task_id"] = string.clone();
+        if name != "claim_check" {
+            props["format"] = json!({"type":"string","enum":["marain","json"],"default":"marain"});
+        }
         required.push("task_id");
         json!({"name":format!("leyline_{name}"),"description":desc,"annotations":{"readOnlyHint":verify_only||name!="claim_check"},"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
     };
@@ -197,9 +237,18 @@ fn call(engine: &mut Engine, p: &Value, verify_only: bool) -> Result<Value> {
         !verify_only || name != "leyline_claim_check" || a["action"] == "verify",
         "anchoring disabled"
     );
-    let value = engine.run(&name[8..].replace('_', "-"), a)?;
+    // Presentation must not affect exact-repeat detection or claim checks.
+    let mut args = a.clone();
+    let format = match args.as_object_mut().unwrap().remove("format") {
+        None if name == "leyline_claim_check" => Format::Json,
+        None => Format::Marain,
+        Some(v) if v == "json" => Format::Json,
+        Some(v) if v == "marain" => Format::Marain,
+        _ => anyhow::bail!("format must be marain or json"),
+    };
+    let (value, text) = execute(engine, &name[8..].replace('_', "-"), &args, format)?;
     Ok(
-        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"_meta":value["_meta"]}),
+        json!({"content":[{"type":"text","text":text}],"structuredContent":value,"_meta":value["_meta"]}),
     )
 }
 fn serve(engine: &mut Engine, verify_only: bool) -> Result<()> {
