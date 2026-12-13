@@ -23,7 +23,10 @@ impl Engine {
             for row in rows {
                 if let Some(fields) = row.as_object_mut() {
                     fields.retain(|k, _| {
-                        matches!(k.as_str(), "symbol_id" | "start_line" | "end_line")
+                        matches!(
+                            k.as_str(),
+                            "symbol_id" | "start_line" | "end_line" | "match_kind"
+                        )
                     });
                 }
             }
@@ -65,6 +68,15 @@ fn symbol(row: &V, read: bool, detail: &str) -> String {
         row["start_line"],
         row["end_line"]
     );
+    if !read
+        && let Some(kind) = row["match_kind"].as_str()
+    {
+        match kind {
+            "body" => out.push_str(" match=body"),
+            "relaxed" => out.push_str(" match=relaxed"),
+            _ => {}
+        }
+    }
     if read {
         write!(out, " doc={}", short(&row["doc_hash"])).unwrap();
         if let Some(imports) = row["imports"].as_array() {
@@ -173,6 +185,21 @@ mod tests {
                 render("find", &json!({"detail":detail}), &hits),
                 format!("{header}{span}{suffix}")
             );
+        }
+        for (match_kind, tag) in [("body", " match=body"), ("relaxed", " match=relaxed")] {
+            let mut tagged = fixture();
+            tagged["match_kind"] = json!(match_kind);
+            let tagged_hits = json!({"matches":[tagged],"_meta":tagged["_meta"]});
+            for (detail, suffix) in [
+                ("fold", tag.to_owned()),
+                ("preview", format!("{tag} :: def f():")),
+                ("full", format!("{tag} :: def f():\n  def f():\n      pass")),
+            ] {
+                assert_eq!(
+                    render("find", &json!({"detail":detail}), &tagged_hits),
+                    format!("{header}{span}{suffix}")
+                );
+            }
         }
     }
 

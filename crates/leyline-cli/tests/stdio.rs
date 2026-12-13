@@ -191,3 +191,102 @@ fn marain_stdio_and_cli() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn body_fts_cli_and_mcp_formats() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alloc.rs");
+    std::fs::write(
+        &path,
+        "fn grow(cap: usize) -> usize { cap.next_power_of_two() }\nfn next_power_of_two() -> usize { 1 }\nfn compute() -> usize { secret_body_helper() }\n",
+    )
+    .unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+        cmd.arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(dir.path().join("db"));
+        cmd
+    };
+
+    // CLI JSON & Marain for body-only token query.
+    let json_out = cli()
+        .args(["find", "secret_body_helper", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["matches"][0]["symbol_id"], "alloc.rs:compute");
+    assert_eq!(v["matches"][0]["match_kind"], "body");
+
+    let marain_out = cli()
+        .args(["find", "secret_body_helper", "--format", "marain"])
+        .output()
+        .unwrap();
+    assert!(marain_out.status.success());
+    let marain_text = String::from_utf8(marain_out.stdout).unwrap();
+    assert!(marain_text.starts_with("@ok task=cli "), "{marain_text}");
+    assert!(
+        marain_text.contains("alloc.rs:compute [function L3-3]")
+            && marain_text.contains(" match=body :: fn compute() -> usize"),
+        "{marain_text}"
+    );
+
+    // MCP stdio: header outranks body, body-only query works in Marain & JSON, and incremental edit refreshes.
+    let mut child = cli()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0;
+    let mut call = |args: Value| {
+        id += 1;
+        let mut a = args;
+        a["task_id"] = json!("body-test");
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"leyline_find","arguments":a}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+
+    let ranked = call(json!({"query":"next_power_of_two","format":"marain"}));
+    let ranked_text = ranked["content"][0]["text"].as_str().unwrap();
+    let lines: Vec<_> = ranked_text.lines().collect();
+    assert_eq!(lines.len(), 3, "{ranked_text}");
+    assert!(lines[1].starts_with("alloc.rs:next_power_of_two "));
+    assert!(!lines[1].contains("match=body"));
+    assert!(lines[2].starts_with("alloc.rs:grow "));
+    assert!(lines[2].contains("match=body"));
+
+    std::fs::write(
+        &path,
+        "fn grow(cap: usize) -> usize { cap.next_power_of_two() }\nfn next_power_of_two() -> usize { 1 }\nfn compute() -> usize { fresh_body_helper() }\n",
+    )
+    .unwrap();
+    let stale = call(json!({"query":"secret_body_helper","format":"marain"}));
+    assert!(
+        stale["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("@not_found")
+    );
+    let fresh = call(json!({"query":"fresh_body_helper","format":"json"}));
+    assert_eq!(
+        fresh["structuredContent"]["matches"][0]["symbol_id"],
+        "alloc.rs:compute"
+    );
+    assert_eq!(
+        fresh["structuredContent"]["matches"][0]["match_kind"],
+        "body"
+    );
+
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

@@ -30,9 +30,12 @@ impl Engine {
             "database belongs to another project"
         );
         let version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        ensure!(version <= 2, "unsupported schema version");
+        ensure!(version <= 3, "unsupported schema version");
         if version == 1 {
             tx.execute_batch(include_str!("v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("v3.sql"))?;
         }
         tx.commit()?;
         Ok(Self { db, root })
