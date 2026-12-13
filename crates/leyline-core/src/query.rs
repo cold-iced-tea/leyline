@@ -58,7 +58,7 @@ pub fn read(db: &Connection, root: &Path, id: &str, imports: bool) -> Result<V> 
     }
     Ok(v)
 }
-fn fts_terms(q: &str, keep_colon: bool) -> String {
+fn query_tokens(q: &str, keep_colon: bool) -> Vec<&str> {
     q.split(|c: char| !c.is_alphanumeric() && c != '_' && (!keep_colon || c != ':'))
         .filter(|s| !s.is_empty())
         .filter(|s| {
@@ -68,7 +68,18 @@ fn fts_terms(q: &str, keep_colon: bool) -> String {
                     "find" | "show" | "me" | "the" | "please" | "function" | "where" | "is"
                 )
         })
-        .map(|s| format!("\"{s}\"*"))
+        .collect()
+}
+fn fts_terms(tokens: &[&str], prefix: bool) -> String {
+    tokens
+        .iter()
+        .map(|s| {
+            if prefix {
+                format!("\"{s}\"*")
+            } else {
+                format!("\"{s}\"")
+            }
+        })
         .collect::<Vec<_>>()
         .join(" AND ")
 }
@@ -83,7 +94,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         .as_u64()
         .unwrap_or(10)
         .min(if detail == "full" { 3 } else { 100 });
-    let terms = fts_terms(q, true);
+    let terms = fts_terms(&query_tokens(q, true), true);
     if terms.is_empty() {
         return Ok(miss());
     }
@@ -97,9 +108,10 @@ ORDER BY n.id=?3 DESC,n.name=?3 DESC,h.rank IS NULL,h.rank,n.id LIMIT ?4");
             node(r, detail == "fold")
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if matches.len() < limit as usize {
-        let body_terms = fts_terms(q, false);
-        if !body_terms.is_empty() {
+    if matches.len() < limit as usize && !q.contains("::") {
+        let body_tokens = query_tokens(q, false);
+        if body_tokens.iter().any(|t| t.len() >= 3) {
+            let body_terms = fts_terms(&body_tokens, false);
             let seen: HashSet<String> = matches
                 .iter()
                 .filter_map(|v| v["symbol_id"].as_str().map(str::to_owned))
@@ -107,7 +119,7 @@ ORDER BY n.id=?3 DESC,n.name=?3 DESC,h.rank IS NULL,h.rank,n.id LIMIT ?4");
             let body_sql = format!(
                 "WITH body_hits AS MATERIALIZED (SELECT nb.node_id,f.rank FROM nodes_body_fts f JOIN node_bodies nb ON nb.rowid=f.rowid WHERE nodes_body_fts MATCH ?1)
 SELECT {COLUMNS} FROM nodes n JOIN body_hits b ON b.node_id=n.id
-WHERE (?2 IS NULL OR n.kind=?2)
+WHERE n.quarantined=0 AND (?2 IS NULL OR n.kind=?2)
 ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3"
             );
             let body_matches = db

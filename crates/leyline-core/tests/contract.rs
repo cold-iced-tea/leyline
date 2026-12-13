@@ -415,11 +415,22 @@ fn body_fts_fallback_ranking_and_incremental_refresh() {
     assert_eq!(updated["matches"][0]["symbol_id"], "buf.rs:helper");
     assert_eq!(updated["matches"][0]["match_kind"], "body");
 
-    // Quarantine preserves last clean body FTS until fixed; file deletion removes body FTS.
+    // Quarantine excludes stale body text from body-FTS fallback until the file parses cleanly again.
     r.write("buf.rs", "fn helper() -> usize {");
-    let quarantined = r.run("find", json!({"query":"replacement_body_token"}));
-    assert_eq!(quarantined["status"], "ok");
-    assert_eq!(quarantined["matches"][0]["quarantined"], true);
+    assert_eq!(
+        r.run("find", json!({"query":"replacement_body_token"}))["status"],
+        "not_found"
+    );
+    r.write(
+        "buf.rs",
+        "fn reserve(n: usize) -> usize { usize::next_power_of_two(n) }\nfn next_power_of_two(x: usize) -> usize { x }\nfn helper() -> usize { replacement_body_token() }\n",
+    );
+    let restored = r.run("find", json!({"query":"replacement_body_token"}));
+    assert_eq!(restored["status"], "ok");
+    assert_eq!(restored["matches"][0]["symbol_id"], "buf.rs:helper");
+    assert_eq!(restored["matches"][0]["match_kind"], "body");
+
+    // File deletion removes body FTS cleanly.
     fs::remove_file(r.0.path().join("buf.rs")).unwrap();
     assert_eq!(
         r.run("find", json!({"query":"replacement_body_token"}))["status"],
@@ -428,6 +439,55 @@ fn body_fts_fallback_ranking_and_incremental_refresh() {
 
     // FTS5 integrity check on nodes_body_fts after edits, quarantine, and cascade delete.
     let conn = rusqlite::Connection::open(r.0.path().join("db")).unwrap();
+    conn.execute(
+        "INSERT INTO nodes_body_fts(nodes_body_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn body_fts_skips_qualified_short_and_prefix_false_positives() {
+    let mut r = Repo::new();
+    r.write(
+        "a.rs",
+        "struct Engine;\nimpl Engine {\n    pub fn open() {}\n}\nfn caller() {\n    let self_ref = 1;\n    let meth_val = 2;\n    let foo = Engine;\n    let bar = open_other();\n    let ab = unique_internal_token(self_ref, meth_val, foo, bar);\n}\n",
+    );
+    // Qualified symbol lookups must stay header/symbol-scoped and never fall back to body FTS.
+    assert_eq!(r.run("find", json!({"query":"S::m"}))["status"], "not_found");
+    assert_eq!(
+        r.run("find", json!({"query":"Foo::bar"}))["status"],
+        "not_found"
+    );
+    assert_eq!(
+        r.run("find", json!({"query":"Engine::open","limit":10}))["status"],
+        "not_found"
+    );
+    let open = r.run("find", json!({"query":"a.rs:Engine::open","limit":10}));
+    assert_eq!(open["status"], "ok");
+    let open_hits = open["matches"].as_array().unwrap();
+    assert_eq!(open_hits.len(), 1, "{open}");
+    assert_eq!(open_hits[0]["symbol_id"], "a.rs:Engine::open");
+    assert!(open_hits[0].get("match_kind").is_none());
+
+    // Short (<3 char) and prefix-only tokens must not trigger body-FTS false positives.
+    assert_eq!(r.run("find", json!({"query":"ab"}))["status"], "not_found");
+    assert_eq!(
+        r.run("find", json!({"query":"unique_intern"}))["status"],
+        "not_found"
+    );
+    let exact = r.run("find", json!({"query":"unique_internal_token"}));
+    assert_eq!(exact["status"], "ok");
+    assert_eq!(exact["matches"][0]["symbol_id"], "a.rs:caller");
+    assert_eq!(exact["matches"][0]["match_kind"], "body");
+
+    // Verify AFTER UPDATE trigger keeps nodes_body_fts in sync.
+    let conn = rusqlite::Connection::open(r.0.path().join("db")).unwrap();
+    conn.execute(
+        "UPDATE node_bodies SET body='updated_body_token()' WHERE node_id='a.rs:caller'",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO nodes_body_fts(nodes_body_fts,rank) VALUES('integrity-check',1)",
         [],

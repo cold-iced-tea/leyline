@@ -7,5 +7,9 @@ END;
 CREATE TRIGGER del_body_fts AFTER DELETE ON node_bodies BEGIN
 INSERT INTO nodes_body_fts(nodes_body_fts,rowid,node_id,body) VALUES('delete',old.rowid,old.node_id,old.body);
 END;
+CREATE TRIGGER upd_body_fts AFTER UPDATE ON node_bodies BEGIN
+INSERT INTO nodes_body_fts(nodes_body_fts,rowid,node_id,body) VALUES('delete',old.rowid,old.node_id,old.body);
+INSERT INTO nodes_body_fts(rowid,node_id,body) VALUES(new.rowid,new.node_id,new.body);
+END;
 UPDATE files SET ctime_ns=NULL;
 PRAGMA user_version=3;
