@@ -1,12 +1,13 @@
 //! Canonical Marain projection of read queries backed directly by the standalone
 //! `marain` v0.3 crate so `leyline` and `marain` share one codec and cannot drift.
 use super::*;
+use crate::grade::{aggregate_parallel_grades, edge_grade, provenance_from_confidence};
 use ::marain::{
     AttentionCue, Confidence, CpgRole, Direction, Durability, EdgeGroup, EdgeUnit, EgoEdge, EgoMap,
-    EgoNode, Frame, FrameBody, Header, Illocution, LoopSignal, Marker, MatchKind, NavEdge,
-    NavFrame, Provenance, SymbolRecord,
+    EgoNode, EpistemicGrade, Frame, FrameBody, Header, Illocution, LoopSignal, Marker, MatchKind,
+    NavEdge, NavFrame, Provenance, SymbolRecord,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// Default per-group peer cap for compact `leyline deps --format marain-v03` (Exp 18b).
@@ -415,22 +416,28 @@ fn split_symbol_id(id: &str) -> (String, Option<String>) {
     (id.to_owned(), None)
 }
 
-fn map_provenance(conf: &str) -> Provenance {
-    match conf {
-        "static_exact" | "exact" => Provenance::StaticExact,
-        "static_heuristic" | "heuristic" | "git_cochange" => Provenance::StaticHeuristic,
-        "dynamic_cov" | "dynamic" => Provenance::Dynamic,
-        _ => Provenance::Unknown,
-    }
+/// True when a query row or result reports a quarantined symbol.
+fn is_quarantined(v: &V) -> bool {
+    v["quarantined"] == true || v["status"] == "quarantined"
 }
 
-fn map_confidence(conf: &str) -> Confidence {
-    match conf {
-        "static_exact" | "exact" => Confidence::Exact,
-        "static_heuristic" | "heuristic" | "git_cochange" => Confidence::Heuristic,
-        "dynamic_cov" | "dynamic" => Confidence::Dynamic,
-        _ => Confidence::Unknown,
-    }
+/// The `dir=` / `kind=` filters of a `deps` query, as scope-marker attributes.
+fn scope_filters(args: &V) -> (Option<Direction>, Option<String>) {
+    let direction = match args["direction"].as_str() {
+        Some("in") => Some(Direction::In),
+        Some("out") => Some(Direction::Out),
+        _ => None,
+    };
+    let kind = args["edge_kinds"].as_array().and_then(|arr| {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(V::as_str)
+            .map(str::trim)
+            .filter(|s| !::marain::atom::is_blank_or_invisible(s))
+            .collect();
+        (!joined.is_empty()).then(|| joined.join(","))
+    });
+    (direction, kind)
 }
 
 fn map_edge_unit(kind: &str, conf: &str) -> EdgeUnit {
@@ -443,7 +450,7 @@ fn map_edge_unit(kind: &str, conf: &str) -> EdgeUnit {
     }
 }
 
-fn cpg_role_for_edge(kind: &str, dir: Direction) -> Option<CpgRole> {
+pub(crate) fn cpg_role_for_edge(kind: &str, dir: Direction) -> Option<CpgRole> {
     match (kind, dir) {
         ("TESTS", _) => Some(CpgRole::Guard),
         ("IMPORTS", _) => Some(CpgRole::Source),
@@ -502,7 +509,7 @@ fn build_symbol(row: &V, read: bool, detail: &str, v03: bool, with_docs: bool) -
     } else {
         None
     };
-    let quarantined = row["quarantined"] == true || row["status"] == "quarantined";
+    let quarantined = is_quarantined(row);
     let (sig_hash, body_hash, doc_hash) = if v03 {
         (None, None, None)
     } else {
@@ -582,7 +589,7 @@ fn build_nav(id: &V, args: &V, result: &V, include_cpg: bool) -> NavFrame {
     for edge in result["edges"].as_array().into_iter().flatten() {
         let conf_str = edge["confidence"].as_str().unwrap_or("unknown");
         let kind = edge["kind"].as_str().unwrap_or("UNKNOWN").to_owned();
-        let prov = map_provenance(conf_str);
+        let prov = provenance_from_confidence(conf_str);
         let unit = map_edge_unit(&kind, conf_str);
         let (dir, peer) = if edge["src_id"] == *id && args["direction"] != "in" {
             (
@@ -666,6 +673,66 @@ fn build_nav(id: &V, args: &V, result: &V, include_cpg: bool) -> NavFrame {
     }
 }
 
+/// One candidate neighbour of an `@ego` focus.
+struct EgoPeer {
+    /// Distinct incident edges in arrival order, with their direction and quarantine flag.
+    edges: Vec<(EgoEdge, Direction, bool)>,
+}
+
+/// Diagnostic value of an edge kind, in nominal bits: hidden git coupling and test
+/// contracts say the most, direct calls next, declaration boilerplate the least.
+fn ego_kind_value(kind: &str) -> f64 {
+    match kind {
+        "CO_CHANGES_WITH" | "TESTS" => 4.0,
+        "CALLS" => 3.0,
+        "CONTAINS" => 1.0,
+        _ => 2.0,
+    }
+}
+
+/// Epistemic surprise of one edge, read off its [`EpistemicGrade`]: uncertainty,
+/// taint, and quarantine are where defects hide.
+fn ego_surprise(grade: &EpistemicGrade) -> f64 {
+    let Some(path) = grade.path() else {
+        return 0.0;
+    };
+    let uncertainty = match path.confidence {
+        Confidence::Exact => 0.0,
+        Confidence::Heuristic | Confidence::Dynamic => 1.0,
+        Confidence::Unknown => 0.5,
+    };
+    uncertainty
+        + f64::from(u8::from(!path.taint.is_empty()))
+        + f64::from(u8::from(path.quarantined))
+}
+
+fn ego_edge_grade(edge: &EgoEdge, quarantined: bool) -> EpistemicGrade {
+    edge_grade(
+        edge.provenance.as_label(),
+        edge.taint.iter().cloned(),
+        quarantined,
+    )
+}
+
+/// Build a one-hop `@ego` map, admitting peers by rate-distortion utility instead of
+/// arrival order.
+///
+/// Every candidate peer is collected first, so `omitted_peers` is exact. Peers are then
+/// ranked by, in order:
+///
+/// 1. **Signal tier.** A peer with any non-`CONTAINS` edge, or any edge carrying
+///    epistemic surprise, ranks strictly above a peer with only plain `CONTAINS`
+///    declaration edges.
+/// 2. **Utility per wire byte**, `sum_e value(kind_e) * idf(kind_e) * (1 + surprise_e)
+///    / log2(2 + |peer id|)`, where `idf(kind) = log2(1 + peers / peers_with_kind)` is
+///    the specificity of that edge kind within this neighbourhood and the sublinear
+///    byte penalty keeps a short informative id ahead of a long one. The value is
+///    quantized to `1e-6` before comparison.
+/// 3. **Canonical peer id**, ascending, so the order is total and deterministic.
+///
+/// The top `max_peers` peers are admitted in ranked order, with
+/// `nodes.len() <= 1 + max_peers`, `edges.len() <= MAX_EDGES`, and attention cues for
+/// the first `min(max_peers, MAX_CUES)` of them.
 fn build_ego(id: &V, args: &V, result: &V) -> EgoMap {
     let root_str = id.as_str().unwrap_or_default();
     let edges_arr = result["edges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -678,8 +745,93 @@ fn build_ego(id: &V, args: &V, result: &V) -> EgoMap {
         .as_u64()
         .map(|n| (n as usize).clamp(1, MAX_NODES - 1))
         .unwrap_or(DEFAULT_V03_MAX_PEERS);
-    let max_nodes = 1 + max_peers;
     let max_cues = max_peers.min(MAX_CUES);
+
+    let mut peers: BTreeMap<String, EgoPeer> = BTreeMap::new();
+    for edge in edges_arr {
+        let field =
+            |key: &str, default: &str| edge[key].as_str().unwrap_or(default).trim().to_owned();
+        let (src, dst, kind) = (
+            field("src_id", ""),
+            field("dst_id", ""),
+            field("kind", "CALLS"),
+        );
+        if src.is_empty() || dst.is_empty() || kind.is_empty() || src == dst {
+            continue;
+        }
+        let dir = if src == root_str && args["direction"] != "in" {
+            Direction::Out
+        } else {
+            Direction::In
+        };
+        let peer = if dir == Direction::Out { &dst } else { &src };
+        if peer == root_str {
+            continue;
+        }
+        let taint: BTreeSet<String> = edge["metadata"]["taint"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(V::as_str)
+            .map(str::trim)
+            .filter(|label| !::marain::atom::is_blank_or_invisible(label))
+            .map(str::to_owned)
+            .collect();
+        let entry = peers
+            .entry(peer.clone())
+            .or_insert_with(|| EgoPeer { edges: Vec::new() });
+        if entry
+            .edges
+            .iter()
+            .any(|(e, _, _)| e.from == src && e.to == dst && e.kind == kind)
+        {
+            continue;
+        }
+        entry.edges.push((
+            EgoEdge {
+                role: cpg_role_for_edge(&kind, dir),
+                provenance: provenance_from_confidence(
+                    edge["confidence"].as_str().unwrap_or("unknown"),
+                ),
+                taint: taint
+                    .into_iter()
+                    .take(::marain::limits::MAX_TAINT_LABELS)
+                    .collect(),
+                from: src,
+                to: dst,
+                kind,
+            },
+            dir,
+            edge["metadata"]["quarantined"] == true,
+        ));
+    }
+
+    let mut peers_with_kind: BTreeMap<&str, usize> = BTreeMap::new();
+    for peer in peers.values() {
+        let kinds: BTreeSet<&str> = peer.edges.iter().map(|(e, _, _)| e.kind.as_str()).collect();
+        for kind in kinds {
+            *peers_with_kind.entry(kind).or_insert(0) += 1;
+        }
+    }
+    let total_peers = peers.len();
+    let edge_utility = |edge: &EgoEdge, quarantined: bool| {
+        let idf = (1.0 + total_peers as f64 / peers_with_kind[edge.kind.as_str()] as f64).log2();
+        ego_kind_value(&edge.kind) * idf * (1.0 + ego_surprise(&ego_edge_grade(edge, quarantined)))
+    };
+    // (plain-boilerplate tier, negated quantized utility per byte, peer id): ascending
+    // order of this key is the admission order.
+    let mut ranked: Vec<(bool, i64, &String)> = peers
+        .iter()
+        .map(|(peer_id, peer)| {
+            let boilerplate = peer.edges.iter().all(|(e, _, q)| {
+                e.kind == "CONTAINS" && ego_surprise(&ego_edge_grade(e, *q)) == 0.0
+            });
+            let utility: f64 = peer.edges.iter().map(|(e, _, q)| edge_utility(e, *q)).sum();
+            let per_byte = utility / (2.0 + peer_id.len() as f64).log2();
+            (boilerplate, -((per_byte * 1e6).round() as i64), peer_id)
+        })
+        .collect();
+    ranked.sort();
 
     let mut nodes = vec![EgoNode {
         id: root_str.to_owned(),
@@ -690,100 +842,61 @@ fn build_ego(id: &V, args: &V, result: &V) -> EgoMap {
     }];
     let mut edges = Vec::new();
     let mut next_hops = Vec::new();
-    let mut all_peers = std::collections::HashSet::new();
-
-    for edge in edges_arr {
-        let src = edge["src_id"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let dst = edge["dst_id"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let kind = edge["kind"].as_str().unwrap_or("CALLS").trim().to_owned();
-        if src.is_empty() || dst.is_empty() || kind.is_empty() || src == dst {
-            continue;
+    for (_, _, peer_id) in ranked.into_iter().take(max_peers) {
+        if edges.len() >= MAX_EDGES {
+            break;
         }
-        let conf_str = edge["confidence"].as_str().unwrap_or("unknown");
-        let prov = map_provenance(conf_str);
-        let conf = map_confidence(conf_str);
-        let dir = if src == root_str && args["direction"] != "in" {
-            Direction::Out
-        } else {
-            Direction::In
-        };
-        let peer = if dir == Direction::Out { &dst } else { &src };
-        if peer == root_str {
-            continue;
-        }
-        all_peers.insert(peer.clone());
-        let role = cpg_role_for_edge(&kind, dir);
-
-        let peer_admitted = if nodes.iter().any(|n| n.id == *peer) {
-            true
-        } else if nodes.len() < max_nodes && edges.len() < MAX_EDGES {
-            nodes.push(EgoNode {
-                id: peer.clone(),
-                hop: 1,
-                role,
-                durability: None,
-                confidence: (conf != Confidence::Exact).then_some(conf),
-            });
-            true
-        } else {
-            false
-        };
-
-        if !peer_admitted {
-            continue;
-        }
-
-        if next_hops.len() < max_cues && !next_hops.iter().any(|c: &AttentionCue| c.target == *peer)
-        {
-            let cue_code = match kind.as_str() {
+        let peer = &peers[peer_id];
+        // The most informative edge names the peer's role and its attention cue; ties
+        // keep the first arrival.
+        let (lead, lead_dir, _) = peer
+            .edges
+            .iter()
+            .reduce(|best, cand| {
+                if edge_utility(&cand.0, cand.2) > edge_utility(&best.0, best.2) {
+                    cand
+                } else {
+                    best
+                }
+            })
+            .expect("a candidate peer has at least one edge");
+        // Parallel edges to the same peer aggregate with `⊕`: the strongest evidence wins.
+        let confidence =
+            aggregate_parallel_grades(peer.edges.iter().map(|(e, _, q)| ego_edge_grade(e, *q)))
+                .path()
+                .map_or(Confidence::Unknown, |path| path.confidence);
+        nodes.push(EgoNode {
+            id: peer_id.clone(),
+            hop: 1,
+            role: lead.role,
+            durability: None,
+            confidence: (confidence != Confidence::Exact).then_some(confidence),
+        });
+        if next_hops.len() < max_cues {
+            let cue_code = match lead.kind.as_str() {
                 "TESTS" => "TEST_COVERAGE",
-                "CALLS" if dir == Direction::In => "CALLER_FANIN",
+                "CALLS" if *lead_dir == Direction::In => "CALLER_FANIN",
                 "CALLS" => "CALLEE_HOP",
                 "CO_CHANGES_WITH" => "COCHANGE_DRIFT",
                 _ => "NEIGHBOR_HOP",
             };
             next_hops.push(AttentionCue {
-                target: peer.clone(),
+                target: peer_id.clone(),
                 priority: (next_hops.len() as u8) + 1,
                 cue_code: cue_code.to_owned(),
             });
         }
-        if edges.len() < MAX_EDGES
-            && nodes.iter().any(|n| n.id == src)
-            && nodes.iter().any(|n| n.id == dst)
-            && !edges
-                .iter()
-                .any(|e: &EgoEdge| e.from == src && e.to == dst && e.kind == kind)
-        {
-            edges.push(EgoEdge {
-                from: src,
-                to: dst,
-                kind,
-                provenance: prov,
-                role,
-                taint: Vec::new(),
-            });
-        }
+        let room = MAX_EDGES - edges.len();
+        edges.extend(peer.edges.iter().take(room).map(|(e, _, _)| e.clone()));
     }
-
-    let displayed_peers = nodes.len().saturating_sub(1);
-    let omitted_peers = all_peers.len().saturating_sub(displayed_peers);
 
     EgoMap {
         focus: root_str.to_owned(),
         max_hops: 1,
+        omitted_peers: total_peers - (nodes.len() - 1),
         nodes,
         edges,
         next_hops,
-        omitted_peers,
     }
 }
 
@@ -808,7 +921,7 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
         let with_docs = args["with_docs"].as_bool().unwrap_or(false);
         let mut syms = Vec::new();
         for row in result["matches"].as_array().into_iter().flatten() {
-            if row["quarantined"] == true || row["status"] == "quarantined" {
+            if is_quarantined(row) {
                 markers.push(Marker::Quarantined {
                     sym: row["symbol_id"].as_str().unwrap_or_default().to_owned(),
                     sig_hash: short_hash(&row["signature_hash"]),
@@ -838,26 +951,13 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
             FrameBody::Symbols(syms)
         }
     } else if tool == "deps" {
-        if result["quarantined"] == true || result["status"] == "quarantined" {
+        if is_quarantined(result) {
             let scope = id
                 .as_str()
                 .or_else(|| result["symbol_id"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            let direction = match args["direction"].as_str() {
-                Some("in") => Some(Direction::In),
-                Some("out") => Some(Direction::Out),
-                _ => None,
-            };
-            let kind = args["edge_kinds"].as_array().and_then(|arr| {
-                let joined: Vec<&str> = arr
-                    .iter()
-                    .filter_map(V::as_str)
-                    .map(str::trim)
-                    .filter(|s| !::marain::atom::is_blank_or_invisible(s))
-                    .collect();
-                (!joined.is_empty()).then(|| joined.join(","))
-            });
+            let (direction, kind) = scope_filters(args);
             markers.push(Marker::Quarantined {
                 sym: scope.clone(),
                 sig_hash: short_hash(&result["signature_hash"]),
@@ -873,20 +973,7 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
             FrameBody::EgoMap(build_ego(id, args, result))
         } else if result["edges"].as_array().is_none_or(Vec::is_empty) {
             let scope = id.as_str().unwrap_or_default().to_owned();
-            let direction = match args["direction"].as_str() {
-                Some("in") => Some(Direction::In),
-                Some("out") => Some(Direction::Out),
-                _ => None,
-            };
-            let kind = args["edge_kinds"].as_array().and_then(|arr| {
-                let joined: Vec<&str> = arr
-                    .iter()
-                    .filter_map(V::as_str)
-                    .map(str::trim)
-                    .filter(|s| !::marain::atom::is_blank_or_invisible(s))
-                    .collect();
-                (!joined.is_empty()).then(|| joined.join(","))
-            });
+            let (direction, kind) = scope_filters(args);
             markers.push(Marker::None {
                 scope,
                 direction,
@@ -896,7 +983,7 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
         } else {
             FrameBody::Navigation(build_nav(id, args, result, v03))
         }
-    } else if result["quarantined"] == true || result["status"] == "quarantined" {
+    } else if is_quarantined(result) {
         markers.push(Marker::Quarantined {
             sym: result["symbol_id"].as_str().unwrap_or_default().to_owned(),
             sig_hash: short_hash(&result["signature_hash"]),
@@ -913,9 +1000,7 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
         markers,
     };
     let min_q = frame.min_quarantined_count();
-    if min_q > 0 && frame.header.quarantined.is_some_and(|q| q < min_q) {
-        frame.header.quarantined = Some(min_q);
-    }
+    frame.header.quarantined = frame.header.quarantined.map(|q| q.max(min_q));
     frame
 }
 
@@ -923,8 +1008,7 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
 pub fn render_ego_v03(id: &V, args: &V, result: &V) -> Result<String> {
     let mut frame = build_frame("deps", args, result, true);
     let preserve_non_ego = result["status"] == "not_found"
-        || result["quarantined"] == true
-        || result["status"] == "quarantined"
+        || is_quarantined(result)
         || matches!(frame.body, FrameBody::NotFound { .. } | FrameBody::Error(_))
         || frame.has_quarantined_evidence();
     if !preserve_non_ego {

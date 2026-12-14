@@ -516,6 +516,13 @@ fn hydrate_full_matches(db: &Connection, root: &Path, matches: &mut [V]) -> Resu
     Ok(())
 }
 
+/// The `find` reply when every match is quarantined: never inferred, never asserted.
+fn quarantined_reply(db: &Connection, root: &Path, detail: &str, mut matches: Vec<V>) -> Result<V> {
+    if detail == "full" {
+        hydrate_full_matches(db, root, &mut matches)?;
+    }
+    Ok(json!({"status":"quarantined","quarantined":true,"do_not_infer":true,"matches":matches}))
+}
 pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     let q = required(a, "query")?.trim();
     let detail = match a.get("detail") {
@@ -548,20 +555,12 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if healthy_header.is_empty() {
-        let mut exact_quarantined = db
+        let exact_quarantined = db
             .prepare_cached(FIND_EXACT_QUARANTINED_SQL)?
             .query_map(params![kind, q, limit], |r| node(r, detail == "fold"))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if !exact_quarantined.is_empty() {
-            if detail == "full" {
-                hydrate_full_matches(db, root, &mut exact_quarantined)?;
-            }
-            return Ok(json!({
-                "status": "quarantined",
-                "quarantined": true,
-                "do_not_infer": true,
-                "matches": exact_quarantined
-            }));
+            return quarantined_reply(db, root, detail, exact_quarantined);
         }
     }
     let mut matches = find_candidates(
@@ -576,7 +575,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         Some(healthy_header),
     )?;
     if matches.is_empty() {
-        let mut quarantined_matches = find_candidates(
+        let quarantined_matches = find_candidates(
             db,
             q,
             detail,
@@ -588,15 +587,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
             None,
         )?;
         if !quarantined_matches.is_empty() {
-            if detail == "full" {
-                hydrate_full_matches(db, root, &mut quarantined_matches)?;
-            }
-            return Ok(json!({
-                "status": "quarantined",
-                "quarantined": true,
-                "do_not_infer": true,
-                "matches": quarantined_matches
-            }));
+            return quarantined_reply(db, root, detail, quarantined_matches);
         }
         return Ok(miss());
     }
