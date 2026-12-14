@@ -60,10 +60,7 @@ impl AspectReport {
         let mut header = Header::new(task_id);
         let has_q = !self.quarantined_symbols.is_empty();
         let total_q = self.quarantined_symbols.len() as u64;
-        header.quarantined = match self.quarantined_count {
-            Some(n) if has_q && n < total_q => Some(total_q),
-            other => other,
-        };
+        header.quarantined = self.quarantined_count.map(|n| n.max(total_q));
         header.loop_signal = LoopSignal::new("ok", 1);
         header.illocution = Some(if has_q {
             Illocution::Petition
@@ -607,15 +604,12 @@ fn short_sigil(kind: &str, symbol_id: &str) -> String {
     format!("{}:{compact}", short_kind(kind))
 }
 
+/// The `@aspect` taint tag of an edge: its Marain CPG role, plus `USES_TYPE` as a transform.
 fn role_for_edge(kind: &str, dir: Direction) -> Option<&'static str> {
-    match (kind, dir) {
-        ("TESTS", _) => Some("guard"),
-        ("IMPORTS", _) => Some("source"),
-        ("CALLS", Direction::Out) => Some("transform"),
-        ("CALLS", Direction::In) => Some("source"),
-        ("USES_TYPE", _) => Some("transform"),
-        _ => None,
+    if kind == "USES_TYPE" {
+        return Some("transform");
     }
+    crate::marain::cpg_role_for_edge(kind, dir).map(::marain::CpgRole::as_str)
 }
 
 fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {

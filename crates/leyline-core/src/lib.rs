@@ -1,10 +1,13 @@
 pub mod aspect;
 mod db;
+pub mod dbsp;
 pub mod foil;
+pub mod grade;
 mod graph;
 mod marain;
 mod parse;
 mod query;
+pub mod sheaf;
 mod sigil;
 pub mod strain;
 pub mod writ;
