@@ -599,7 +599,7 @@ fn inline_mod_depth(src_id: &str, src_file: &str, mod_nodes: &HashSet<String>) -
     depth
 }
 
-fn strip_rust_comments(raw: &str) -> String {
+pub(crate) fn strip_rust_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut block_depth: usize = 0;
