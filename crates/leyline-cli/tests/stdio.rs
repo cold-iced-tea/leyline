@@ -2409,7 +2409,8 @@ fn regression_bb_r21_0013_orth_mcp_no_json_leak_trailing_lf_cache_key_and_symlin
     let orth_text = result["content"][0]["text"].as_str().unwrap();
     leyline_core::marain_codec::decode_orth(orth_text).expect("must be valid orth");
 
-    // 2. `orth-check` must reject trailing LF consistently with `marain::decode_orth`.
+    // 2. `orth-check` strips exactly one trailing LF (so CLI stdout pipes cleanly into `orth-check -`),
+    //    while rejecting two trailing LFs (`\n\n`).
     let valid_frame = "@ok/0.3 task=t updated=0 inv=[] quarantined=0 loop=ok(0)";
     let mut ok_child = Command::new(env!("CARGO_BIN_EXE_leyline"))
         .args(["orth-check", "-"])
@@ -2447,8 +2448,28 @@ fn regression_bb_r21_0013_orth_mcp_no_json_leak_trailing_lf_cache_key_and_symlin
     drop(lf_child.stdin.take());
     let lf_out = lf_child.wait_with_output().unwrap();
     assert!(
-        !lf_out.status.success(),
-        "orth-check - must reject trailing LF"
+        lf_out.status.success(),
+        "orth-check - must strip a single trailing LF so CLI stdout pipes cleanly"
+    );
+
+    let mut lf2_child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .args(["orth-check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lf2_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{valid_frame}\n\n").as_bytes())
+        .unwrap();
+    drop(lf2_child.stdin.take());
+    let lf2_out = lf2_child.wait_with_output().unwrap();
+    assert!(
+        !lf2_out.status.success(),
+        "orth-check - must reject double trailing LF"
     );
 
     // 3. Deterministic cache key (32 lowercase hex chars, stable across calls).
@@ -3046,4 +3067,91 @@ fn marain1_cli_and_mcp_opt_in_parity() {
 
     drop(stdin);
     let _ = child.wait();
+
+    // 4. MEDIUM L1: graph-check --format marain-1 must be refused; v0.3 graph-check stays unchanged
+    let gc_v1 = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .args(["graph-check", "--format", "marain-1"])
+        .output()
+        .unwrap();
+    assert!(
+        !gc_v1.status.success(),
+        "graph-check --format marain-1 must be refused"
+    );
+    let gc_v1_err = String::from_utf8_lossy(&gc_v1.stderr);
+    assert!(
+        gc_v1_err.contains("graph-check does not emit canonical Marain-1 frames"),
+        "unexpected stderr: {gc_v1_err}"
+    );
+    let gc_v03 = run_cli(&["graph-check", "--format", "marain-v03"]);
+    assert!(gc_v03.starts_with("@ok/0.3 "));
+    assert!(gc_v03.contains("\n@graph_check "));
+
+    // 5. LOW L2: raw CLI stdout (with trailing LF) pipes directly into `leyline orth-check -`
+    for fmt in ["marain-1", "marain-v03"] {
+        let deps_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg(format!("pipe-{fmt}"))
+            .args(["deps", "--format", fmt, "lib.rs:alpha"])
+            .output()
+            .unwrap();
+        assert!(deps_out.status.success());
+        assert!(
+            deps_out.stdout.ends_with(b"\n"),
+            "CLI stdout must retain trailing LF"
+        );
+        let mut oc = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args(["orth-check", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        oc.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&deps_out.stdout)
+            .unwrap();
+        drop(oc.stdin.take());
+        let oc_out = oc.wait_with_output().unwrap();
+        assert!(
+            oc_out.status.success(),
+            "piping `deps --format {fmt}` into `orth-check -` must succeed; stderr: {}",
+            String::from_utf8_lossy(&oc_out.stderr)
+        );
+    }
+
+    // 6. LOW L3: help text lists marain-1 on deps/aspect and does not restrict --ego to marain-v03 only
+    for sub in ["deps", "aspect", "orth-check"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args([sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        if sub == "orth-check" {
+            assert!(
+                text.contains("trailing LF"),
+                "orth-check --help must document trailing LF stripping: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("marain-1"),
+                "{sub} --help must list marain-1: {text}"
+            );
+        }
+        if sub == "deps" {
+            assert!(
+                text.contains("marain-v03 or marain-1"),
+                "deps --help --ego must mention marain-1: {text}"
+            );
+        }
+    }
 }

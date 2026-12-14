@@ -389,6 +389,11 @@ impl Engine {
             matches!(tool, "find" | "read" | "deps" | "graph-check"),
             "Marain requires a read tool"
         );
+        if fmt == WireFormat::V1 && tool == "graph-check" {
+            anyhow::bail!(
+                "graph-check does not emit canonical Marain-1 frames and cannot run with format marain-1"
+            );
+        }
         // A JSON fold drops kind and hashes. Fetch them in the same query, then
         // restore the normal folded shape for structuredContent.
         let fold = tool == "find" && args["detail"] == "fold";
@@ -1141,10 +1146,13 @@ pub fn render_v03(tool: &str, args: &V, result: &V) -> Result<String> {
 }
 
 /// Opt-in Marain-1 (`@1.0`, A6 "sigil rings") serializer carrying the same
-/// semantic frame as [`render_v03`].
+/// semantic frame as [`render_v03`]. Refuses `graph-check`, which is a Leyline
+/// extension without a canonical Marain-1 frame body.
 pub fn render_v1(tool: &str, args: &V, result: &V) -> Result<String> {
     if tool == "graph-check" {
-        return render_graph_check(result, WireFormat::V1);
+        anyhow::bail!(
+            "graph-check does not emit canonical Marain-1 frames and cannot run with format marain-1"
+        );
     }
     ::marain::try_encode(&build_frame(tool, args, result, WireFormat::V1))
         .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))

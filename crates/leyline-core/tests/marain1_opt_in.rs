@@ -193,6 +193,22 @@ fn marain1_read_tools_match_v03_verdicts() {
     let direct_v03 = render_ego_v03(&ego_args03["symbol_id"], &ego_args03, &ego_res).unwrap();
     let direct_v1 = render_ego_v1(&ego_args03["symbol_id"], &ego_args03, &ego_res).unwrap();
     assert_v1_v03_parity("render_ego", &direct_v03, &direct_v1);
+
+    // 5. MEDIUM L1: graph-check must be refused under marain-1 while v0.3 stays intact
+    let gc_err = engine
+        .run_marain_v1("graph-check", &json!({"task_id": "t-gc-v1"}))
+        .expect_err("graph-check must be refused under marain-1");
+    assert!(
+        gc_err
+            .to_string()
+            .contains("graph-check does not emit canonical Marain-1 frames"),
+        "unexpected error: {gc_err}"
+    );
+    let (_, gc_v03) = engine
+        .run_marain_v03("graph-check", &json!({"task_id": "t-gc-v03"}))
+        .unwrap();
+    assert!(gc_v03.starts_with("@ok/0.3 "));
+    assert!(gc_v03.contains("\n@graph_check "));
 }
 
 #[test]
