@@ -387,13 +387,21 @@ impl StrainReport {
 
     /// Project into a strict bijective Marain v0.3 `@strain` + `@tremor` frame.
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
+        self.to_marain_with_header(Header::new(task_id))
+    }
+
+    /// Project into a strict bijective opt-in Marain-1 (`@1.0`, A6 "sigil rings") `@strain` + `@tremor` frame.
+    pub fn to_marain_v1(&self, task_id: &str) -> Result<String> {
+        self.to_marain_with_header(Header::v1(task_id))
+    }
+
+    fn to_marain_with_header(&self, mut header: Header) -> Result<String> {
         let q_syms: &[String] = self
             .aspect
             .as_ref()
             .map(|a| a.quarantined_symbols.as_slice())
             .unwrap_or(&[]);
         let has_quarantined = !q_syms.is_empty();
-        let mut header = Header::new(task_id);
         let total_q = q_syms.len() as u64;
         header.quarantined = match self.quarantined_count {
             Some(n) if has_quarantined && n < total_q => Some(total_q),
@@ -432,7 +440,7 @@ impl StrainReport {
             body: FrameBody::Strain(self.strain.clone()),
             markers,
         };
-        encode_orth(&frame).map_err(|e| anyhow::anyhow!("marain v0.3 @strain encode failed: {e}"))
+        encode_orth(&frame).map_err(|e| anyhow::anyhow!("marain @strain encode failed: {e}"))
     }
 }
 

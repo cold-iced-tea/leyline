@@ -2122,7 +2122,7 @@ fn r14_orth_uniformity_mcp_tools_list_and_whitespace_task_id() {
     );
     for t in tools {
         let fmt = &t["inputSchema"]["properties"]["format"];
-        assert_eq!(fmt["enum"], json!(["marain-v03"]), "tool {t}");
+        assert_eq!(fmt["enum"], json!(["marain-v03", "marain-1"]), "tool {t}");
         assert_eq!(fmt["default"], json!("marain-v03"), "tool {t}");
     }
     assert_eq!(replies[1]["result"]["isError"], true);
@@ -2830,4 +2830,220 @@ fn regression_tycho_exp53_0001_cli_deps_ego_orth_max_peers_caps_50_symbol_file()
         leyline_core::marain_codec::encode_orth(&decoded).unwrap(),
         trimmed
     );
+}
+
+#[test]
+fn marain1_cli_and_mcp_opt_in_parity() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(y: i32) -> i32 { y + 1 }\n",
+    )
+    .unwrap();
+    let db = dir.path().join("leyline.sqlite");
+    let tremors_path = dir.path().join("tremors.json");
+    let writs_path = dir.path().join("writs.json");
+    fs::write(&tremors_path, "[]").unwrap();
+    fs::write(&writs_path, "[]").unwrap();
+
+    let run_cli = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg("m1-cli")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
+    };
+
+    // 1. Default --orth format remains marain-v03 (rollout rule)
+    let default_orth = run_cli(&["--orth", "find", "alpha"]);
+    assert!(
+        default_orth.starts_with("@ok/0.3 "),
+        "default --orth must stay v0.3, got:\n{default_orth}"
+    );
+
+    // 2. Opt-in --format marain-1 across all CLI read tools and reports
+    let tremors_str = tremors_path.to_str().unwrap();
+    let writs_str = writs_path.to_str().unwrap();
+    let cli_cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "find",
+            vec!["--orth", "find", "--format", "marain-v03", "alpha"],
+            vec!["--orth", "find", "--format", "marain-1", "alpha"],
+        ),
+        (
+            "read",
+            vec!["--orth", "read", "--format", "marain-v03", "lib.rs:alpha"],
+            vec!["--orth", "read", "--format", "marain-1", "lib.rs:alpha"],
+        ),
+        (
+            "deps",
+            vec!["--orth", "deps", "--format", "marain-v03", "lib.rs:alpha"],
+            vec!["--orth", "deps", "--format", "marain-1", "lib.rs:alpha"],
+        ),
+        (
+            "deps --ego",
+            vec![
+                "--orth",
+                "deps",
+                "--ego",
+                "--format",
+                "marain-v03",
+                "lib.rs:alpha",
+            ],
+            vec![
+                "--orth",
+                "deps",
+                "--ego",
+                "--format",
+                "marain-1",
+                "lib.rs:alpha",
+            ],
+        ),
+        (
+            "aspect",
+            vec!["--orth", "aspect", "--format", "marain-v03", "lib.rs"],
+            vec!["--orth", "aspect", "--format", "marain-1", "lib.rs"],
+        ),
+        (
+            "writ-match",
+            vec![
+                "--orth",
+                "writ-match",
+                "--format",
+                "marain-v03",
+                "--writs",
+                writs_str,
+                "lib.rs",
+            ],
+            vec![
+                "--orth",
+                "writ-match",
+                "--format",
+                "marain-1",
+                "--writs",
+                writs_str,
+                "lib.rs",
+            ],
+        ),
+        (
+            "strain",
+            vec![
+                "--orth",
+                "strain",
+                "--format",
+                "marain-v03",
+                "--tremors",
+                tremors_str,
+                "lib.rs",
+            ],
+            vec![
+                "--orth",
+                "strain",
+                "--format",
+                "marain-1",
+                "--tremors",
+                tremors_str,
+                "lib.rs",
+            ],
+        ),
+        (
+            "foil",
+            vec!["--orth", "foil", "--format", "marain-v03", "lib.rs"],
+            vec!["--orth", "foil", "--format", "marain-1", "lib.rs"],
+        ),
+    ];
+
+    for (label, v03_args, v1_args) in cli_cases {
+        let w03 = run_cli(&v03_args);
+        let w1 = run_cli(&v1_args);
+        assert!(w03.starts_with("@ok/0.3 "), "{label}: expected @ok/0.3");
+        assert!(w1.starts_with("@1.0 "), "{label}: expected @1.0");
+        let f03 = leyline_core::marain_codec::decode_orth(&w03).unwrap();
+        let f1 = leyline_core::marain_codec::decode_orth(&w1).unwrap();
+        assert_eq!(
+            leyline_core::marain_codec::classify_frame_integrity(&f03).integrity,
+            leyline_core::marain_codec::classify_frame_integrity(&f1).integrity,
+            "{label}: integrity mismatch"
+        );
+    }
+
+    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to v0.3
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .args(["--orth", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut call_mcp = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let def_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "leyline_deps",
+            "arguments": {"task_id": "m1-mcp", "symbol_id": "lib.rs:alpha", "ego": true}
+        }
+    }));
+    let def_text = def_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(def_text.starts_with("@ok/0.3 "));
+
+    let v1_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "leyline_deps",
+            "arguments": {
+                "task_id": "m1-mcp",
+                "symbol_id": "lib.rs:alpha",
+                "ego": true,
+                "format": "marain-1"
+            }
+        }
+    }));
+    let v1_content = v1_resp["result"]["content"].as_array().unwrap();
+    assert_eq!(
+        v1_content.len(),
+        1,
+        "Marain-1 frame must travel as one complete carrier string"
+    );
+    let v1_text = v1_content[0]["text"].as_str().unwrap();
+    assert!(v1_text.starts_with("@1.0 "));
+    assert!(v1_text.contains("\n  %1 "));
+    leyline_core::marain_codec::decode_orth(v1_text).unwrap();
+
+    drop(stdin);
+    let _ = child.wait();
 }

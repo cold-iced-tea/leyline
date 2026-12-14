@@ -57,7 +57,15 @@ impl AspectReport {
     }
 
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
-        let mut header = Header::new(task_id);
+        self.to_marain_with_header(Header::new(task_id))
+    }
+
+    /// Project into opt-in Marain-1 (`@1.0`, A6 "sigil rings") framing.
+    pub fn to_marain_v1(&self, task_id: &str) -> Result<String> {
+        self.to_marain_with_header(Header::v1(task_id))
+    }
+
+    fn to_marain_with_header(&self, mut header: Header) -> Result<String> {
         let has_q = !self.quarantined_symbols.is_empty();
         let total_q = self.quarantined_symbols.len() as u64;
         header.quarantined = self.quarantined_count.map(|n| n.max(total_q));
@@ -84,7 +92,7 @@ impl AspectReport {
             body: FrameBody::Aspect(self.digest.clone()),
             markers,
         };
-        try_encode(&frame).map_err(|e| anyhow::anyhow!("marain v0.3 @aspect encode failed: {e}"))
+        try_encode(&frame).map_err(|e| anyhow::anyhow!("marain @aspect encode failed: {e}"))
     }
 }
 

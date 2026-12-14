@@ -38,6 +38,8 @@ enum Format {
     Marain,
     #[value(name = "marain-v03")]
     MarainV03,
+    #[value(name = "marain-1")]
+    Marain1,
 }
 
 fn execute(
@@ -49,6 +51,7 @@ fn execute(
     match format {
         Format::Marain => engine.run_marain(tool, args),
         Format::MarainV03 => engine.run_marain_v03(tool, args),
+        Format::Marain1 => engine.run_marain_v1(tool, args),
         Format::Json => {
             let value = engine.run(tool, args)?;
             let text = value.to_string();
@@ -282,10 +285,10 @@ fn main() -> Result<ExitCode> {
             | Command::Strain { format, .. }
             | Command::Foil { format, .. } => match format {
                 Some(Format::Json) => Some("format json is forbidden under --orth"),
-                Some(Format::Marain) => {
-                    Some("format marain (non-v0.3) is forbidden under --orth; use marain-v03")
-                }
-                None | Some(Format::MarainV03) => None,
+                Some(Format::Marain) => Some(
+                    "format marain (non-v0.3) is forbidden under --orth; use marain-v03 or marain-1",
+                ),
+                None | Some(Format::MarainV03 | Format::Marain1) => None,
             },
             Command::Mcp { .. } | Command::OrthCheck { .. } => None,
         };
@@ -382,6 +385,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Marain => report.compact_wire,
                 Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
                 Format::Json => report.to_json().to_string(),
             };
             return emit_with_orth(&text, cli.orth);
@@ -413,6 +417,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -435,6 +440,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json()?.to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -448,6 +454,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -686,9 +693,9 @@ fn tools(verify_only: bool, orth: bool) -> Value {
         props["task_id"] = string.clone();
         if name != "claim_check" {
             props["format"] = if orth {
-                json!({"type":"string","enum":["marain-v03"],"default":"marain-v03"})
+                json!({"type":"string","enum":["marain-v03","marain-1"],"default":"marain-v03"})
             } else {
-                json!({"type":"string","enum":["marain","marain-v03","json"],"default":"marain"})
+                json!({"type":"string","enum":["marain","marain-v03","marain-1","json"],"default":"marain"})
             };
         }
         required.push("task_id");
@@ -779,10 +786,13 @@ fn call(engine: &mut Engine, p: &Value, verify_only: bool, orth: bool) -> Result
         Some(v) if v == "json" => Format::Json,
         Some(v) if v == "marain" => Format::Marain,
         Some(v) if v == "marain-v03" => Format::MarainV03,
-        _ => anyhow::bail!("format must be marain, marain-v03, or json"),
+        Some(v) if v == "marain-1" => Format::Marain1,
+        _ => anyhow::bail!("format must be marain, marain-v03, marain-1, or json"),
     };
-    if orth && !matches!(format, Format::MarainV03) {
-        anyhow::bail!("E_ORTH_VIOLATION: MCP tool calls under --orth require format marain-v03");
+    if orth && !matches!(format, Format::MarainV03 | Format::Marain1) {
+        anyhow::bail!(
+            "E_ORTH_VIOLATION: MCP tool calls under --orth require format marain-v03 or marain-1"
+        );
     }
     let (value, text) = execute(engine, &name[8..].replace('_', "-"), &args, format)?;
     if orth {
