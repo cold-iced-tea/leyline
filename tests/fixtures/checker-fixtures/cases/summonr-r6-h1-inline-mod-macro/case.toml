@@ -1,0 +1,26 @@
+id = "summonr-r6-h1-inline-mod-macro"
+checker = "summonr"
+round = 11
+finding = "R24"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Bob H1 / R24: #[macro_use] mod inner inside inline mod outer resolves to src/outer/inner.rs and shadows assert_eq!."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing", "macro_unverified"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

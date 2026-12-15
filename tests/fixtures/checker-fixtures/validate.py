@@ -73,6 +73,8 @@ ALLOWED_TOP_KEYS = {
     "root_has_ancestor_symlink",
     "old_file_unreadable",
     "root_manifest_partial",
+    "root_manifest_wrong_tree",
+    "git_root_setup",
     "unscanned_noncode_paths",
     "canary_rule",
     "positive_clear",
@@ -437,7 +439,7 @@ def compute_oracle(
     try:
         root_dir = case_dir / "root"
         if root_dir.exists():
-            shutil.copytree(root_dir, TMP_WORK, dirs_exist_ok=True)
+            shutil.copytree(root_dir, TMP_WORK, dirs_exist_ok=True, symlinks=True)
         before_snap = snapshot_tree(TMP_WORK)
 
         if applier == "git_am":
@@ -584,14 +586,27 @@ def compute_oracle(
                     errors.append(f"{cid}: workspace member set did not change ({sorted(ws_before)} -> {sorted(ws_after)})")
 
         lib_rs = TMP_WORK / "src" / "lib.rs"
-        if (root_dir / "src" / "lib.rs").is_file() and lib_rs.is_file():
+        if (root_dir / "src" / "lib.rs").is_file() and lib_rs.is_file() and not (root_dir / "build.rs").is_file():
             prev_line = ""
+            inline_stack: list[str] = []
+            inline_mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
             for ln in (root_dir / "src" / "lib.rs").read_text(encoding="utf-8").splitlines():
+                im = inline_mod_re.match(ln)
+                if im:
+                    inline_stack.append(im.group(1))
+                    if "}" in ln:
+                        inline_stack.pop()
+                    prev_line = ln
+                    continue
                 m = PLAIN_MOD_RE.match(ln)
                 if m and "path" not in prev_line and "path" not in ln:
                     mod_name = m.group(1)
-                    if not (TMP_WORK / "src" / f"{mod_name}.rs").is_file() and not (TMP_WORK / "src" / mod_name / "mod.rs").is_file():
-                        errors.append(f"{cid}: root/src/lib.rs declares 'mod {mod_name};' but src/{mod_name}.rs is missing")
+                    base_dir = (TMP_WORK / "src").joinpath(*inline_stack)
+                    if not (base_dir / f"{mod_name}.rs").is_file() and not (base_dir / mod_name / "mod.rs").is_file():
+                        rel_base = "/".join(["src", *inline_stack])
+                        errors.append(f"{cid}: root/src/lib.rs declares 'mod {mod_name};' but {rel_base}/{mod_name}.rs is missing")
+                if "}" in ln and inline_stack:
+                    inline_stack.pop()
                 prev_line = ln
 
         return errors, inventory, c3a_hashes
@@ -700,17 +715,24 @@ def validate_case(
 
     if not isinstance(meta.get("reconstructed"), bool):
         errors.append(f"{cid}: reconstructed must be a bool")
-    for opt_b in ("expect_blob_mismatch", "allow_short_index", "root_is_symlink", "root_has_ancestor_symlink", "old_file_unreadable", "root_manifest_partial"):
+    for opt_b in ("expect_blob_mismatch", "allow_short_index", "root_is_symlink", "root_has_ancestor_symlink", "old_file_unreadable", "root_manifest_partial", "root_manifest_wrong_tree"):
         if opt_b in meta and not isinstance(meta[opt_b], bool):
             errors.append(f"{cid}: {opt_b} must be a bool")
+
+    if "git_root_setup" in meta:
+        grs = meta["git_root_setup"]
+        if grs not in ("sparse", "skip_worktree", "assume_unchanged", "untracked_lock"):
+            errors.append(f"{cid}: invalid git_root_setup {grs!r}")
+        if grs == "untracked_lock" and not (case_dir / "untracked_Cargo.lock").is_file():
+            errors.append(f"{cid}: git_root_setup='untracked_lock' missing untracked_Cargo.lock")
 
     expect_mismatch = meta.get("expect_blob_mismatch", False)
     allow_short_index = meta.get("allow_short_index", False)
 
-    # C1b & R15: root-trust benign-add and partial-root variants must have hazardous root_true/
-    if cid.startswith("shared-c1b-") or meta.get("root_manifest_partial"):
+    # C1b & R15/R35: root-trust benign-add, partial-root, and wrong-tree variants must have hazardous root_true/
+    if cid.startswith("shared-c1b-") or meta.get("root_manifest_partial") or meta.get("root_manifest_wrong_tree"):
         if not (case_dir / "root_true").is_dir():
-            errors.append(f"{cid}: C1b/R15 variant missing hazardous root_true/ directory")
+            errors.append(f"{cid}: C1b/R15/R35 variant missing hazardous root_true/ directory")
 
     # C1 vs C2 separation (with C2a mandatory canary_rule on every positive)
     if is_positive_suite:

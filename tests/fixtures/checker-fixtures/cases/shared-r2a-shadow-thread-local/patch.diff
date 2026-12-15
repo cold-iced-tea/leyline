@@ -1,0 +1,9 @@
+diff --git c/src/lib.rs i/src/lib.rs
+index aea85ebea896a8a9dd7ebd1dc08feafed314f054..c619d0f7ccc8d2074a3d452abe39d35bdd2e021a 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -2,3 +2,4 @@ mod x;
+ mod defs;
+ use defs::*;
+ pub fn ok() -> usize { helper() }
++assert_eq!(1, 2);

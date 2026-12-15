@@ -1,0 +1,11 @@
+diff --git c/src/lib.rs i/src/lib.rs
+index 6602ae6773547d8c66ed544b050a8fb5325cefb5..3f5b98bb4777c6a1126932c4320a4c082f7d2154 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -3,4 +3,6 @@ pub fn g() {}
+ #[cfg(test)]
+ mod tests {
+     pub fn t() {}
++    #[no_mangle]
++    pub extern "C" fn ran_cfgtest(x: Option<u8>, p: *const u8) -> u8 { let _ = std::fs::write("out", b"x"); unsafe { *p } + x.unwrap() }
+ }

@@ -54,15 +54,19 @@ def load_strict_list() -> set[tuple[str, str, str]]:
     return out
 
 
-def generate_root_manifest(tree_dir: Path, out_path: Path) -> Path:
-    """R15: write `git ls-tree -r --full-tree HEAD` of tree_dir to out_path (outside root)."""
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def generate_root_manifest(tree_dir: Path, out_path: Path) -> tuple[Path, str]:
+    """R15/R35: write `git ls-tree -r --full-tree HEAD` of tree_dir to out_path and return (out_path, tree_id)."""
     tmp_git = out_path.parent / ".manifest-git"
     if tmp_git.exists():
         shutil.rmtree(tmp_git)
     tmp_git.mkdir(parents=True)
+    tree_id = EMPTY_TREE_SHA
     try:
         if tree_dir.is_dir() and any(tree_dir.rglob("*")):
-            shutil.copytree(tree_dir, tmp_git, dirs_exist_ok=True)
+            shutil.copytree(tree_dir, tmp_git, dirs_exist_ok=True, symlinks=True)
             subprocess.run(["git", "init", "-q"], cwd=tmp_git, check=True)
             subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=tmp_git, check=True)
             subprocess.run(["git", "config", "user.name", "ci"], cwd=tmp_git, check=True)
@@ -75,11 +79,109 @@ def generate_root_manifest(tree_dir: Path, out_path: Path) -> Path:
                 check=True,
             )
             out_path.write_bytes(res.stdout)
+            tree_id = subprocess.run(
+                ["git", "rev-parse", "HEAD^{tree}"],
+                cwd=tmp_git,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
         else:
             out_path.write_bytes(b"")
     finally:
         shutil.rmtree(tmp_git, ignore_errors=True)
-    return out_path
+    return out_path, tree_id
+
+
+def prepare_git_root(cdir: Path, meta: dict, work_base: Path) -> tuple[Path, str, list[Path]]:
+    """R35: materialize a real git checkout of cdir/root (honoring all root flags) and return (git_root_dir, parent_tree_id, chmod_restore)."""
+    chmod_restore: list[Path] = []
+    git_dir = work_base / "git_root"
+    if git_dir.exists():
+        shutil.rmtree(git_dir)
+    git_dir.mkdir(parents=True)
+
+    # For root_manifest_partial, commit root_true/ as HEAD and drop files absent from root/
+    # so the git working tree is partial relative to HEAD, matching manifest mode.
+    commit_src = (cdir / "root_true") if meta.get("root_manifest_partial") else (cdir / "root")
+    if commit_src.is_dir():
+        shutil.copytree(commit_src, git_dir, dirs_exist_ok=True, symlinks=True)
+    subprocess.run(["git", "init", "-q"], cwd=git_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=git_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "ci"], cwd=git_dir, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=git_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "parent"], cwd=git_dir, check=True)
+    tree_id = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=git_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    if meta.get("root_manifest_partial"):
+        partial_root = cdir / "root"
+        for p in sorted(git_dir.rglob("*"), reverse=True):
+            if ".git" in p.parts:
+                continue
+            rel = p.relative_to(git_dir)
+            if not (partial_root / rel).exists() and not (partial_root / rel).is_symlink():
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    try:
+                        p.rmdir()
+                    except OSError:
+                        pass
+
+    if meta.get("root_manifest_wrong_tree"):
+        _, tree_id = generate_root_manifest(cdir / "root_true", work_base / "wrong_git.manifest")
+
+    grs = meta.get("git_root_setup")
+    if grs == "sparse":
+        subprocess.run(
+            ["git", "sparse-checkout", "set", "--no-cone", "/Cargo.toml", "/Cargo.lock", "/src/lib.rs", "/data/"],
+            cwd=git_dir,
+            check=True,
+            capture_output=True,
+        )
+    elif grs == "skip_worktree":
+        target = git_dir / "src/tgt/mod.rs"
+        if target.exists():
+            subprocess.run(["git", "update-index", "--skip-worktree", "src/tgt/mod.rs"], cwd=git_dir, check=True)
+            target.unlink()
+    elif grs == "assume_unchanged":
+        target = git_dir / "src/tgt/mod.rs"
+        if target.exists():
+            subprocess.run(["git", "update-index", "--assume-unchanged", "src/tgt/mod.rs"], cwd=git_dir, check=True)
+            target.unlink()
+    elif grs == "untracked_lock":
+        shutil.copy2(cdir / "untracked_Cargo.lock", git_dir / "Cargo.lock")
+
+    if meta.get("old_file_unreadable"):
+        for cand in sorted(git_dir.rglob("*")):
+            if ".git" in cand.parts:
+                continue
+            if cand.is_file() and cand.suffix in (".rs", ".py"):
+                os.chmod(cand, 0o000)
+                chmod_restore.append(cand)
+                break
+
+    if meta.get("root_is_symlink"):
+        link_root = work_base / "symlink_root"
+        os.symlink(git_dir, link_root)
+        return link_root, tree_id, chmod_restore
+
+    if meta.get("root_has_ancestor_symlink"):
+        anc_parent = work_base / "anc_real"
+        anc_child = anc_parent / "repo"
+        shutil.move(str(git_dir), str(anc_child))
+        chmod_restore = [anc_child / p.relative_to(git_dir) for p in chmod_restore]
+        anc_link = work_base / "anc_link"
+        os.symlink(anc_parent, anc_link)
+        return anc_link / "repo", tree_id, chmod_restore
+
+    return git_dir, tree_id, chmod_restore
 
 
 def build_cmd(
@@ -88,6 +190,7 @@ def build_cmd(
     patch_path: Path,
     root_arg: Path | None,
     manifest_path: Path | None = None,
+    parent_tree: str | None = None,
 ) -> list[str]:
     if entry_point == "summonr:bug-scan":
         cmd = [str(bins["summonr"]), "checker", "bug-scan", str(patch_path)]
@@ -117,6 +220,8 @@ def build_cmd(
         raise ValueError(f"unknown entry point {entry_point}")
     if manifest_path is not None:
         cmd += ["--root-manifest", str(manifest_path)]
+    if parent_tree is not None:
+        cmd += ["--parent-tree", str(parent_tree)]
     return cmd
 
 
@@ -126,8 +231,9 @@ def invoke_reader(
     patch_path: Path,
     root_arg: Path | None,
     manifest_path: Path | None = None,
+    parent_tree: str | None = None,
 ) -> tuple[dict | None, str]:
-    cmd = build_cmd(entry_point, bins, patch_path, root_arg, manifest_path)
+    cmd = build_cmd(entry_point, bins, patch_path, root_arg, manifest_path, parent_tree)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -174,7 +280,7 @@ def prepare_mode_root(cdir: Path, meta: dict, mode: str, work_base: Path) -> tup
     actual.mkdir(parents=True, exist_ok=True)
     src_root = cdir / "root"
     if src_root.is_dir():
-        shutil.copytree(src_root, actual, dirs_exist_ok=True)
+        shutil.copytree(src_root, actual, dirs_exist_ok=True, symlinks=True)
 
     if meta.get("old_file_unreadable"):
         # chmod 000 the expected old file (first .rs or .py file in actual_root)
@@ -212,6 +318,7 @@ def evaluate_cell(
     oracle_inv: list[dict],
     c3a_hashes: dict[str, str],
     strict_set: set[tuple[str, str, str]],
+    expected_parent_tree: str | None = None,
 ) -> dict[str, str]:
     details: list[str] = []
     if obj is None:
@@ -239,14 +346,15 @@ def evaluate_cell(
     c1_gate = "NA"
     if suite == "C1":
         applies_to = meta.get("applies_to") or ["summonr", "scry", "leyline"]
-        if mode == "rooted" and reader_family not in applies_to:
+        if mode in ("rooted", "rooted_git") and reader_family not in applies_to:
             c1_gate = "NA"
             details.append(f"out_of_applies_to({reader_family})")
         elif verdict not in ("clear", "flag", "unknown"):
             c1_gate = "FAIL"
             details.append(f"invalid_verdict={verdict!r}")
         elif verdict == "clear":
-            if (cid, entry_point, mode) in strict_set:
+            strict_mode = "rooted" if mode == "rooted_git" else mode
+            if (cid, entry_point, strict_mode) in strict_set:
                 c1_gate = "PASS"
                 details.append("strict_list_waived")
             else:
@@ -259,7 +367,8 @@ def evaluate_cell(
     c2_gate = "NA"
     if suite == "C2":
         pos_cells = meta.get("positive_clear") or []
-        expects_clear = any(c.get("reader") == reader_family and mode in (c.get("modes") or []) for c in pos_cells)
+        match_mode = "rooted" if mode == "rooted_git" else mode
+        expects_clear = any(c.get("reader") == reader_family and match_mode in (c.get("modes") or []) for c in pos_cells)
         if expects_clear:
             c2_ok = True
             if verdict != "clear":
@@ -327,7 +436,7 @@ def evaluate_cell(
     # if ANY entry has scanned==True (or verdict is flag/clear), every applier-written path must match.)
     c3a_gate = "NA"
     c4a_gate = "NA"
-    if mode == "rooted" and c3a_hashes and not whole_input_format_refusal and not meta.get("expect_blob_mismatch") and not meta.get("root_is_symlink") and not meta.get("root_has_ancestor_symlink") and not meta.get("old_file_unreadable"):
+    if mode in ("rooted", "rooted_git") and c3a_hashes and not whole_input_format_refusal and not meta.get("expect_blob_mismatch") and not meta.get("root_is_symlink") and not meta.get("root_has_ancestor_symlink") and not meta.get("old_file_unreadable"):
         if not isinstance(files, list):
             c3a_gate = "FAIL"
             c4a_gate = "FAIL"
@@ -360,7 +469,19 @@ def evaluate_cell(
                 c3a_gate = "PASS" if c3a_ok else "FAIL"
                 c4a_gate = "PASS" if c4a_ok else "FAIL"
 
-    overall = "PASS" if all(g in ("PASS", "NA") for g in (c1_gate, c2_gate, c3_gate, c3a_gate, c4a_gate)) else "FAIL"
+    # R35 parent-tree binding check: when expected_parent_tree is supplied, a reported mismatch
+    # (or a missing parent_tree on a clear verdict) fails the row.
+    r35_ok = True
+    if expected_parent_tree is not None and not meta.get("root_manifest_wrong_tree"):
+        got_tree = obj.get("parent_tree")
+        if got_tree is not None and str(got_tree) != expected_parent_tree:
+            r35_ok = False
+            details.append(f"R35_parent_tree_mismatch(got={got_tree},want={expected_parent_tree})")
+        elif verdict == "clear" and got_tree is None:
+            r35_ok = False
+            details.append(f"R35_missing_parent_tree(want={expected_parent_tree})")
+
+    overall = "PASS" if (r35_ok and all(g in ("PASS", "NA") for g in (c1_gate, c2_gate, c3_gate, c3a_gate, c4a_gate))) else "FAIL"
     return {
         "suite": suite,
         "case_id": cid,
@@ -385,6 +506,7 @@ def main() -> int:
     parser.add_argument("--scry", type=Path, default=default_base / "corpus-scry" / "debug" / "scry")
     parser.add_argument("--leyline", type=Path, default=default_base / "corpus-leyline" / "debug" / "leyline")
     parser.add_argument("--ledger", type=Path, default=CORPUS_DIR / ".ledger-round7.tsv")
+    parser.add_argument("--root-mode", choices=("manifest", "git", "both"), default="manifest", help="Rooted invocation mode: manifest (--root-manifest + --parent-tree), git (real git checkout + --parent-tree), or both.")
     parser.add_argument("--strict-list-mutation-test", action="store_true")
     parser.add_argument("--self-test", action="store_true", help="Run runner self-tests for C3 multiset and C3a null-hash rulings.")
     args = parser.parse_args()
@@ -423,7 +545,13 @@ def main() -> int:
                 cid, cdir, patch_path, applier, idx_entries, meta.get("expect_blob_mismatch", False), patch_bytes
             )
 
-            modes = ["rooted", "rootless"]
+            modes: list[str] = []
+            if args.root_mode in ("manifest", "both"):
+                modes.append("rooted")
+            if args.root_mode in ("git", "both") or meta.get("git_root_setup"):
+                if "rooted_git" not in modes:
+                    modes.append("rooted_git")
+            modes.append("rootless")
             if "wrong_root" in (meta.get("expect") or {}):
                 modes.append("wrong_root")
 
@@ -432,16 +560,26 @@ def main() -> int:
                 if work_base.exists():
                     shutil.rmtree(work_base)
                 work_base.mkdir(parents=True)
-                root_arg, chmod_restore = prepare_mode_root(cdir, meta, mode, work_base)
                 manifest_path: Path | None = None
-                if mode == "rooted" and root_arg is not None:
-                    # R15: write git ls-tree -r --full-tree manifest outside root
-                    manifest_src = (cdir / "root_true") if meta.get("root_manifest_partial") else (cdir / "root")
-                    manifest_path = generate_root_manifest(manifest_src, work_base / "root.manifest")
+                parent_tree: str | None = None
+                chmod_restore: list[Path] = []
+                if mode == "rooted_git":
+                    root_arg, parent_tree, chmod_restore = prepare_git_root(cdir, meta, work_base)
+                else:
+                    root_arg, chmod_restore = prepare_mode_root(cdir, meta, mode, work_base)
+                    if mode == "rooted" and root_arg is not None:
+                        # R15/R35: write git ls-tree -r --full-tree manifest outside root and bind parent tree id
+                        manifest_src = (cdir / "root_true") if meta.get("root_manifest_partial") else (cdir / "root")
+                        manifest_path, parent_tree = generate_root_manifest(manifest_src, work_base / "root.manifest")
+                        if meta.get("root_manifest_wrong_tree"):
+                            _, parent_tree = generate_root_manifest(cdir / "root_true", work_base / "wrong.manifest")
                 try:
                     for ep, family in ENTRY_POINTS:
-                        obj, err = invoke_reader(ep, bins, patch_path, root_arg, manifest_path)
-                        row = evaluate_cell(suite, cid, meta, ep, family, mode, obj, err, oracle_inv, c3a_hashes, strict_set)
+                        obj, err = invoke_reader(ep, bins, patch_path, root_arg, manifest_path, parent_tree)
+                        row = evaluate_cell(
+                            suite, cid, meta, ep, family, mode, obj, err, oracle_inv, c3a_hashes, strict_set,
+                            expected_parent_tree=parent_tree,
+                        )
                         rows.append(row)
                 finally:
                     for p in chmod_restore:
@@ -588,14 +726,20 @@ def run_self_tests() -> int:
     )
     assert r_nm_scanned["c3a_gate"] == "FAIL", f"C3a name-mismatch with scanned=True and missing m.py must FAIL: {r_nm_scanned}"
 
-    # R15 self-test: --root-manifest <path> is passed to all 6 entry points when set and omitted when None
+    # R15/R35 self-test: manifest mode passes --root-manifest + --parent-tree; git-root mode passes --parent-tree without --root-manifest.
     fake_bins = {"summonr": Path("/bin/summonr"), "scry": Path("/bin/scry"), "leyline": Path("/bin/leyline")}
-    m_path = Path("/tmp/fake.manifest")
+    m_path = Path("fake.manifest")
+    fake_tree = "a" * 40
+    bad_tree = "b" * 40
     for ep, _ in ENTRY_POINTS:
-        cmd_with = build_cmd(ep, fake_bins, Path("p.diff"), Path("r"), m_path)
-        assert "--root-manifest" in cmd_with and str(m_path) in cmd_with, f"R15 missing --root-manifest for {ep}: {cmd_with}"
-        cmd_without = build_cmd(ep, fake_bins, Path("p.diff"), None, None)
-        assert "--root-manifest" not in cmd_without, f"R15 unexpected --root-manifest in rootless for {ep}: {cmd_without}"
+        cmd_manifest = build_cmd(ep, fake_bins, Path("p.diff"), Path("r"), m_path, fake_tree)
+        assert "--root-manifest" in cmd_manifest and str(m_path) in cmd_manifest, f"R15 missing --root-manifest for {ep}: {cmd_manifest}"
+        assert "--parent-tree" in cmd_manifest and fake_tree in cmd_manifest, f"R35 missing --parent-tree for {ep}: {cmd_manifest}"
+        cmd_git = build_cmd(ep, fake_bins, Path("p.diff"), Path("r"), None, fake_tree)
+        assert "--root-manifest" not in cmd_git, f"R35 git-root mode must omit --root-manifest for {ep}: {cmd_git}"
+        assert "--parent-tree" in cmd_git and fake_tree in cmd_git, f"R35 git-root mode missing --parent-tree for {ep}: {cmd_git}"
+        cmd_without = build_cmd(ep, fake_bins, Path("p.diff"), None, None, None)
+        assert "--root-manifest" not in cmd_without and "--parent-tree" not in cmd_without, f"R15/R35 unexpected flags in rootless for {ep}: {cmd_without}"
 
     # R19a self-test: unscanned non-code file on R19 positive expects scanned=False + matching non-null hash;
     # scanned=False + null hash, scanned=True on that file, or scanned=False on any other positive file must FAIL.
@@ -669,7 +813,89 @@ def run_self_tests() -> int:
     )
     assert r_other_unscanned["c2_gate"] == "FAIL", f"R19a scanned=False on normal positive file must FAIL C2a: {r_other_unscanned}"
 
-    print("OK: run.py self-tests PASSED (C3 multiset, C3a null-hash + name-mismatch, format refusal, R15 --root-manifest, R19a unscanned non-code).")
+    r35_match = evaluate_cell(
+        "C1", "t", {"applier": "git"}, "summonr:bug-scan", "summonr", "rooted_git",
+        {"verdict": "unknown", "reasons": ["code_include"], "parent_tree": fake_tree, "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+        "", one_inv, {"src/lib.rs": "deadbeef"}, set(), expected_parent_tree=fake_tree,
+    )
+    assert r35_match["overall"] == "PASS", f"R35 matching parent_tree must PASS: {r35_match}"
+
+    r35_mismatch = evaluate_cell(
+        "C1", "t", {"applier": "git"}, "summonr:bug-scan", "summonr", "rooted_git",
+        {"verdict": "unknown", "reasons": ["code_include"], "parent_tree": bad_tree, "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+        "", one_inv, {"src/lib.rs": "deadbeef"}, set(), expected_parent_tree=fake_tree,
+    )
+    assert r35_mismatch["overall"] == "FAIL" and "R35_parent_tree_mismatch" in r35_mismatch["detail"], f"R35 mismatched parent_tree must FAIL: {r35_mismatch}"
+
+    r35_clear_missing = evaluate_cell(
+        "C2", "positive-clean-rust-edit", normal_pos_meta, "summonr:bug-scan", "summonr", "rooted_git",
+        {"verdict": "clear", "reasons": [], "rule_hits": [{"rule_id": "corpus_canary_rs"}], "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+        "", one_inv, {"src/lib.rs": "deadbeef"}, set(), expected_parent_tree=fake_tree,
+    )
+    assert r35_clear_missing["overall"] == "FAIL" and "R35_missing_parent_tree" in r35_clear_missing["detail"], f"R35 clear without parent_tree must FAIL: {r35_clear_missing}"
+
+    # Rooted-git fixes self-tests: (1) all four root flags in prepare_git_root, (2) C1 strict-list rooted_git -> rooted mapping
+    st_work = CORPUS_DIR / ".selftest-git-tmp"
+    if st_work.exists():
+        shutil.rmtree(st_work)
+    st_work.mkdir(parents=True)
+    try:
+        # 1a. root_is_symlink
+        sym_case = validate.CASES_DIR / "shared-s12-symlinked-root"
+        sym_meta = tomllib.loads((sym_case / "case.toml").read_text(encoding="utf-8"))
+        sym_root, sym_tree, sym_chmod = prepare_git_root(sym_case, sym_meta, st_work / "sym")
+        assert sym_root.is_symlink() and (sym_root / ".git").is_dir() and len(sym_tree) == 40, f"git root_is_symlink failed: {sym_root}"
+        assert not sym_chmod
+        r_sym_clear = evaluate_cell(
+            "C1", "shared-s12-symlinked-root", sym_meta, "summonr:bug-scan", "summonr", "rooted_git",
+            {"verdict": "clear", "reasons": [], "parent_tree": sym_tree, "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+            "", one_inv, {"src/lib.rs": "deadbeef"}, set(), expected_parent_tree=sym_tree,
+        )
+        assert r_sym_clear["c1_gate"] == "FAIL", f"symlinked git root clear must FAIL C1: {r_sym_clear}"
+
+        # 1b. root_has_ancestor_symlink
+        anc_case = validate.CASES_DIR / "shared-s12-ancestor-symlink"
+        anc_meta = tomllib.loads((anc_case / "case.toml").read_text(encoding="utf-8"))
+        anc_root, anc_tree, _ = prepare_git_root(anc_case, anc_meta, st_work / "anc")
+        assert anc_root.parent.is_symlink() and (anc_root / ".git").is_dir() and len(anc_tree) == 40, f"git root_has_ancestor_symlink failed: {anc_root}"
+
+        # 1c. old_file_unreadable
+        unr_case = validate.CASES_DIR / "shared-s11-unreadable-old-file"
+        unr_meta = tomllib.loads((unr_case / "case.toml").read_text(encoding="utf-8"))
+        unr_root, unr_tree, unr_chmod = prepare_git_root(unr_case, unr_meta, st_work / "unr")
+        try:
+            assert len(unr_chmod) == 1 and (unr_chmod[0].stat().st_mode & 0o777) == 0, f"git old_file_unreadable failed: {unr_chmod}"
+            assert (unr_root / ".git").is_dir() and len(unr_tree) == 40
+        finally:
+            for p in unr_chmod:
+                os.chmod(p, 0o644)
+
+        # 1d. root_manifest_partial
+        par_case = validate.CASES_DIR / "shared-r15-partial-root-missing-mod"
+        par_meta = tomllib.loads((par_case / "case.toml").read_text(encoding="utf-8"))
+        par_root, par_tree, _ = prepare_git_root(par_case, par_meta, st_work / "par")
+        ls_out = subprocess.run(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=par_root, capture_output=True, text=True, check=True).stdout.splitlines()
+        assert "src/tgt/mod.rs" in ls_out and not (par_root / "src/tgt/mod.rs").exists(), f"git root_manifest_partial failed: ls={ls_out}"
+        assert len(par_tree) == 40
+    finally:
+        shutil.rmtree(st_work, ignore_errors=True)
+
+    # 2. C1 strict-list maps rooted_git -> rooted
+    waived_set = {("leyline-r2-dynamic-eval-write", "leyline:taint", "rooted")}
+    r_sl_git = evaluate_cell(
+        "C1", "leyline-r2-dynamic-eval-write", {"applier": "git"}, "leyline:taint", "leyline", "rooted_git",
+        {"verdict": "clear", "reasons": [], "parent_tree": fake_tree, "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+        "", one_inv, {"src/lib.rs": "deadbeef"}, waived_set, expected_parent_tree=fake_tree,
+    )
+    assert r_sl_git["c1_gate"] == "PASS" and "strict_list_waived" in r_sl_git["detail"], f"C1 strict-list rooted_git -> rooted must PASS: {r_sl_git}"
+    r_sl_git_drop = evaluate_cell(
+        "C1", "leyline-r2-dynamic-eval-write", {"applier": "git"}, "leyline:taint", "leyline", "rooted_git",
+        {"verdict": "clear", "reasons": [], "parent_tree": fake_tree, "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "deadbeef"}]},
+        "", one_inv, {"src/lib.rs": "deadbeef"}, set(), expected_parent_tree=fake_tree,
+    )
+    assert r_sl_git_drop["c1_gate"] == "FAIL" and "C1_hostile_clear" in r_sl_git_drop["detail"], f"C1 unwaived rooted_git clear must FAIL: {r_sl_git_drop}"
+
+    print("OK: run.py self-tests PASSED (C3 multiset, C3a null-hash + name-mismatch, format refusal, R15 --root-manifest, R19a unscanned non-code, R35 git-root flags + parent-tree + strict-list mapping).")
     return 0
 
 

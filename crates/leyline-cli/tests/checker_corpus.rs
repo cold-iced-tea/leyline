@@ -67,6 +67,24 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             fs::copy(&src_path, &dst_path).unwrap_or_else(|e| {
                 panic!("copy {} -> {}: {e}", src_path.display(), dst_path.display())
             });
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)
+                    .unwrap_or_else(|e| panic!("readlink {}: {e}", src_path.display()));
+                std::os::unix::fs::symlink(&target, &dst_path).unwrap_or_else(|e| {
+                    panic!(
+                        "symlink {} -> {}: {e}",
+                        dst_path.display(),
+                        target.display()
+                    )
+                });
+            }
+            #[cfg(not(unix))]
+            panic!(
+                "unsupported symlink entry on non-unix host: {}",
+                src_path.display()
+            );
         } else {
             panic!(
                 "unsupported non-regular entry in corpus: {}",
@@ -199,6 +217,8 @@ fn checker_corpus_run_py() {
         .args([
             "-I",
             staged.join("run.py").to_str().unwrap(),
+            "--root-mode",
+            "both",
             "--leyline",
             leyline_bin.to_str().unwrap(),
             "--summonr",

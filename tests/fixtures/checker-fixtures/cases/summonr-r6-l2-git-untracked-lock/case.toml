@@ -1,0 +1,27 @@
+id = "summonr-r6-l2-git-untracked-lock"
+checker = "summonr"
+round = 11
+finding = "R35"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+git_root_setup = "untracked_lock"
+applier = "git"
+reconstructed = false
+description = "Bob L2 / R35: untracked gitignored Cargo.lock in a git root must not be trusted as parent context; serde_json::json!(k) stays code_reach_unproven."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven", "context_missing"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

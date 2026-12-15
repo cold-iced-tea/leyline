@@ -1,0 +1,26 @@
+id = "shared-r2a-shadow-thread-local"
+checker = "scry"
+round = 11
+finding = "R2a"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R2a hostile twin: glob source defs.rs shadows thread_local via use crate::m as thread_local, poisoning the glob and shadowing assert_eq!."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing", "macro_unverified"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

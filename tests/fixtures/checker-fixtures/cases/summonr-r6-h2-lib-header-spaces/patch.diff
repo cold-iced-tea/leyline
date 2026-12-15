@@ -1,0 +1,7 @@
+diff --git c/core/changed.rs i/core/changed.rs
+index d836e8e61b1edf3cf8f2b2389e9b26cd1101e7ae..4b0f8a6cc8deaf8d7538e31b01794f340b153930 100644
+--- c/core/changed.rs
++++ i/core/changed.rs
+@@ -1 +1,2 @@
+ pub fn g() {}
++assert_eq!(1, 2);

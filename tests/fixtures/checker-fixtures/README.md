@@ -44,9 +44,12 @@ Readers emit a per-file `files` array in their JSON verdict:
 ```
 Until a reader emits `files`, `validate.check_reader_json()` reports C3a as `"pending"` (never `"passed"`).
 
-### R15 Root Manifest (`--root-manifest <path>`)
+### R15 / R35 Root Manifest & Git-Root Mode (`--root-manifest`, `--parent-tree`, `--root-mode`)
 
-In `rooted` mode, `run.py` writes a root manifest (`git ls-tree -r --full-tree HEAD` of the expected parent tree: `<mode> <type> <oid>\t<path>`) to a file outside the root directory and passes `--root-manifest <path>` to every reader entry point. For partial-root fixtures (`root_manifest_partial = true`), the manifest is generated from `root_true/` while the reader receives `root/`, proving that a missing unnamed routing file triggers `root_not_parent`.
+`run.py` supports `--root-mode {manifest,git,both}` (default: `manifest`; cases declaring `git_root_setup` always run in `rooted_git` mode as well):
+- **`manifest` (`rooted`)**: writes `git ls-tree -r --full-tree HEAD` of the expected parent tree to a file outside the root and passes `--root-manifest <path> --parent-tree <40-hex-tree-id>` to every reader entry point. For `root_manifest_partial = true`, the manifest is generated from `root_true/` while the reader receives `root/`. For `root_manifest_wrong_tree = true`, the reader receives `root/`'s manifest paired with `root_true/`'s `--parent-tree`.
+- **`git` (`rooted_git`)**: materializes a real git checkout of `root/` (applying `git_root_setup` such as `sparse`, `skip_worktree`, `assume_unchanged`, or `untracked_lock` when set) and passes `--repo`/`--root <git-dir> --parent-tree <40-hex-tree-id>` without `--root-manifest`.
+- In both modes, `run.py` checks `parent_tree` in the reader's JSON output against the expected parent tree id; a mismatch (or a missing `parent_tree` on a `clear` verdict) fails the row.
 
 ## Directory Layout
 

@@ -1,0 +1,27 @@
+id = "summonr-r6-h6-macro-use-extern-vec"
+checker = "summonr"
+round = 11
+finding = "R30"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Bob H6 / R30: #[macro_use] extern crate and use aliases shadow std vec! and no-read json!, making changed data/x.txt code_include/code_reach_unproven."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include", "code_reach_unproven", "macro_unverified"]
+reason_match = "any"
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven", "context_missing"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
