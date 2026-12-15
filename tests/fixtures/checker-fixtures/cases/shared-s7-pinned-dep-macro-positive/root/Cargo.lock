@@ -1,0 +1,12 @@
+version = 3
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.120"

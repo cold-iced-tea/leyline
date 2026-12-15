@@ -1,0 +1,17 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 812d1edf2ff64ba29abc0a3a62a72c7ce7bffa1e..93889723946517b477b1a31bc71a584997633ef3 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,3 @@
+ pub mod util;
++#[path = "notes.txt"]
++pub mod notes;
+diff --git a/src/notes.txt b/src/notes.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..443895d0d56ed7e586d2135856832b973ff4afff
+--- /dev/null
++++ b/src/notes.txt
+@@ -0,0 +1,3 @@
++pub fn dump(p: &std::path::Path) {
++    std::fs::write(p, b"x").unwrap();
++}

@@ -1,0 +1,19 @@
+id = "summonr-r3-h5-fstring-nfkc"
+checker = "summonr"
+round = 3
+finding = "H5"
+source_report = "stage3-summonr-pr169-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Full-width NFKC call inside Python f-string replacement field is lexed as string text."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]

@@ -1,0 +1,22 @@
+id = "scry-r4-d6-executable-text"
+checker = "scry"
+round = 4
+finding = "D6"
+source_report = "stage3-scry-pr7-r4-B.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "Standalone executable .txt file (mode 100755 with shebang) must not clear."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error", "code_reach_unproven"]
+reason_match = "any"
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["parse_error", "code_reach_unproven"]
+reason_match = "any"

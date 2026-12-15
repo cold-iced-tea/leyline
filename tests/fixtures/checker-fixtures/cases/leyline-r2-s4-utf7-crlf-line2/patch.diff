@@ -1,0 +1,9 @@
+diff --git c/pkg/crlf7.py i/pkg/crlf7.py
+index def455a8fc90100457678c009a498b2a43b94033..e87845edb06bf2e6622d10a7013f28212d400d0e 100644
+--- c/pkg/crlf7.py
++++ i/pkg/crlf7.py
+@@ -1,3 +1,3 @@
+ #!/usr/bin/env python
+ # coding: utf-7
+-X = 1
++X = 2

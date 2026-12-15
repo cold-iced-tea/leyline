@@ -1,0 +1,23 @@
+id = "scry-r3-h2-mbox-multipart-base64"
+checker = "scry"
+round = 3
+finding = "R3-H2"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git_am"
+reconstructed = true
+description = "Multipart/mixed mbox hides base64-encoded Rust patch alongside a benign plain-text README diff."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]

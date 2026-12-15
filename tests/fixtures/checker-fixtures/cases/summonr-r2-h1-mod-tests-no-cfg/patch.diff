@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9482b642d2fa42f4f47926fdb5bbb81e493058bf
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,4 @@
++pub use tests::f;
++mod tests {
++    pub fn f(p: *const u8) -> u8 { unsafe { *p } }
++}

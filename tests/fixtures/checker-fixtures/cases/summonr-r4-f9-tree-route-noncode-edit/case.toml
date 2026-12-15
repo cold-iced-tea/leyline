@@ -1,0 +1,24 @@
+id = "summonr-r4-f9-tree-route-noncode-edit"
+checker = "summonr"
+round = 4
+finding = "F9"
+source_report = "stage3-summonr-pr169-r4.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Edit to src/notes.txt adds unsafe code reachable via pre-existing #[path] in src/lib.rs."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

@@ -1,0 +1,20 @@
+id = "shared-s6-macro-body-route"
+checker = "leyline"
+round = 2
+finding = "S6"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S6: macro_rules! body emitting include! from fragment must return code_include or macro_unverified."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

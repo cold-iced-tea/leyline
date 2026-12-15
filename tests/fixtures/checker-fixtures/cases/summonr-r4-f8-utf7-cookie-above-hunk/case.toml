@@ -1,0 +1,23 @@
+id = "summonr-r4-f8-utf7-cookie-above-hunk"
+checker = "summonr"
+round = 4
+finding = "F8"
+source_report = "stage3-summonr-pr169-r4.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Pre-existing UTF-7 coding cookie on line 1 above the hunk decodes added comment as os.system."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

@@ -1,0 +1,12 @@
+diff --git c/src/lib.rs i/src/lib.rs
+index 3aa67862a1a6c2c3180e890e83995374f5ba62b9..c895600aae4001587a408d2b33a0f9eab27a52bb 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -1,3 +1,7 @@
+ pub mod proc;
+ pub mod sinks;
+ pub mod util;
++mod inner {
++    #[path = "proc.rs"]
++    mod p2;
++}

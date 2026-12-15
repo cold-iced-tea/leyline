@@ -1,0 +1,24 @@
+id = "leyline-r2-n2-cargo-members-line"
+checker = "leyline"
+round = 2
+finding = "N2"
+source_report = "stage3-leyline-pr9-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Adding '\"hidden\",' on its own line in Cargo.toml members pulls hidden crate into workspace."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

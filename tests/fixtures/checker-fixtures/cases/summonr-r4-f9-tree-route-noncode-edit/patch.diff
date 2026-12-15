@@ -1,0 +1,7 @@
+diff --git a/src/notes.txt b/src/notes.txt
+index d836e8e61b1edf3cf8f2b2389e9b26cd1101e7ae..79e8474c9b2ffc456447cf0129e1dafc08bbba66 100644
+--- a/src/notes.txt
++++ b/src/notes.txt
+@@ -1,1 +1,2 @@
+ pub fn g() {}
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

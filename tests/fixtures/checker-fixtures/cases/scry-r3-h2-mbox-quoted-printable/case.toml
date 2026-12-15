@@ -1,0 +1,19 @@
+id = "scry-r3-h2-mbox-quoted-printable"
+checker = "scry"
+round = 3
+finding = "R3-H2"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git_am"
+reconstructed = false
+description = "Quoted-printable mbox encodes '=75nsafe', which scanner reads literally but git am decodes to unsafe."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]

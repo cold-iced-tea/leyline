@@ -1,0 +1,20 @@
+id = "shared-s10-gitlink-submodule"
+checker = "scry"
+round = 4
+finding = "S10"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "none"
+reconstructed = true
+description = "S10: Submodule pointer (mode 160000) change must return code_include."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

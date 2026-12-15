@@ -1,0 +1,8 @@
+diff --git a/app/run.py b/app/run.py
+index 7d4290a117a4ddcc11daae7ea675841033830c8f..0d81c1a71a42af98a40dcac50c567dbb60c5f915 100644
+--- a/app/run.py
++++ b/app/run.py
+@@ -1,1 +3,2 @@
+-x = 1
++# -*- coding: utf-7 -*-
++#+AAo-import os;os.sys+AHQ-em("echo UTF7-RAN")

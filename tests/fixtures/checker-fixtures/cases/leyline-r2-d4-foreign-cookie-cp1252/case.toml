@@ -1,0 +1,19 @@
+id = "leyline-r2-d4-foreign-cookie-cp1252"
+checker = "leyline"
+round = 2
+finding = "D4"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Python coding cookie cp1252 outside the allowed encoding set must return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

@@ -1,0 +1,9 @@
+diff --git a/app/f.py b/app/f.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e978374a2735d251be1931e006359ca07d48888
+--- /dev/null
++++ b/app/f.py
+@@ -0,0 +1,3 @@
++import os
++x = "abc\
++"; ｏｓ.ｓｙｓｔｅｍ('echo CONT'); y = "z"

@@ -1,0 +1,10 @@
+diff --git a/app/run.py b/app/run.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e359d587b6437e9fa3e078e150073bda6cdcf9ff
+--- /dev/null
++++ b/app/run.py
+@@ -0,0 +1,4 @@
++# -*- coding: latin-1 -*-
++import os
++def run(cmd):
++    os.system(cmd)

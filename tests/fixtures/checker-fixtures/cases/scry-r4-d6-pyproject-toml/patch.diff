@@ -1,0 +1,10 @@
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..38a7b0d36039ad2d04daed9afcce68c7e70abd0c
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,4 @@
++[build-system]
++requires = []
++build-backend = "hook"
++backend-path = ["."]

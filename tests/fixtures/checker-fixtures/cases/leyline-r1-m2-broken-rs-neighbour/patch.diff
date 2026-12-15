@@ -1,0 +1,14 @@
+diff --git c/src/api.rs i/src/api.rs
+index ebc52c6d636ae99bae5c33d194e3dd8062c14d3c..33bfd4fcf8fe0cc169e9e73cd980dec4619caf4d 100644
+--- c/src/api.rs
++++ i/src/api.rs
+@@ -1,3 +1,9 @@
++use crate::sinks::dump;
++
+ pub fn handle(x: u32) -> u32 {
+     x
+ }
++
++pub fn go() {
++    dump(std::path::Path::new("p"));
++}

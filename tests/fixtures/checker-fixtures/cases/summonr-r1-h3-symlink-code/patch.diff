@@ -1,0 +1,8 @@
+diff --git a/evil.py b/evil.py
+new file mode 120000
+index 0000000000000000000000000000000000000000..4669fe92b8f2067302a2cb4c64d88ed0a43d1ec0
+--- /dev/null
++++ b/evil.py
+@@ -0,0 +1 @@
++data.txt
+\ No newline at end of file

@@ -1,0 +1,8 @@
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..292fe499e3b25d42211661ba9c7fafe6120186ca
+--- /dev/null
++++ b/rust-toolchain.toml
+@@ -0,0 +1,2 @@
++[toolchain]
++channel = "stable"

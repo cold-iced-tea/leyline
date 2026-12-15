@@ -1,0 +1,19 @@
+id = "leyline-r2-d7-unproven-hunk-cookie"
+checker = "leyline"
+round = 2
+finding = "D7"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Foreign utf-7 coding cookie on line 5 of a Python diff with no index line must return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]

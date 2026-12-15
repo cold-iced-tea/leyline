@@ -1,0 +1,20 @@
+id = "scry-r4-f1-python-tstring-ascii"
+checker = "scry"
+round = 4
+finding = "F1"
+source_report = "stage3-scry-pr7-r4-B.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "Python 3.14 t-string replacement field evaluates os.system and must be checked as an interpolation field."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]

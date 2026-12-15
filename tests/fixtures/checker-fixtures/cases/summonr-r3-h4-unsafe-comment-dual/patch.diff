@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index c33d4bbe342862e5e3f135b8f61710f2ad624491..7be9b7df7d2d4641e4b49b74fa6d4746a59e69b7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,2 +2,3 @@
+ usage: tool
++"; pub fn f(p: *const u8) -> u8 { unsafe/*"*/{ *p } } pub const MORE: &str = "
+ more text

@@ -1,0 +1,9 @@
+diff --git c/pkg/old7.py i/pkg/old7.py
+index a757c8dd513721324d937b2f1ddb4471e56188de..48a879600023f76991a4ff5abf7d10038800c5ea 100644
+--- c/pkg/old7.py
++++ i/pkg/old7.py
+@@ -1,2 +1,2 @@
+-# coding=utf-7
+-X = 1
++# coding: utf-8
++X = 2

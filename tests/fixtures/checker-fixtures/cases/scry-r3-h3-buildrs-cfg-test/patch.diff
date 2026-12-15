@@ -1,0 +1,22 @@
+diff --git a/build.rs b/build.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a9a505882e4f14b72f7bee2f63a7c85c25aaea2
+--- /dev/null
++++ b/build.rs
+@@ -0,0 +1 @@
++fn main() { println!("cargo:rustc-cfg=test"); }
+diff --git a/src/lib.rs b/src/lib.rs
+index ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42..656bae08bcb98ca79ae779f5729050e0c46f79fd 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,3 @@
+ fn a() {}
++#[cfg(test)] mod foo;
++#[cfg(test)] pub use foo::f;
+diff --git a/src/foo.rs b/src/foo.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ b/src/foo.rs
+@@ -0,0 +1 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

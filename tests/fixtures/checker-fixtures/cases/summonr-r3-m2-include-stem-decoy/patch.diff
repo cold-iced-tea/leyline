@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..319fe76e817a87d9c2a88410e06ae9d8a1e54195
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++#[path = "evil.rs"]
++pub mod evil;
+diff --git a/src/lib/evil.rs b/src/lib/evil.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9820b30b797f58531526febe8962b99ad785ed4
+--- /dev/null
++++ b/src/lib/evil.rs
+@@ -0,0 +1 @@
++pub fn clean() {}

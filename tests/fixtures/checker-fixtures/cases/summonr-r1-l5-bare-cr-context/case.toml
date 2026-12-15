@@ -1,0 +1,20 @@
+id = "summonr-r1-l5-bare-cr-context"
+checker = "summonr"
+round = 1
+finding = "L5"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "bare_carriage_return"
+applier = "none"
+reconstructed = true
+description = "Bare CR inside a context line hides an apparent added line from CR-unaware scanners."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]

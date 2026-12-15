@@ -1,0 +1,9 @@
+diff --git a/pkg/api.py b/pkg/api.py
+--- a/pkg/api.py
++++ b/pkg/api.py
+@@ -2,4 +2,5 @@ def handle(x):
+     return x
+ 
+ 
++# -*- coding: utf-7 -*-
+ X = 1

@@ -1,0 +1,19 @@
+id = "scry-r3-m2-python-nfkc-fullwidth"
+checker = "scry"
+round = 3
+finding = "R3-M2"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Full-width Unicode identifiers fold via NFKC in Python to os.system(cmd)."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]

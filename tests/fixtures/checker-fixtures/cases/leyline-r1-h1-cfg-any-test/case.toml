@@ -1,0 +1,23 @@
+id = "leyline-r1-h1-cfg-any-test"
+checker = "leyline"
+round = 1
+finding = "H1"
+source_report = "stage3-leyline-pr9-3fef5a9.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "#[cfg(any(test, unix))] compiles in production on unix but was treated as test-exempt."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "leyline"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

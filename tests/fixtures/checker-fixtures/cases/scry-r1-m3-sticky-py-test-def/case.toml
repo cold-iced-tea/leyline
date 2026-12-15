@@ -1,0 +1,23 @@
+id = "scry-r1-m3-sticky-py-test-def"
+checker = "scry"
+round = 1
+finding = "M3"
+source_report = "stage3-scry-pr7.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Sticky def test_smoke() exempts following production def run(cmd) calling os.system."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

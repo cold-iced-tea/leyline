@@ -1,0 +1,8 @@
+diff --git a/app/f.py b/app/f.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..878060710007b35e1878070ffc38ff9669905df8
+--- /dev/null
++++ b/app/f.py
+@@ -0,0 +1,2 @@
++import os
++x = f"{'}' and ｏｓ.ｓｙｓｔｅｍ('echo NESTED')}"

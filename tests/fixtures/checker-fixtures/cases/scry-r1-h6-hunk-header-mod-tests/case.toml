@@ -1,0 +1,23 @@
+id = "scry-r1-h6-hunk-header-mod-tests"
+checker = "scry"
+round = 1
+finding = "H6"
+source_report = "stage3-scry-pr7.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Hunk header trailing text 'mod tests' disables unsafe rules while git ignores it."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

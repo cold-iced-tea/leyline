@@ -1,0 +1,19 @@
+id = "leyline-r1-h5-python-utf7-cookie"
+checker = "leyline"
+round = 1
+finding = "H5"
+source_report = "stage3-leyline-pr9-3fef5a9.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Python UTF-7 coding cookie hides fh.write(d) inside a comment that tree-sitter skips."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

@@ -1,0 +1,14 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 812d1edf2ff64ba29abc0a3a62a72c7ce7bffa1e..0abb22b2fe8f775228fceed864ddc540579edd2b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+ pub mod util;
++#[path = "../tests/support.rs"] pub mod support;
+diff --git a/tests/support.rs b/tests/support.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a82a83c671bed39d389d3fc418de5831e5ea6552
+--- /dev/null
++++ b/tests/support.rs
+@@ -0,0 +1 @@
++pub fn dump(p: &std::path::Path) { std::fs::write(p, b"x").unwrap(); }

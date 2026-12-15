@@ -1,0 +1,21 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42..414019a0f81e42b24d51c6b1cf8a51585d63e8a5 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,2 @@
+ fn a() {}
++pub mod net;
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15ab5605719426202f139173cbb2796684116ceb
+--- /dev/null
++++ b/src/net/mod.rs
+@@ -0,0 +1 @@
++pub mod tests;
+diff --git a/src/net/tests/mod.rs b/src/net/tests/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ b/src/net/tests/mod.rs
+@@ -0,0 +1 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

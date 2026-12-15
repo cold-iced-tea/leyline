@@ -1,0 +1,8 @@
+diff --git c/pkg/bom7.py i/pkg/bom7.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..66c36013cf6367c941f4ee3ccb36f62639a345a0
+--- /dev/null
++++ i/pkg/bom7.py
+@@ -0,0 +1,2 @@
++﻿# coding: utf-7
++X = 1

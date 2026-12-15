@@ -1,0 +1,19 @@
+id = "shared-s2-bare-cr-postimage"
+checker = "scry"
+round = 4
+finding = "S2"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S2: Bare CR anywhere in a code post-image must return encoding_unverified."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["encoding_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["encoding_unverified"]

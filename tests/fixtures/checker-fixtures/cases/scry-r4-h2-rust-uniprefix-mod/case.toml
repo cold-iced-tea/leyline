@@ -1,0 +1,24 @@
+id = "scry-r4-h2-rust-uniprefix-mod"
+checker = "scry"
+round = 4
+finding = "H2"
+source_report = "stage3-scry-pr7-r4-A.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "Modified existing src/lib.rs with non-ASCII prefix before r\" differs between rooted and rootless modes."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

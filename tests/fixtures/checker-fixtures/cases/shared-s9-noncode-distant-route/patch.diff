@@ -1,0 +1,7 @@
+diff --git a/src/data/template.txt b/src/data/template.txt
+index ce013625030ba8dba906f756967f9e9ca394464a..04ee9fc2ef730656385d332f0fc277e804711ffb 100644
+--- a/src/data/template.txt
++++ b/src/data/template.txt
+@@ -1 +1,2 @@
+ hello
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

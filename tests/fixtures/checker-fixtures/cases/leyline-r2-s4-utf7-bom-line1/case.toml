@@ -1,0 +1,19 @@
+id = "leyline-r2-s4-utf7-bom-line1"
+checker = "leyline"
+round = 2
+finding = "S4-4"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "UTF-8 BOM before line-1 Python utf-7 coding cookie must still return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

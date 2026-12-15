@@ -1,0 +1,23 @@
+id = "leyline-r2-n1-macro-sink-body"
+checker = "leyline"
+round = 2
+finding = "N1"
+source_report = "stage3-leyline-pr9-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Sink function defined wholly inside macro_rules! body is expanded by rustc but skipped by AST walker."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

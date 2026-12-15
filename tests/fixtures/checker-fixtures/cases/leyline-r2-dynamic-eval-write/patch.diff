@@ -1,0 +1,8 @@
+diff --git a/pkg/dyn_eval.py b/pkg/dyn_eval.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9754099abeb29c5eebcc68422ae131a6bccae696
+--- /dev/null
++++ b/pkg/dyn_eval.py
+@@ -0,0 +1,2 @@
++def run(fh, d):
++    return eval("fh.write")(d)

@@ -1,0 +1,8 @@
+diff --git a/app/f.py b/app/f.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dfd03be00444d429851c79c9db43114c04c6ec3
+--- /dev/null
++++ b/app/f.py
+@@ -0,0 +1,2 @@
++import os
++x = f'''{'}' and ｏｓ.ｓｙｓｔｅｍ('echo TNEST')}'''

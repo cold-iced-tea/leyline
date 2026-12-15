@@ -1,0 +1,23 @@
+id = "summonr-r2-h5-indented-gnu-patch"
+checker = "summonr"
+round = 2
+finding = "R2-H5"
+source_report = "stage3-summonr-pr169-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "patch"
+reconstructed = false
+description = "2-space indented unified diff in preamble is ignored by scanner but applied by GNU patch."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]

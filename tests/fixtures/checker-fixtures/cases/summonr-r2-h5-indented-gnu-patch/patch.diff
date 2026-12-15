@@ -1,0 +1,15 @@
+Subject: docs
+
+  --- a/src/lib.rs
+  +++ b/src/lib.rs
+  @@ -1,1 +1,2 @@
+   fn a() {}
+  +pub fn f(p: *const u8) -> u8 { unsafe { *p } }
+
+diff --git a/README.md b/README.md
+index 45b983be36b73c0788dc9cbcb76cbb80fc7bb057..65ef226608e282dd5451753dfa9dbb21f230a731 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1,2 @@
+ hi
++more

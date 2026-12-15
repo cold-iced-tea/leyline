@@ -1,0 +1,19 @@
+id = "shared-s1-shebang-rs"
+checker = "summonr"
+round = 4
+finding = "S1"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S1: Rust post-image starting with '#!' shebang must return parse_error."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["parse_error"]

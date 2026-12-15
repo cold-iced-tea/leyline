@@ -1,0 +1,22 @@
+id = "scry-r1-h2-trailing-symlink-mode"
+checker = "scry"
+round = 1
+finding = "H2"
+source_report = "stage3-scry-pr7.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Extended header 'new mode 120000' after hunk tricks parser into treating regular file as symlink."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

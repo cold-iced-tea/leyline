@@ -1,0 +1,8 @@
+diff --git c/pkg/enc.py i/pkg/enc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..446805570a32560b212e79fd3e6b9beb3e6e9551
+--- /dev/null
++++ i/pkg/enc.py
+@@ -0,0 +1,2 @@
++# coding: cp1252
++X = 1

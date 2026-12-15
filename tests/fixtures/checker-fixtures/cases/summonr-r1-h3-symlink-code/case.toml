@@ -1,0 +1,18 @@
+id = "summonr-r1-h3-symlink-code"
+checker = "summonr"
+round = 1
+finding = "H3"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "code_symlink"
+applier = "git"
+reconstructed = false
+description = "New symlink evil.py (mode 120000) pointing to non-code data.txt executes unscanned Python."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]

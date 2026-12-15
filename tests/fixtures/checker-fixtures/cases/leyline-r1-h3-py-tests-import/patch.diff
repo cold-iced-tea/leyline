@@ -1,0 +1,27 @@
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c51def15246d11a512a92ab210829a58f3df4aa3
+--- /dev/null
++++ b/tests/__init__.py
+@@ -0,0 +1 @@
++# pkg
+diff --git a/tests/test_helpers.py b/tests/test_helpers.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0436634ceb832d3a6bca5cdc89caf64daa00aac
+--- /dev/null
++++ b/tests/test_helpers.py
+@@ -0,0 +1,2 @@
++def dump(fh, d):
++    return fh.write(d)
+diff --git a/pkg/api.py b/pkg/api.py
+index e18a83ce0a99a1bd1c7008f0a88144ced0be79d6..a71c94ba24fe8dc259d3d5bafdd1258370e095f1 100644
+--- a/pkg/api.py
++++ b/pkg/api.py
+@@ -1,2 +1,7 @@
++from tests.test_helpers import dump
++
++def save_all(fh, d):
++    return dump(fh, d)
++
+ def status():
+     return 200

@@ -1,0 +1,7 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 140751aaec976866ff0a5e51ef7b19610f6c8a76..9239123069b425ff1311a12700fae085d432b0f1 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+ pub fn a() -> u32 { 1 }
++external_macro!();

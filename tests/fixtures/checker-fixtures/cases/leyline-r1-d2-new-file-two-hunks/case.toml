@@ -1,0 +1,19 @@
+id = "leyline-r1-d2-new-file-two-hunks"
+checker = "leyline"
+round = 1
+finding = "D2"
+source_report = "leyline-pr9-35a7a05"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "none"
+reconstructed = false
+description = "New Python file split across two @@ -0,0 hunks violates D2 single-hunk new-file contract."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["new_file_hunk_shape"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["new_file_hunk_shape"]

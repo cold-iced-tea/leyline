@@ -1,0 +1,10 @@
+diff --git a/pkg/u7.py b/pkg/u7.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b237d2cbe6019f3cac79f21b000ca700df7432cf
+--- /dev/null
++++ b/pkg/u7.py
+@@ -0,0 +1,4 @@
++# -*- coding: utf-7 -*-
++def run(fh, d):
++    pass
++#+AAo-    fh.wr+AGk-te(d)

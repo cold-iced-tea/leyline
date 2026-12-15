@@ -1,0 +1,20 @@
+id = "summonr-r1-h3-copy-txt-to-py"
+checker = "summonr"
+round = 1
+finding = "H3"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "code_from_rename_or_copy"
+applier = "git"
+reconstructed = false
+description = "100% copy from non-code data.txt into evil.py brings unscanned Python code into the tree."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]

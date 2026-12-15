@@ -1,0 +1,23 @@
+id = "scry-r1-h4-combined-diff"
+checker = "scry"
+round = 1
+finding = "H4"
+source_report = "stage3-scry-pr7.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "none"
+reconstructed = false
+description = "Combined diff (diff --cc / @@@) is silently ignored and cleared instead of returning unknown."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]

@@ -1,0 +1,20 @@
+id = "summonr-r1-m4-hunk-start-overflow"
+checker = "summonr"
+round = 1
+finding = "M4"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "malformed_hunk_header"
+applier = "none"
+reconstructed = false
+description = "Hunk header with u64::MAX new-side start overflows line counter and panics."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]

@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc9fdb6678a5469c31b6f98418803c663709e964
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,4 @@
++macro_rules! m { ($($t:tt)*) => {} }
++m!(ér"\"x");
++pub fn f(p: *const u8) -> u8 { unsafe { *p } } const _S: &str = "
++";

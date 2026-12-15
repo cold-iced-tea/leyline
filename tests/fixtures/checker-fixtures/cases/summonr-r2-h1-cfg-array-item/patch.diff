@@ -1,0 +1,13 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7369466308a0364ee8efe89df7b33009eeb5dbb
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,7 @@
++#[cfg(test)]
++const T: [u8; 2] = [
++    1, 2,
++];
++pub fn f(p: *const u8) -> u8 {
++    unsafe { *p }
++}

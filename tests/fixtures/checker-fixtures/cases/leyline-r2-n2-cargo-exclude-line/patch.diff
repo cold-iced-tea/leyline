@@ -1,0 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7b209790ccfa3fc2bf960b5d821d0df0e6eafa03..c10c77e8decb13eac70f33de3217b8506a81895a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,5 +2,4 @@
+ resolver = "2"
+ members = ["crates/*"]
+ exclude = [
+-"crates/hidden",
+ ]
+diff --git a/crates/ok/src/lib.rs b/crates/ok/src/lib.rs
+index d419b5183a2763e783d3d9f0f46efa4f504322c4..324e92b9651c27db7e75627b5567cacaab84cef2 100644
+--- a/crates/ok/src/lib.rs
++++ b/crates/ok/src/lib.rs
+@@ -1 +1 @@
+-pub fn ok() -> u32 { 1 }
++pub fn ok() -> u32 { 2 }

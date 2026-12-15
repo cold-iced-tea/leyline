@@ -1,0 +1,19 @@
+id = "summonr-r2-h1-cfg-array-item"
+checker = "summonr"
+round = 2
+finding = "R2-H1"
+source_report = "stage3-summonr-pr169-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Multi-line #[cfg(test)] const array closing with '];' fails to close test region."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]

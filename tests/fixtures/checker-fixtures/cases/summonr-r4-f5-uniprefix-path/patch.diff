@@ -1,0 +1,17 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..857fbdb9d1d7ba7e555bd20f76b0c337eca814d2
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,4 @@
++macro_rules! m { ($($t:tt)*)=>{} }
++m!(ér"\"x");
++#[path = "notes.txt"] pub mod notes; const _S: &str = "
++";
+diff --git a/src/notes.txt b/src/notes.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ b/src/notes.txt
+@@ -0,0 +1 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31eadac7bee05cc94344e1e52e7e173aeb1dbbed
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++pub const S: &str = cr#"x"#;
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

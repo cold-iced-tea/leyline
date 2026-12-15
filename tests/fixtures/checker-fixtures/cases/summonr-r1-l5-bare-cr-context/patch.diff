@@ -1,0 +1,6 @@
+diff --git a/app/m.py b/app/m.py
+--- a/app/m.py
++++ b/app/m.py
+@@ -1 +1,2 @@
+ x = 1 +os.system(cmd)
++y = 2
