@@ -1,0 +1,38 @@
+# Changelog
+
+## Unreleased
+
+### Changed
+
+- **Marain-1 (`@1.0`) is now the default Marain format** wherever Leyline picks one itself:
+  - the `--orth` default for every command (`find`, `deps`, `read`, `aspect`, `writ-match`, `strain`, `foil`);
+  - the MCP `format` default, with and without `--orth` (the `tools/list` schema advertises `"default": "marain-1"`).
+- Format names keep their meanings:
+  - `marain-v03` is the explicit v0.3 option, and its output is byte-identical to before.
+  - `marain` is still the legacy unversioned text, and the compact `@aspect` line on `aspect`.
+  - `marain-1` is A6.
+  - `json` is unchanged, as is the non-`--orth` CLI default of JSON (compact `@aspect` for `aspect`).
+- `writ-match` and `strain` compare stored and fresh `@aspect` digests as decoded `AspectDigest` values instead of raw strings, so v0.3 and Marain-1 `@aspect` lines match each other.
+- marain pinned to the cold-iced-tea/marain#7 merge commit (`81a8148`) on marain main.
+
+### Added
+
+- `LEYLINE_MARAIN_FORMAT` environment variable (`marain-1` | `marain-v03`) selecting the default Marain format. An explicit `--format` or MCP `"format"` overrides it. It is read only when a Marain default is needed (`--orth` without `--format`, or `mcp`), and any other value fails closed there. JSON-only commands, explicit formats and non-`--orth` `aspect` never read it, so a bad value cannot break them.
+
+### Not changed (deliberate exception)
+
+- `aspect` without `--format` and without `--orth` still prints the v0.3 compact line `@aspect sig=[..] taint=[..] motif=[..]`, byte-identical to before, and `LEYLINE_MARAIN_FORMAT` does not change it. Summonr and Scry store this line and compare it as a raw string, and `marain::decode` and `orth-check` read it as a headerless frame; the Marain-1 compact line is not a frame. The line stays v0.3 until Summonr and Scry compare decoded digests. `aspect --orth` follows the default Marain format and prints a whole frame.
+
+### Not changed (by the marain grammar)
+
+- In `@1.0` strain frames, a tremor's `aspect_digest` value is still the v0.3 compact line. marain's `validate_tremor` requires the canonical v0.3 `@aspect` form for that field in both versions.
+
+### Fixed
+
+- The `marain-v03` report paths (`aspect`, `foil`, `strain`, `writ-match`) build their header with `Header::v03` explicitly, so they keep emitting `@ok/0.3` now that `Header::new` emits `@1.0`.
+- A tremor `aspect_digest` that does not survive secret redaction and v0.3 re-encoding is rejected at ingest (`TremorRecord::from_json`, `save_tremors`). `to_marain_tremor` returns an error instead of silently dropping it.
+- One stored tremor record that fails validation no longer aborts `strain` for every target. `load_tremors` still rejects structurally malformed stores. `compute_strain` skips each invalid stored record, and the `leyline-strain/1` JSON reports the count as `skipped_invalid`, emitted only when non-zero, so normal output is byte-identical.
+
+### Rollback
+
+Set `LEYLINE_MARAIN_FORMAT=marain-v03`, or flip the default back in `default_marain_format`. No data or schema step is needed; the SQLite schema is unchanged.

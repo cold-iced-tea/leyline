@@ -294,12 +294,34 @@ fn body_fts_cli_and_mcp_formats() {
 
     let ranked = call(json!({"query":"next_power_of_two","format":"marain"}));
     let ranked_text = ranked["content"][0]["text"].as_str().unwrap();
-    let lines: Vec<_> = ranked_text.lines().collect();
-    assert_eq!(lines.len(), 3, "{ranked_text}");
-    assert!(lines[1].starts_with("alloc.rs:next_power_of_two "));
-    assert!(!lines[1].contains("match=body"));
-    assert!(lines[2].starts_with("alloc.rs:grow "));
-    assert!(lines[2].contains("match=body"));
+    // Decode the whole frame (frames are decoded only whole, never split by line).
+    let ranked_frame = leyline_core::marain_codec::decode(ranked_text)
+        .unwrap_or_else(|e| panic!("ranked frame must decode: {e}\n{ranked_text}"));
+    assert!(ranked_frame.markers.is_empty(), "{ranked_text}");
+    let leyline_core::marain_codec::FrameBody::Symbols(syms) = &ranked_frame.body else {
+        panic!("expected a symbol list body:\n{ranked_text}");
+    };
+    assert_eq!(syms.len(), 2, "{ranked_text}");
+    assert_eq!(syms[0].file, "alloc.rs");
+    assert_eq!(syms[0].symbol.as_deref(), Some("next_power_of_two"));
+    assert_ne!(
+        syms[0].match_kind,
+        Some(leyline_core::marain_codec::MatchKind::Body)
+    );
+    assert_eq!(syms[1].file, "alloc.rs");
+    assert_eq!(syms[1].symbol.as_deref(), Some("grow"));
+    assert_eq!(
+        syms[1].match_kind,
+        Some(leyline_core::marain_codec::MatchKind::Body)
+    );
+
+    // MCP without `format` defaults to Marain-1 text; structuredContent stays JSON.
+    let default_fmt = call(json!({"query":"next_power_of_two"}));
+    let default_text = default_fmt["content"][0]["text"].as_str().unwrap();
+    assert!(default_text.starts_with("@1.0 "), "{default_text}");
+    let default_frame = leyline_core::marain_codec::decode(default_text).unwrap();
+    assert_eq!(default_frame.header.version.as_deref(), Some("1.0"));
+    assert_eq!(default_fmt["structuredContent"]["status"], "ok");
 
     std::fs::write(
         &path,
@@ -2123,7 +2145,7 @@ fn r14_orth_uniformity_mcp_tools_list_and_whitespace_task_id() {
     for t in tools {
         let fmt = &t["inputSchema"]["properties"]["format"];
         assert_eq!(fmt["enum"], json!(["marain-v03", "marain-1"]), "tool {t}");
-        assert_eq!(fmt["default"], json!("marain-v03"), "tool {t}");
+        assert_eq!(fmt["default"], json!("marain-1"), "tool {t}");
     }
     assert_eq!(replies[1]["result"]["isError"], true);
     assert!(
@@ -2893,12 +2915,60 @@ fn marain1_cli_and_mcp_opt_in_parity() {
             .to_owned()
     };
 
-    // 1. Default --orth format remains marain-v03 (rollout rule)
+    // 1. Default --orth format is Marain-1 (@1.0); LEYLINE_MARAIN_FORMAT=marain-v03 selects v0.3
     let default_orth = run_cli(&["--orth", "find", "alpha"]);
     assert!(
-        default_orth.starts_with("@ok/0.3 "),
-        "default --orth must stay v0.3, got:\n{default_orth}"
+        default_orth.starts_with("@1.0 "),
+        "default --orth must be Marain-1, got:\n{default_orth}"
     );
+    leyline_core::marain_codec::decode_orth(&default_orth).unwrap();
+    let run_cli_env = |env: &str, args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .env("LEYLINE_MARAIN_FORMAT", env)
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg("m1-cli")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["--orth", "find", "alpha"],
+        vec!["--orth", "read", "lib.rs:alpha"],
+        vec!["--orth", "deps", "lib.rs:alpha"],
+        vec!["--orth", "aspect", "lib.rs"],
+        vec!["--orth", "foil", "lib.rs"],
+    ] {
+        let out = run_cli_env("marain-v03", &args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.starts_with("@ok/0.3 "),
+            "LEYLINE_MARAIN_FORMAT=marain-v03 {args:?} must emit v0.3, got:\n{text}"
+        );
+        let explicit = run_cli(&[&args[..2], &["--format", "marain-v03"][..], &args[2..]].concat());
+        // Repeated queries advance loop tracking, so compare the decoded frames with the
+        // loop signal normalized.
+        let env_frame = leyline_core::marain_codec::decode(text.trim_end_matches('\n')).unwrap();
+        let mut flag_frame = leyline_core::marain_codec::decode(&explicit).unwrap();
+        flag_frame.header.loop_signal = env_frame.header.loop_signal.clone();
+        assert_eq!(env_frame, flag_frame, "{args:?}: env vs flag v0.3 mismatch");
+        let v1 = run_cli_env("marain-1", &args);
+        assert!(
+            String::from_utf8(v1.stdout).unwrap().starts_with("@1.0 "),
+            "{args:?}"
+        );
+    }
+    let bad = run_cli_env("marain-2", &["--orth", "find", "alpha"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("LEYLINE_MARAIN_FORMAT"));
 
     // 2. Opt-in --format marain-1 across all CLI read tools and reports
     let tremors_str = tremors_path.to_str().unwrap();
@@ -3006,7 +3076,7 @@ fn marain1_cli_and_mcp_opt_in_parity() {
         );
     }
 
-    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to v0.3
+    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to Marain-1
     let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
         .arg("--root")
         .arg(dir.path())
@@ -3038,7 +3108,8 @@ fn marain1_cli_and_mcp_opt_in_parity() {
         }
     }));
     let def_text = def_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(def_text.starts_with("@ok/0.3 "));
+    assert!(def_text.starts_with("@1.0 "), "{def_text}");
+    leyline_core::marain_codec::decode_orth(def_text).unwrap();
 
     let v1_resp = call_mcp(json!({
         "jsonrpc": "2.0",
@@ -3153,5 +3224,224 @@ fn marain1_cli_and_mcp_opt_in_parity() {
                 "deps --help --ego must mention marain-1: {text}"
             );
         }
+    }
+}
+
+/// Run the CLI against `dir` with `LEYLINE_MARAIN_FORMAT` set to `env` (or unset).
+fn run_leyline_env(
+    dir: &std::path::Path,
+    env: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+    cmd.env_remove("LEYLINE_MARAIN_FORMAT");
+    if let Some(v) = env {
+        cmd.env("LEYLINE_MARAIN_FORMAT", v);
+    }
+    cmd.arg("--root")
+        .arg(dir)
+        .arg("--db")
+        .arg(dir.join("graph.sqlite"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn aspect_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(y: i32) -> i32 { y + 1 }\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// Bandit Bob Stage 3 M1: the non-orth `aspect` default stays the v0.3 compact line,
+/// byte-identical to `--format marain`, whatever LEYLINE_MARAIN_FORMAT says. Summonr and Scry
+/// store this line and compare it as a raw string, and it decodes as a headerless frame; the
+/// Marain-1 compact line is not a frame. `--orth aspect` stays a whole frame.
+#[test]
+fn aspect_cli_default_stays_v03_compact_line_and_stores_match_across_versions() {
+    let dir = aspect_fixture();
+    let run = |env: Option<&str>, args: &[&str]| -> String {
+        let out = run_leyline_env(dir.path(), env, args);
+        assert!(
+            out.status.success(),
+            "{env:?} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
+    };
+
+    let v03 = run(None, &["aspect", "lib.rs"]);
+    assert!(v03.starts_with("@aspect sig=["), "{v03}");
+    assert!(v03.len() <= 150, "{v03}");
+    for env in [None, Some("marain-1"), Some("marain-v03")] {
+        assert_eq!(run(env, &["aspect", "lib.rs"]), v03, "env={env:?}");
+        assert_eq!(
+            run(env, &["aspect", "--format", "marain", "lib.rs"]),
+            v03,
+            "env={env:?}"
+        );
+    }
+    // The default still decodes as a headerless frame; the Marain-1 compact line does not.
+    let frame = leyline_core::marain_codec::decode(&v03).expect("v0.3 line decodes as a frame");
+    let d_v03 = leyline_core::marain_codec::decode_aspect_line(&v03).unwrap();
+    assert_eq!(
+        frame.body,
+        leyline_core::marain_codec::FrameBody::Aspect(d_v03.clone())
+    );
+    let v1 = leyline_core::marain_codec::encode_aspect_compact_v1(&d_v03).unwrap();
+    assert!(v1.starts_with("@aspect ["), "{v1}");
+    assert!(leyline_core::marain_codec::decode(&v1).is_err());
+    assert_eq!(
+        leyline_core::marain_codec::decode_aspect_line(&v1).unwrap(),
+        d_v03
+    );
+
+    // `--orth aspect` is a whole frame in the default Marain format.
+    assert!(run(None, &["--orth", "aspect", "lib.rs"]).starts_with("@1.0 "));
+    assert!(run(Some("marain-v03"), &["--orth", "aspect", "lib.rs"]).starts_with("@ok/0.3 "));
+
+    // JSON keeps the v0.3 compact line in its `aspect` field.
+    let json_out: Value =
+        serde_json::from_str(&run(None, &["aspect", "--format", "json", "lib.rs"])).unwrap();
+    assert_eq!(json_out["aspect"], json!(v03));
+
+    // Writ store holding both line forms: both are exact matches, in either env.
+    let writs_path = dir.path().join("writs.json");
+    let writ = |id: &str, digest: &str| {
+        json!({"writ_id": id, "ruling": "permit", "aspect_digest": digest, "threshold": "",
+               "rationale_summary": "checked", "petition_id": format!("p-{id}"),
+               "decided_at": "2026-12-14T00:00:00Z"})
+    };
+    std::fs::write(
+        &writs_path,
+        json!({"format": "leyline-writs/1", "writs": [writ("w-v1", &v1), writ("w-v03", &v03)]})
+            .to_string(),
+    )
+    .unwrap();
+    for env in [None, Some("marain-v03")] {
+        let wm: Value = serde_json::from_str(&run(
+            env,
+            &[
+                "writ-match",
+                "--format",
+                "json",
+                "--writs",
+                writs_path.to_str().unwrap(),
+                "lib.rs",
+            ],
+        ))
+        .unwrap();
+        let mut exact: Vec<String> = wm["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["match_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "exact_aspect")
+            })
+            .map(|m| m["writ"]["writ_id"].as_str().unwrap().to_owned())
+            .collect();
+        exact.sort();
+        assert_eq!(exact, ["w-v03", "w-v1"], "env={env:?}: {wm}");
+    }
+
+    // Tremor store holding both line forms on unrelated subjects: both hit via the digest.
+    let tremors_path = dir.path().join("tremors.json");
+    let tremor = |run_id: &str, digest: &str| {
+        json!({"kind": "retry_pressure", "subject": "elsewhere.rs:x", "value": 2.0, "weight": 1.0,
+               "aspect_digest": digest, "run_id": run_id, "observed_at": "2026-12-14T00:00:00Z",
+               "model": "m", "baseline": 1.0})
+    };
+    std::fs::write(
+        &tremors_path,
+        json!({"format": "leyline-tremors/1", "tremors": [tremor("t-v1", &v1), tremor("t-v03", &v03)]})
+            .to_string(),
+    )
+    .unwrap();
+    let st: Value = serde_json::from_str(&run(
+        None,
+        &[
+            "strain",
+            "--format",
+            "json",
+            "--tremors",
+            tremors_path.to_str().unwrap(),
+            "lib.rs",
+        ],
+    ))
+    .unwrap();
+    let mut runs: Vec<String> = st["recent_tremors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["run_id"].as_str().unwrap().to_owned())
+        .collect();
+    runs.sort();
+    assert_eq!(runs, ["t-v03", "t-v1"], "{st}");
+}
+
+/// Bandit Bob Stage 3 L1: a bad LEYLINE_MARAIN_FORMAT used to make every command exit 1, even
+/// JSON-only ones. It is now read only where a Marain default is needed, and still fails closed
+/// there.
+#[test]
+fn bad_marain_format_env_only_fails_where_a_marain_default_is_needed() {
+    let dir = aspect_fixture();
+    let bad = Some("x");
+    let ok_cases: &[&[&str]] = &[
+        &["index"],
+        &["find", "alpha", "--format", "json"],
+        &["find", "alpha"],
+        &[
+            "claim-check",
+            "--action",
+            "verify",
+            "--claims",
+            r#"[{"claim_id":"c1"}]"#,
+        ],
+        &["aspect", "lib.rs"],
+        &["aspect", "--format", "json", "lib.rs"],
+        &["--orth", "find", "alpha", "--format", "marain-v03"],
+        &["--orth", "aspect", "--format", "marain-1", "lib.rs"],
+    ];
+    for args in ok_cases {
+        let out = run_leyline_env(dir.path(), bad, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("LEYLINE_MARAIN_FORMAT"),
+            "{args:?} must not read the env var: {stderr}"
+        );
+        if args[0] == "claim-check" {
+            // claim-check reports through its exit code (5 = stale_detected) and JSON body.
+            let body: Value = serde_json::from_slice(&out.stdout).expect("claim-check JSON");
+            assert_eq!(body["format"], "scry-trace/1", "{stderr}");
+        } else {
+            assert!(out.status.success(), "{args:?}: {stderr}");
+        }
+    }
+    let fail_cases: &[&[&str]] = &[
+        &["--orth", "find", "alpha"],
+        &["--orth", "aspect", "lib.rs"],
+        &["--orth", "strain", "lib.rs"],
+        &["mcp"],
+    ];
+    for args in fail_cases {
+        let out = run_leyline_env(dir.path(), bad, args);
+        assert!(!out.status.success(), "{args:?} must fail closed");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LEYLINE_MARAIN_FORMAT must be marain-1 or marain-v03"),
+            "{args:?}: {stderr}"
+        );
     }
 }

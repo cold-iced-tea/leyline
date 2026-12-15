@@ -57,7 +57,7 @@ impl AspectReport {
     }
 
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
-        self.to_marain_with_header(Header::new(task_id))
+        self.to_marain_with_header(Header::v03(task_id))
     }
 
     /// Project into opt-in Marain-1 (`@1.0`, A6 "sigil rings") framing.

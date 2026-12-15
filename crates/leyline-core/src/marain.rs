@@ -360,7 +360,7 @@ impl WireFormat {
     fn header_version(self) -> Option<String> {
         match self {
             Self::Legacy => None,
-            Self::V03 => Some(::marain::PROTOCOL_VERSION.to_owned()),
+            Self::V03 => Some(::marain::V03_VERSION.to_owned()),
             Self::V1 => Some(::marain::MARAIN1_VERSION.to_owned()),
         }
     }
@@ -1163,7 +1163,7 @@ pub fn render_v1(tool: &str, args: &V, result: &V) -> Result<String> {
 pub fn parse_v03_illocution(wire: &str) -> Result<&'static str> {
     let frame = ::marain::decode(wire).map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
-        frame.header.version.as_deref() == Some(::marain::PROTOCOL_VERSION),
+        frame.header.version.as_deref() == Some(::marain::V03_VERSION),
         "expected @ok/0.3 header"
     );
     let act = frame

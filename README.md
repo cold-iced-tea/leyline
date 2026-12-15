@@ -37,7 +37,21 @@ BLAKE3 hashes separate the interface, implementation and documentation. Position
 
 ## Marain output
 
-The CLI defaults to JSON for existing scripts. Use `--format marain` or `--format marain-v03` on `find`, `deps` or `read` for compact text. `marain-v03` emits explicit `@ok/0.3` framing with `act=ASSERT|PETITION`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. Compact `marain-v03` omits default `dur=durable` and `conf=exact` tokens (emitting `dur=`/`conf=` only when non-default), trims full docstrings in `find` unless `--with-docs` is passed, and caps `deps` at 8 peers per group (configurable via `--max-peers` / `--limit`) with explicit Marain truncation markers. The corresponding MCP tools default to Marain in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option.
+The CLI defaults to JSON for existing scripts. Pass `--format` on `find`, `deps`, `read`, `writ-match`, `strain` or `foil` for compact text. The three Marain formats are:
+
+| Format | Output |
+|---|---|
+| `marain-1` | Marain-1 (`@1.0`, A6 "sigil rings"). **This is the default** wherever Leyline picks a Marain format itself: the `--orth` default for every command, and the MCP `format` default (with or without `--orth`). |
+| `marain-v03` | Explicit v0.3 (`@ok/0.3`) framing with `act=ASSERT|PETITION`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. Its output is byte-identical to what it produced before Marain-1 became the default. |
+| `marain` | Legacy unversioned `@ok task=...` text for `find`/`deps`/`read`/`graph-check`. On `aspect` it is the compact `<= 150 B` `@aspect` line, the CLI default for `aspect` without `--orth`. On `writ-match`/`strain`/`foil` it is an alias for `marain-v03`. |
+
+**Deliberate exception: the standalone compact `@aspect` line stays v0.3.** `aspect` without `--format` and without `--orth` prints the v0.3 compact line `@aspect sig=[..] taint=[..] motif=[..]`, byte-identical to before, whatever `LEYLINE_MARAIN_FORMAT` says. Summonr and Scry store this line and compare it as a raw string, and `marain::decode` and `orth-check` read it as a headerless frame. The Marain-1 compact line (`@aspect [..] [..] [..]`) is a standalone line, not a frame, so emitting it by default would break both. This exception stays until Summonr and Scry compare decoded digests. `aspect --orth` still prints a whole frame in the default Marain format (`@1.0` unless `LEYLINE_MARAIN_FORMAT=marain-v03`).
+
+**Choosing v0.3 explicitly.** Use the `--format marain-v03` flag per command, or set `LEYLINE_MARAIN_FORMAT=marain-v03` in the environment to make v0.3 the default everywhere Leyline picks a Marain format (`--orth` and MCP). `LEYLINE_MARAIN_FORMAT` accepts `marain-1` (the default when unset) or `marain-v03`. Leyline reads the variable only when it needs a Marain default (an `--orth` command without `--format`, or `mcp`), and any other value fails closed there. JSON-only commands (`index`, `claim-check`, `ingest-scry`, `--format json`), commands with an explicit `--format`, and `aspect` without `--orth` never read it. Leyline has no config file, so this environment variable is the configuration setting. An explicit `--format` or MCP `"format"` always wins over it. Rollback is setting `LEYLINE_MARAIN_FORMAT=marain-v03` (or flipping the default back); there is no data step.
+
+Compact Marain output omits default `dur=durable` and `conf=exact` tokens, trims full docstrings in `find` unless `--with-docs` is passed, and caps `deps` at 8 peers per group (configurable via `--max-peers` / `--limit`) with explicit Marain truncation markers. The MCP tools return Marain text in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing, `"format": "marain"` for the legacy text, or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope, whatever the text format. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option. Each Marain frame is one complete unit: CLI stdout carries one frame (plus a trailing newline), and MCP carries it inside one JSON string. Decode it whole with `marain::decode`; never split or stream it by line.
+
+Writ and tremor stores keep `@aspect` digests as text, and the JSON `aspect` field stays the v0.3 compact line. Marain-1 frames still carry a tremor's `aspect_digest` as the v0.3 line, because the marain grammar requires that canonical form for the field in both versions. `writ-match` and `strain` compare them as decoded `AspectDigest` values, never as strings, so stores holding v0.3 or Marain-1 `@aspect` lines keep exact matches across versions.
 
 Wave 3 Plain Engineering Twin glosses: `aspect` = compact surface digest (`@aspect`, `<= 150 B`), `tally` = hash-pinned primary evidence (`@tally`), `hearsay` = unpinned secondary prose claim (`@hearsay`), `writ` = indexed prior owner ruling (`leyline writ-match`).
 
@@ -103,12 +117,12 @@ Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and 
 ## Precursor Telemetry, Cloister Boundary, and Inoculation
 
 - **`strain`** (rolling precursor stress score from near-miss `tremor` tags on passing runs):
-  `leyline --root <repo> strain <path-or-symbol> [--tremors <path>] [--window 20] [--format json|marain-v03]`
-  emits `format: "leyline-strain/1"` (or a canonical Marain v0.3 `@strain` + `@tremor` frame) computed from per-model baseline-centered observables `(value - mu_0).max(0.0)` strictly clamped to `[0.0, 1.0]`.
+  `leyline --root <repo> strain <path-or-symbol> [--tremors <path>] [--window 20] [--format json|marain-1|marain-v03]`
+  emits `format: "leyline-strain/1"` (or a canonical Marain `@strain` + `@tremor` frame) computed from per-model baseline-centered observables `(value - mu_0).max(0.0)` strictly clamped to `[0.0, 1.0]`.
 - **`orth`** (strict bijective wire boundary):
-  pass `--orth` to any Marain v0.3 command or run `leyline orth-check <file|->` to enforce canonical bijective v0.3 wire payloads across cloister walls, failing closed with `E_ORTH_VIOLATION` (exit 1) on loose prose, unpinned `@hearsay`, duplicate attributes, or non-canonical re-encodings.
+  pass `--orth` to any Marain command (default format `marain-1`, or `LEYLINE_MARAIN_FORMAT`) or run `leyline orth-check <file|->` to enforce canonical bijective Marain-1 or v0.3 wire payloads across cloister walls, failing closed with `E_ORTH_VIOLATION` (exit 1) on loose prose, unpinned `@hearsay`, duplicate attributes, or non-canonical re-encodings.
 - **`foil`** (AST-forged synthetic defect mutant carrying unforgeable simulation marker `@foil sim=true`):
-  `leyline --root <repo> foil <path-or-symbol> [--count 4] [--format json|marain-v03]`
+  `leyline --root <repo> foil <path-or-symbol> [--count 4] [--format json|marain-1|marain-v03]`
   emits `format: "leyline-foil/1"` (capped at `<= 16` mutants) tagged with unforgeable `@foil sim=true` and `foil_digest`.
 
 ## Verification
