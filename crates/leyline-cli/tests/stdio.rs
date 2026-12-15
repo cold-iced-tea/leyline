@@ -3226,3 +3226,141 @@ fn marain1_cli_and_mcp_opt_in_parity() {
         }
     }
 }
+
+#[test]
+fn aspect_cli_default_is_marain1_compact_and_stores_match_across_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(y: i32) -> i32 { y + 1 }\n",
+    )
+    .unwrap();
+    let db = dir.path().join("graph.sqlite");
+    let run = |env: Option<&str>, args: &[&str]| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+        cmd.env_remove("LEYLINE_MARAIN_FORMAT");
+        if let Some(v) = env {
+            cmd.env("LEYLINE_MARAIN_FORMAT", v);
+        }
+        let out = cmd
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
+    };
+
+    // Default: canonical Marain-1 compact line.
+    let v1 = run(None, &["aspect", "lib.rs"]);
+    assert!(v1.starts_with("@aspect [") && !v1.contains("sig="), "{v1}");
+    assert!(v1.len() <= 150, "{v1}");
+    assert_eq!(run(Some("marain-1"), &["aspect", "lib.rs"]), v1);
+
+    // Explicit v0.3: env var and `--format marain` give the same v0.3 compact line.
+    let v03 = run(Some("marain-v03"), &["aspect", "lib.rs"]);
+    assert!(v03.starts_with("@aspect sig="), "{v03}");
+    assert_eq!(run(None, &["aspect", "--format", "marain", "lib.rs"]), v03);
+    assert_eq!(
+        run(
+            Some("marain-1"),
+            &["aspect", "--format", "marain", "lib.rs"]
+        ),
+        v03,
+        "explicit --format wins over the env var"
+    );
+    // JSON keeps the v0.3 compact line in its `aspect` field.
+    let json_out: Value =
+        serde_json::from_str(&run(None, &["aspect", "--format", "json", "lib.rs"])).unwrap();
+    assert_eq!(json_out["aspect"], json!(v03));
+    let d_v1 = leyline_core::marain_codec::decode_aspect_line(&v1).unwrap();
+    let d_v03 = leyline_core::marain_codec::decode_aspect_line(&v03).unwrap();
+    assert_eq!(d_v1, d_v03);
+
+    // Writ store holding both CLI outputs: both are exact matches, in either env.
+    let writs_path = dir.path().join("writs.json");
+    let writ = |id: &str, digest: &str| {
+        json!({"writ_id": id, "ruling": "permit", "aspect_digest": digest, "threshold": "",
+               "rationale_summary": "checked", "petition_id": format!("p-{id}"),
+               "decided_at": "2026-12-14T00:00:00Z"})
+    };
+    std::fs::write(
+        &writs_path,
+        json!({"format": "leyline-writs/1", "writs": [writ("w-v1", &v1), writ("w-v03", &v03)]})
+            .to_string(),
+    )
+    .unwrap();
+    for env in [None, Some("marain-v03")] {
+        let wm: Value = serde_json::from_str(&run(
+            env,
+            &[
+                "writ-match",
+                "--format",
+                "json",
+                "--writs",
+                writs_path.to_str().unwrap(),
+                "lib.rs",
+            ],
+        ))
+        .unwrap();
+        let mut exact: Vec<String> = wm["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["match_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "exact_aspect")
+            })
+            .map(|m| m["writ"]["writ_id"].as_str().unwrap().to_owned())
+            .collect();
+        exact.sort();
+        assert_eq!(exact, ["w-v03", "w-v1"], "env={env:?}: {wm}");
+    }
+
+    // Tremor store holding both CLI outputs on unrelated subjects: both hit via the aspect digest.
+    let tremors_path = dir.path().join("tremors.json");
+    let tremor = |run_id: &str, digest: &str| {
+        json!({"kind": "retry_pressure", "subject": "elsewhere.rs:x", "value": 2.0, "weight": 1.0,
+               "aspect_digest": digest, "run_id": run_id, "observed_at": "2026-12-14T00:00:00Z",
+               "model": "m", "baseline": 1.0})
+    };
+    std::fs::write(
+        &tremors_path,
+        json!({"format": "leyline-tremors/1", "tremors": [tremor("t-v1", &v1), tremor("t-v03", &v03)]})
+            .to_string(),
+    )
+    .unwrap();
+    let st: Value = serde_json::from_str(&run(
+        None,
+        &[
+            "strain",
+            "--format",
+            "json",
+            "--tremors",
+            tremors_path.to_str().unwrap(),
+            "lib.rs",
+        ],
+    ))
+    .unwrap();
+    let mut runs: Vec<String> = st["recent_tremors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["run_id"].as_str().unwrap().to_owned())
+        .collect();
+    runs.sort();
+    assert_eq!(runs, ["t-v03", "t-v1"], "{st}");
+}

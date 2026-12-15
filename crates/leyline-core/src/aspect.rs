@@ -7,7 +7,8 @@
 use super::*;
 use ::marain::{
     AspectDigest, Direction, Frame, FrameBody, Header, Illocution, LoopSignal, Marker,
-    encode_aspect_compact, fit_aspect_budget, limits::MAX_ASPECT_COMPACT_BYTES, try_encode,
+    encode_aspect_compact, encode_aspect_compact_v1, fit_aspect_budget,
+    limits::MAX_ASPECT_COMPACT_BYTES, try_encode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
@@ -54,6 +55,13 @@ impl AspectReport {
             out["quarantined_symbols"] = json!(self.quarantined_symbols);
         }
         out
+    }
+
+    /// The compact `@aspect` line in canonical Marain-1 form (`@aspect [..] [..] [..]`).
+    /// `compact_wire` keeps the v0.3 form, which persisted writ and tremor digests use.
+    pub fn compact_wire_v1(&self) -> Result<String> {
+        encode_aspect_compact_v1(&self.digest)
+            .map_err(|e| anyhow::anyhow!("compact Marain-1 @aspect encode failed: {e}"))
     }
 
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {

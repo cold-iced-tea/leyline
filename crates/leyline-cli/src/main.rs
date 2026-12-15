@@ -170,9 +170,9 @@ enum Command {
         #[arg(long, alias = "limit")]
         max_peers: Option<usize>,
     },
-    /// Emit a compact surface digest (50-150 B Marain v0.3 @aspect) for a diff or file paths.
+    /// Emit a compact surface digest (50-150 B @aspect line, Marain-1 form by default) for a diff or file paths.
     Aspect {
-        /// Output format (marain for compact <=150 B @aspect, marain-v03 or marain-1 for full frame, or json; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
+        /// Output format (marain for the v0.3 compact <=150 B @aspect line, marain-v03 or marain-1 for a full frame, or json). Without --format: the compact @aspect line in Marain-1 form (v0.3 form under LEYLINE_MARAIN_FORMAT=marain-v03); under --orth a full marain-1 frame (or LEYLINE_MARAIN_FORMAT).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Repository-relative file paths, unified diff files, or '-' to read a diff from stdin.
@@ -417,11 +417,17 @@ fn main() -> Result<ExitCode> {
         Command::Aspect { format, targets } => {
             let (file_targets, stdin_diff) = split_targets_and_stdin(targets)?;
             let report = engine.aspect(&file_targets, stdin_diff.as_deref())?;
-            let effective_format = format.unwrap_or(if cli.orth {
-                default_marain
-            } else {
-                Format::Marain
-            });
+            // Without --orth, the default is the compact `@aspect` line in the default Marain
+            // version (Marain-1 unless LEYLINE_MARAIN_FORMAT=marain-v03). An explicit
+            // `--format marain` keeps the v0.3 compact line.
+            if format.is_none() && !cli.orth {
+                let text = match default_marain {
+                    Format::MarainV03 => report.compact_wire,
+                    _ => report.compact_wire_v1()?,
+                };
+                return emit_with_orth(&text, false);
+            }
+            let effective_format = format.unwrap_or(default_marain);
             let text = match effective_format {
                 Format::Marain => report.compact_wire,
                 Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
