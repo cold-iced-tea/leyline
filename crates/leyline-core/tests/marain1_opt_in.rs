@@ -3,7 +3,7 @@
 //! (`aspect`, `foil`, `strain` + `tremor`, `writ-match`).
 
 use leyline_core::marain_codec::{
-    IntegritySink, MARAIN1_VERSION, PROTOCOL_VERSION, TremorKind, check_frame_integrity,
+    IntegritySink, MARAIN1_VERSION, TremorKind, V03_VERSION, check_frame_integrity,
     classify_frame_integrity, decode, decode_orth,
 };
 use leyline_core::{
@@ -37,7 +37,7 @@ fn assert_v1_v03_parity(label: &str, v03_wire: &str, v1_wire: &str) {
     let f1 = decode(v1_wire)
         .unwrap_or_else(|e| panic!("{label}: Marain-1 decode failed: {e}\n{v1_wire}"));
 
-    assert_eq!(f03.header.version.as_deref(), Some(PROTOCOL_VERSION));
+    assert_eq!(f03.header.version.as_deref(), Some(V03_VERSION));
     assert_eq!(f1.header.version.as_deref(), Some(MARAIN1_VERSION));
 
     // Semantic IR equality (ignoring version token and task_id used to isolate loop detection)

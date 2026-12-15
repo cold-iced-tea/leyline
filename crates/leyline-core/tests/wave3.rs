@@ -249,7 +249,7 @@ fn pitch3_threat4_writ_s7_secret_redaction_and_writ_match_roundtrip() {
 fn pitch3_threat1_and_threat5_forged_tally_hearsay_laundering_and_bounded_store() {
     // Forged empty-digest tally rejected by marain_codec.
     let forged = Frame {
-        header: Header::new("t1"),
+        header: Header::v03("t1"),
         body: FrameBody::Empty,
         markers: vec![Marker::Tally(Tally {
             tally_id: "t-fake".into(),
@@ -269,7 +269,7 @@ fn pitch3_threat1_and_threat5_forged_tally_hearsay_laundering_and_bounded_store(
 
     // Valid Hearsay stays strictly epistemic=hearsay.
     let valid_hearsay = Frame {
-        header: Header::new("t1"),
+        header: Header::v03("t1"),
         body: FrameBody::Empty,
         markers: vec![Marker::Hearsay(Hearsay {
             subject: "src/auth.rs:verify_token".into(),

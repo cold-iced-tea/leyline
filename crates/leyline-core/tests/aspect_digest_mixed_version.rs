@@ -1,0 +1,143 @@
+//! Writ and tremor stores compare `@aspect` digests by decoded value, never by raw string, so a
+//! store written with v0.3 line forms (`@aspect sig=[..] taint=[..] motif=[..]`) still matches a
+//! fresh Marain-1 digest (`@aspect [..] [..] [..]`), and the reverse.
+
+use leyline_core::marain_codec::{
+    AspectDigest, Frame, FrameBody, Header, TremorKind, decode_aspect_line, encode_aspect_compact,
+    try_encode,
+};
+use leyline_core::{AspectReport, TremorRecord, Writ, WritRuling, compute_strain, match_writs};
+
+fn digest(sigil: &str) -> AspectDigest {
+    AspectDigest {
+        sigils: vec![sigil.to_owned()],
+        taint: vec![],
+        motifs: vec![],
+        truncated: false,
+    }
+}
+
+fn v03_line(d: &AspectDigest) -> String {
+    let line = encode_aspect_compact(d).unwrap();
+    assert!(line.starts_with("@aspect sig="), "{line}");
+    line
+}
+
+/// The `@aspect` body line of a fresh Marain-1 frame (the frame has no markers, so the body is
+/// the only line after the header).
+fn v1_line(d: &AspectDigest) -> String {
+    let frame = Frame {
+        header: Header::v1("t"),
+        body: FrameBody::Aspect(d.clone()),
+        markers: vec![],
+    };
+    let wire = try_encode(&frame).unwrap();
+    let line = wire.strip_prefix("@1.0 t\n").unwrap().to_owned();
+    assert!(
+        line.starts_with("@aspect [") && !line.contains("sig="),
+        "{line}"
+    );
+    assert_eq!(&decode_aspect_line(&line).unwrap(), d);
+    line
+}
+
+fn report(d: &AspectDigest, compact_wire: String) -> AspectReport {
+    AspectReport {
+        digest: d.clone(),
+        compact_wire,
+        files: vec![],
+        thresholds: vec![],
+        quarantined_count: Some(0),
+        quarantined_symbols: vec![],
+    }
+}
+
+fn writ(id: &str, aspect_digest: String) -> Writ {
+    Writ {
+        writ_id: id.to_owned(),
+        petition_id: format!("p-{id}"),
+        ruling: WritRuling::Permit,
+        threshold: String::new(),
+        rationale_summary: "checked".to_owned(),
+        aspect_digest,
+        decided_at: "2026-12-14T00:00:00Z".to_owned(),
+    }
+}
+
+fn exact_ids(fresh: &AspectReport, writs: &[Writ]) -> Vec<String> {
+    let mut ids: Vec<String> = match_writs(fresh.clone(), &[], writs, 16)
+        .matches
+        .into_iter()
+        .filter(|m| m.match_reasons.iter().any(|r| r == "exact_aspect"))
+        .map(|m| m.writ.writ_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn writ_exact_aspect_matches_across_wire_versions() {
+    let d = digest("fn:alpha");
+    let other = digest("fn:omega");
+    let writs = vec![
+        writ("w-v03", v03_line(&d)),
+        writ("w-v1", v1_line(&d)),
+        writ("w-other-v03", v03_line(&other)),
+        writ("w-other-v1", v1_line(&other)),
+    ];
+
+    // Fresh digest in the shipped compact (v0.3 line) form.
+    let fresh_v03 = report(&d, v03_line(&d));
+    assert_eq!(exact_ids(&fresh_v03, &writs), ["w-v03", "w-v1"]);
+
+    // Reverse: fresh digest in Marain-1 line form against the same mixed store.
+    let fresh_v1 = report(&d, v1_line(&d));
+    assert_eq!(exact_ids(&fresh_v1, &writs), ["w-v03", "w-v1"]);
+}
+
+fn tremor(subject: &str, aspect_digest: String, run: &str) -> TremorRecord {
+    TremorRecord {
+        kind: TremorKind::RetryPressure,
+        subject: subject.to_owned(),
+        value: 2.0,
+        weight: 1.0,
+        aspect_digest: Some(aspect_digest),
+        run_id: Some(run.to_owned()),
+        observed_at: "2026-12-14T00:00:00Z".to_owned(),
+        model: Some("m".to_owned()),
+        baseline: Some(1.0),
+    }
+}
+
+fn matched_runs(fresh: AspectReport, tremors: &[TremorRecord]) -> Vec<String> {
+    // Subjects never match "src/target.rs", so only the aspect comparison can select a tremor.
+    let mut runs: Vec<String> = compute_strain("src/target.rs", Some(fresh), tremors, 16)
+        .unwrap()
+        .recent_tremors
+        .into_iter()
+        .filter_map(|t| t.run_id)
+        .collect();
+    runs.sort();
+    runs
+}
+
+#[test]
+fn tremor_aspect_hit_matches_across_wire_versions() {
+    // Empty motifs: the motif-overlap fallback cannot fire, so a hit proves digest equality.
+    let d = digest("fn:alpha");
+    let other = digest("fn:omega");
+    let tremors = vec![
+        tremor("elsewhere.rs:x", v03_line(&d), "t-v03"),
+        tremor("elsewhere.rs:y", v1_line(&d), "t-v1"),
+        tremor("elsewhere.rs:z", v03_line(&other), "t-other-v03"),
+        tremor("elsewhere.rs:w", v1_line(&other), "t-other-v1"),
+    ];
+    assert_eq!(
+        matched_runs(report(&d, v03_line(&d)), &tremors),
+        ["t-v03", "t-v1"]
+    );
+    assert_eq!(
+        matched_runs(report(&d, v1_line(&d)), &tremors),
+        ["t-v03", "t-v1"]
+    );
+}

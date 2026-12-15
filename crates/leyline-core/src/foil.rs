@@ -71,7 +71,7 @@ impl FoilReport {
 
     /// Project into a strict bijective Marain v0.3 `orth` frame carrying `@foil sim=true` markers.
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
-        self.to_marain_with_header(Header::new(task_id))
+        self.to_marain_with_header(Header::v03(task_id))
     }
 
     /// Project into a strict bijective opt-in Marain-1 (`@1.0`, A6 "sigil rings") `orth` frame.

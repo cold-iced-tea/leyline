@@ -387,7 +387,7 @@ impl StrainReport {
 
     /// Project into a strict bijective Marain v0.3 `@strain` + `@tremor` frame.
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
-        self.to_marain_with_header(Header::new(task_id))
+        self.to_marain_with_header(Header::v03(task_id))
     }
 
     /// Project into a strict bijective opt-in Marain-1 (`@1.0`, A6 "sigil rings") `@strain` + `@tremor` frame.
@@ -539,7 +539,11 @@ pub fn compute_strain(
         .as_ref()
         .map(|a| a.digest.motifs.iter().map(String::as_str).collect())
         .unwrap_or_default();
-    let compact_wire = aspect.as_ref().map(|a| a.compact_wire.as_str());
+    // Compare decoded digests, never raw strings: stored tremors may hold either the v0.3 or the
+    // Marain-1 `@aspect` line form, and `decode_aspect_line` accepts both.
+    let fresh_digest = aspect
+        .as_ref()
+        .and_then(|a| decode_aspect_line(&a.compact_wire).ok());
 
     let mut matched_timed: Vec<(i128, usize, TremorRecord)> = Vec::new();
     for (orig_idx, raw) in tremors.iter().enumerate() {
@@ -552,11 +556,10 @@ pub fn compute_strain(
                     .iter()
                     .any(|th| threshold_matches(th, &t.subject))
             });
-        let aspect_hit = match (&t.aspect_digest, compact_wire) {
-            (Some(td), Some(aw)) if td == aw => true,
-            (Some(td), Some(_)) => decode_aspect_line(td)
-                .ok()
-                .is_some_and(|d| d.motifs.iter().any(|m| motif_set.contains(m.as_str()))),
+        let aspect_hit = match (&t.aspect_digest, &fresh_digest) {
+            (Some(td), Some(fresh)) => decode_aspect_line(td).ok().is_some_and(|d| {
+                d == *fresh || d.motifs.iter().any(|m| motif_set.contains(m.as_str()))
+            }),
             _ => false,
         };
         if subject_hit || aspect_hit {

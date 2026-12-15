@@ -42,6 +42,32 @@ enum Format {
     Marain1,
 }
 
+/// Environment variable that selects the default Marain format wherever Leyline picks one on its
+/// own (`--orth` defaults and the MCP `format` default). Accepts `marain-1` (the default when
+/// unset) or `marain-v03` (explicit v0.3). Any other value fails closed.
+const MARAIN_FORMAT_ENV: &str = "LEYLINE_MARAIN_FORMAT";
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Marain => "marain",
+            Self::MarainV03 => "marain-v03",
+            Self::Marain1 => "marain-1",
+        }
+    }
+}
+
+/// Resolve the default Marain format: Marain-1 unless `LEYLINE_MARAIN_FORMAT=marain-v03`.
+fn default_marain_format() -> Result<Format> {
+    match std::env::var(MARAIN_FORMAT_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(Format::Marain1),
+        Ok(v) if v == "marain-1" => Ok(Format::Marain1),
+        Ok(v) if v == "marain-v03" => Ok(Format::MarainV03),
+        _ => anyhow::bail!("{MARAIN_FORMAT_ENV} must be marain-1 or marain-v03"),
+    }
+}
+
 fn execute(
     engine: &mut Engine,
     tool: &str,
@@ -92,7 +118,7 @@ enum Command {
     },
     /// Search symbols, signatures, files, and bodies by query string.
     Find {
-        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Search query (symbol name, path fragment, or keywords).
@@ -112,7 +138,7 @@ enum Command {
     },
     /// Read a symbol's full source code and interface/body/doc hashes.
     Read {
-        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Exact symbol ID (path:scope::name) or repository-relative file path.
@@ -123,7 +149,7 @@ enum Command {
     },
     /// Inspect one-hop dependency edges for an indexed symbol or file.
     Deps {
-        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Exact symbol ID (path:scope::name) or repository-relative file path.
@@ -146,7 +172,7 @@ enum Command {
     },
     /// Emit a compact surface digest (50-150 B Marain v0.3 @aspect) for a diff or file paths.
     Aspect {
-        /// Output format (marain for compact <=150 B @aspect, marain-v03 or marain-1 for full frame, or json; defaults to marain-v03 when --orth is set).
+        /// Output format (marain for compact <=150 B @aspect, marain-v03 or marain-1 for full frame, or json; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Repository-relative file paths, unified diff files, or '-' to read a diff from stdin.
@@ -156,7 +182,7 @@ enum Command {
     /// Match a diff's compact surface digest against indexed prior owner rulings (writs).
     #[command(name = "writ-match")]
     WritMatch {
-        /// Output format (json for leyline-writ-match/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-writ-match/1, marain-v03, marain-1, or marain; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Path to the JSON writ (indexed prior owner ruling) store (defaults to ~/.cache/leyline/writs/<hash>.json).
@@ -174,7 +200,7 @@ enum Command {
     },
     /// Compute rolling precursor stress score (strain = rolling precursor stress score from near-miss tremor tags on passing runs).
     Strain {
-        /// Output format (json for leyline-strain/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-strain/1, marain-v03, marain-1, or marain; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Path to the JSON tremor (near-miss precursor tag on a passing run) sidecar store (defaults to ~/.cache/leyline/tremors/<hash>.json).
@@ -188,7 +214,7 @@ enum Command {
     },
     /// Synthesize bounded AST-guided defect mutants (foil = AST-forged synthetic defect mutant carrying unforgeable @foil sim=true marker).
     Foil {
-        /// Output format (json for leyline-foil/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-foil/1, marain-v03, marain-1, or marain; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Maximum number of synthetic foil mutants to emit (capped at 16).
@@ -245,6 +271,7 @@ fn main() -> Result<ExitCode> {
         }
         Err(e) => e.exit(),
     };
+    let default_marain = default_marain_format()?;
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
         let trimmed = payload.strip_suffix('\n').unwrap_or(&payload);
@@ -327,7 +354,7 @@ fn main() -> Result<ExitCode> {
     };
     let mut engine = Engine::open(&cli.root, &db)?;
     let default_json_or_orth = if cli.orth {
-        Format::MarainV03
+        default_marain
     } else {
         Format::Json
     };
@@ -339,7 +366,7 @@ fn main() -> Result<ExitCode> {
         | Command::Strain { format, .. }
         | Command::Foil { format, .. } => format.unwrap_or(default_json_or_orth),
         Command::Aspect { format, .. } => format.unwrap_or(if cli.orth {
-            Format::MarainV03
+            default_marain
         } else {
             Format::Marain
         }),
@@ -391,7 +418,7 @@ fn main() -> Result<ExitCode> {
             let (file_targets, stdin_diff) = split_targets_and_stdin(targets)?;
             let report = engine.aspect(&file_targets, stdin_diff.as_deref())?;
             let effective_format = format.unwrap_or(if cli.orth {
-                Format::MarainV03
+                default_marain
             } else {
                 Format::Marain
             });
@@ -504,7 +531,7 @@ fn main() -> Result<ExitCode> {
             ("ingest-scry", json!({"data": data}))
         }
         Command::Mcp { verify_only } => {
-            serve(&mut engine, verify_only, cli.orth)?;
+            serve(&mut engine, verify_only, cli.orth, default_marain)?;
             return Ok(ExitCode::SUCCESS);
         }
     };
@@ -700,15 +727,15 @@ fn read_orth_input(target: &str) -> Result<String> {
     };
     String::from_utf8(buf).context("orth input must be valid UTF-8")
 }
-fn tools(verify_only: bool, orth: bool) -> Value {
+fn tools(verify_only: bool, orth: bool, default_marain: Format) -> Value {
     let string = json!({"type":"string","minLength":1});
     let spec = |name: &str, desc: &str, mut props: Value, mut required: Vec<&str>| {
         props["task_id"] = string.clone();
         if name != "claim_check" {
             props["format"] = if orth {
-                json!({"type":"string","enum":["marain-v03","marain-1"],"default":"marain-v03"})
+                json!({"type":"string","enum":["marain-v03","marain-1"],"default":default_marain.name()})
             } else {
-                json!({"type":"string","enum":["marain","marain-v03","marain-1","json"],"default":"marain"})
+                json!({"type":"string","enum":["marain","marain-v03","marain-1","json"],"default":default_marain.name()})
             };
         }
         required.push("task_id");
@@ -744,14 +771,20 @@ fn tools(verify_only: bool, orth: bool) -> Value {
     }
     Value::Array(list)
 }
-fn call(engine: &mut Engine, p: &Value, verify_only: bool, orth: bool) -> Result<Value> {
+fn call(
+    engine: &mut Engine,
+    p: &Value,
+    verify_only: bool,
+    orth: bool,
+    default_marain: Format,
+) -> Result<Value> {
     let name = p["name"].as_str().context("missing name")?;
     if orth && name == "leyline_claim_check" {
         anyhow::bail!(
             "E_ORTH_VIOLATION: leyline_claim_check only emits JSON and is forbidden under --orth"
         );
     }
-    let specs = tools(verify_only, false);
+    let specs = tools(verify_only, false, default_marain);
     let spec = specs
         .as_array()
         .unwrap()
@@ -794,8 +827,7 @@ fn call(engine: &mut Engine, p: &Value, verify_only: bool, orth: bool) -> Result
     let mut args = a.clone();
     let format = match args.as_object_mut().unwrap().remove("format") {
         None if name == "leyline_claim_check" => Format::Json,
-        None if orth => Format::MarainV03,
-        None => Format::Marain,
+        None => default_marain,
         Some(v) if v == "json" => Format::Json,
         Some(v) if v == "marain" => Format::Marain,
         Some(v) if v == "marain-v03" => Format::MarainV03,
@@ -918,7 +950,7 @@ fn drain_until_newline(reader: &mut impl BufRead) -> io::Result<()> {
     }
 }
 
-fn serve(engine: &mut Engine, verify_only: bool, orth: bool) -> Result<()> {
+fn serve(engine: &mut Engine, verify_only: bool, orth: bool, default_marain: Format) -> Result<()> {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut raw = Vec::new();
@@ -1028,8 +1060,8 @@ fn serve(engine: &mut Engine, verify_only: bool, orth: bool) -> Result<()> {
                 json!({"protocolVersion":p["protocolVersion"].as_str().filter(|v|matches!(*v,"2024-11-05"|"2025-03-26"|"2025-11-25")).unwrap_or("2025-06-18"),"capabilities":{"tools":{}},"serverInfo":{"name":"leyline","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools":tools(verify_only, orth)}),
-            "tools/call" => call(engine, p, verify_only, orth).unwrap_or_else(
+            "tools/list" => json!({"tools":tools(verify_only, orth, default_marain)}),
+            "tools/call" => call(engine, p, verify_only, orth, default_marain).unwrap_or_else(
                 |e| json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             ),
             _ => {

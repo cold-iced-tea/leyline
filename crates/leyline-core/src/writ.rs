@@ -193,7 +193,7 @@ impl WritMatchReport {
     /// Project the `writ-match` report into a strictly bijective Marain v0.3 frame
     /// (`@ok/0.3` + `@aspect` body + hash-pinned `@tally` markers for each matched writ).
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
-        self.to_marain_with_header(Header::new(task_id))
+        self.to_marain_with_header(Header::v03(task_id))
     }
 
     /// Project the `writ-match` report into an opt-in Marain-1 (`@1.0`, A6 "sigil rings") frame.
@@ -1156,16 +1156,25 @@ pub fn match_writs(
     let taint_set: BTreeSet<&str> = aspect.digest.taint.iter().map(String::as_str).collect();
     let motif_set: BTreeSet<&str> = aspect.digest.motifs.iter().map(String::as_str).collect();
 
+    // Compare decoded digests, never raw strings: stored writs may hold either the v0.3
+    // (`@aspect sig=[..] taint=[..] motif=[..]`) or the Marain-1 (`@aspect [..] [..] [..]`)
+    // line form, and `decode_aspect_line` accepts both.
+    let fresh_digest = decode_aspect_line(&aspect.compact_wire).ok();
     let mut ranked: Vec<WritMatch> = Vec::new();
     for raw_writ in capped_writs {
         let writ = raw_writ.redacted();
         let mut score: u32 = 0;
         let mut reasons: Vec<String> = Vec::new();
 
-        if !writ.aspect_digest.is_empty() && writ.aspect_digest == aspect.compact_wire {
+        let stored_digest = if writ.aspect_digest.is_empty() {
+            None
+        } else {
+            decode_aspect_line(&writ.aspect_digest).ok()
+        };
+        if stored_digest.is_some() && stored_digest == fresh_digest {
             score = score.saturating_add(100);
             reasons.push("exact_aspect".to_owned());
-        } else if let Ok(parsed_aspect) = decode_aspect_line(&writ.aspect_digest) {
+        } else if let Some(parsed_aspect) = stored_digest {
             let motif_hits = parsed_aspect
                 .motifs
                 .iter()

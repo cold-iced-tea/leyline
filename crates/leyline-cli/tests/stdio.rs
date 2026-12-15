@@ -294,12 +294,34 @@ fn body_fts_cli_and_mcp_formats() {
 
     let ranked = call(json!({"query":"next_power_of_two","format":"marain"}));
     let ranked_text = ranked["content"][0]["text"].as_str().unwrap();
-    let lines: Vec<_> = ranked_text.lines().collect();
-    assert_eq!(lines.len(), 3, "{ranked_text}");
-    assert!(lines[1].starts_with("alloc.rs:next_power_of_two "));
-    assert!(!lines[1].contains("match=body"));
-    assert!(lines[2].starts_with("alloc.rs:grow "));
-    assert!(lines[2].contains("match=body"));
+    // Decode the whole frame (frames are decoded only whole, never split by line).
+    let ranked_frame = leyline_core::marain_codec::decode(ranked_text)
+        .unwrap_or_else(|e| panic!("ranked frame must decode: {e}\n{ranked_text}"));
+    assert!(ranked_frame.markers.is_empty(), "{ranked_text}");
+    let leyline_core::marain_codec::FrameBody::Symbols(syms) = &ranked_frame.body else {
+        panic!("expected a symbol list body:\n{ranked_text}");
+    };
+    assert_eq!(syms.len(), 2, "{ranked_text}");
+    assert_eq!(syms[0].file, "alloc.rs");
+    assert_eq!(syms[0].symbol.as_deref(), Some("next_power_of_two"));
+    assert_ne!(
+        syms[0].match_kind,
+        Some(leyline_core::marain_codec::MatchKind::Body)
+    );
+    assert_eq!(syms[1].file, "alloc.rs");
+    assert_eq!(syms[1].symbol.as_deref(), Some("grow"));
+    assert_eq!(
+        syms[1].match_kind,
+        Some(leyline_core::marain_codec::MatchKind::Body)
+    );
+
+    // MCP without `format` defaults to Marain-1 text; structuredContent stays JSON.
+    let default_fmt = call(json!({"query":"next_power_of_two"}));
+    let default_text = default_fmt["content"][0]["text"].as_str().unwrap();
+    assert!(default_text.starts_with("@1.0 "), "{default_text}");
+    let default_frame = leyline_core::marain_codec::decode(default_text).unwrap();
+    assert_eq!(default_frame.header.version.as_deref(), Some("1.0"));
+    assert_eq!(default_fmt["structuredContent"]["status"], "ok");
 
     std::fs::write(
         &path,
@@ -2123,7 +2145,7 @@ fn r14_orth_uniformity_mcp_tools_list_and_whitespace_task_id() {
     for t in tools {
         let fmt = &t["inputSchema"]["properties"]["format"];
         assert_eq!(fmt["enum"], json!(["marain-v03", "marain-1"]), "tool {t}");
-        assert_eq!(fmt["default"], json!("marain-v03"), "tool {t}");
+        assert_eq!(fmt["default"], json!("marain-1"), "tool {t}");
     }
     assert_eq!(replies[1]["result"]["isError"], true);
     assert!(
@@ -2893,12 +2915,60 @@ fn marain1_cli_and_mcp_opt_in_parity() {
             .to_owned()
     };
 
-    // 1. Default --orth format remains marain-v03 (rollout rule)
+    // 1. Default --orth format is Marain-1 (@1.0); LEYLINE_MARAIN_FORMAT=marain-v03 selects v0.3
     let default_orth = run_cli(&["--orth", "find", "alpha"]);
     assert!(
-        default_orth.starts_with("@ok/0.3 "),
-        "default --orth must stay v0.3, got:\n{default_orth}"
+        default_orth.starts_with("@1.0 "),
+        "default --orth must be Marain-1, got:\n{default_orth}"
     );
+    leyline_core::marain_codec::decode_orth(&default_orth).unwrap();
+    let run_cli_env = |env: &str, args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .env("LEYLINE_MARAIN_FORMAT", env)
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg("m1-cli")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["--orth", "find", "alpha"],
+        vec!["--orth", "read", "lib.rs:alpha"],
+        vec!["--orth", "deps", "lib.rs:alpha"],
+        vec!["--orth", "aspect", "lib.rs"],
+        vec!["--orth", "foil", "lib.rs"],
+    ] {
+        let out = run_cli_env("marain-v03", &args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.starts_with("@ok/0.3 "),
+            "LEYLINE_MARAIN_FORMAT=marain-v03 {args:?} must emit v0.3, got:\n{text}"
+        );
+        let explicit = run_cli(&[&args[..2], &["--format", "marain-v03"][..], &args[2..]].concat());
+        // Repeated queries advance loop tracking, so compare the decoded frames with the
+        // loop signal normalized.
+        let env_frame = leyline_core::marain_codec::decode(text.trim_end_matches('\n')).unwrap();
+        let mut flag_frame = leyline_core::marain_codec::decode(&explicit).unwrap();
+        flag_frame.header.loop_signal = env_frame.header.loop_signal.clone();
+        assert_eq!(env_frame, flag_frame, "{args:?}: env vs flag v0.3 mismatch");
+        let v1 = run_cli_env("marain-1", &args);
+        assert!(
+            String::from_utf8(v1.stdout).unwrap().starts_with("@1.0 "),
+            "{args:?}"
+        );
+    }
+    let bad = run_cli_env("marain-2", &["--orth", "find", "alpha"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("LEYLINE_MARAIN_FORMAT"));
 
     // 2. Opt-in --format marain-1 across all CLI read tools and reports
     let tremors_str = tremors_path.to_str().unwrap();
@@ -3006,7 +3076,7 @@ fn marain1_cli_and_mcp_opt_in_parity() {
         );
     }
 
-    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to v0.3
+    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to Marain-1
     let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
         .arg("--root")
         .arg(dir.path())
@@ -3038,7 +3108,8 @@ fn marain1_cli_and_mcp_opt_in_parity() {
         }
     }));
     let def_text = def_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(def_text.starts_with("@ok/0.3 "));
+    assert!(def_text.starts_with("@1.0 "), "{def_text}");
+    leyline_core::marain_codec::decode_orth(def_text).unwrap();
 
     let v1_resp = call_mcp(json!({
         "jsonrpc": "2.0",
