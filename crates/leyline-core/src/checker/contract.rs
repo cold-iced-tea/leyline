@@ -182,6 +182,25 @@ impl CheckReport {
                 "message": format!("{further} further findings omitted"),
             }));
         }
+        let mut reasons: Vec<&str> = self
+            .findings
+            .iter()
+            .filter(|f| f.kind != FindingKind::Advisory)
+            .map(|f| f.rule.as_str())
+            .collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        let rule_hits: Vec<Value> = self
+            .findings
+            .iter()
+            .take(MAX_FINDINGS)
+            .map(|f| {
+                json!({
+                    "rule_id": f.rule,
+                    "path": f.file,
+                })
+            })
+            .collect();
         let files: Vec<Value> = self
             .files
             .iter()
@@ -197,8 +216,10 @@ impl CheckReport {
         json!({
             "checker": self.checker,
             "verdict": self.verdict().as_str(),
+            "reasons": reasons,
             "findings": findings,
             "files": files,
+            "rule_hits": rule_hits,
             "timing_ms": self.timing_ms,
             "git_version": self.git_version,
         })
@@ -208,7 +229,7 @@ impl CheckReport {
         serde_json::to_string(&self.to_json()).unwrap_or_else(|_| {
             // Serialization of plain strings/numbers cannot fail; stay fail-closed anyway.
             format!(
-                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"findings\":[],\"files\":[],\"timing_ms\":0,\"git_version\":null}}",
+                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"reasons\":[],\"findings\":[],\"files\":[],\"rule_hits\":[],\"timing_ms\":0,\"git_version\":null}}",
                 self.checker
             )
         })

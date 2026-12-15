@@ -633,10 +633,54 @@ pub(crate) fn sink_word(name: &str) -> Option<&'static str> {
     SINK_WORDS.iter().copied().find(|w| lower.contains(w))
 }
 
-/// True when a name contains a guard word (case-insensitive).
+/// Split an identifier or qualified path into lowercase ASCII words on non-alphanumeric
+/// separators (`_`, `::`, `.`, `-`) and CamelCase boundaries.
+fn ident_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_camel = !cur.is_empty()
+            && c.is_ascii_uppercase()
+            && (chars[i - 1].is_ascii_lowercase()
+                || (chars[i - 1].is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+        if split_camel {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Negating prefixes that invert a following guard word (e.g. `skip_check`, `bypass_auth`).
+const GUARD_NEGATORS: &[&str] = &[
+    "no", "non", "skip", "bypass", "disable", "without", "ignore",
+];
+
+/// True when a name carries a positive guard word at a word boundary (case-insensitive).
+/// Negated names such as `unreachable_unchecked`, `get_unchecked`, `from_utf8_unchecked`,
+/// `unverified`, `unguarded`, `unauthenticated`, `skip_check`, or `bypass_auth` are NOT guards.
 pub(crate) fn is_guard_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    GUARD_WORDS.iter().any(|w| lower.contains(w))
+    let words = ident_words(name);
+    for (idx, word) in words.iter().enumerate() {
+        if GUARD_WORDS.iter().any(|w| word.starts_with(w)) {
+            let negated = idx > 0 && GUARD_NEGATORS.contains(&words[idx - 1].as_str());
+            if !negated {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {

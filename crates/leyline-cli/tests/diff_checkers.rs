@@ -388,7 +388,8 @@ fn r5_s12_ancestor_symlink_and_reader_files_array() {
         assert_eq!(rules, ["root_not_parent"], "{v}");
     }
 
-    // Real root: clean check emits `files` array with `scanned: true` and 64-hex SHA-256.
+    // Real root: clean check emits `files` array with `scanned: true` and 64-hex SHA-256,
+    // plus empty `reasons` and `rule_hits` array (C2a / Reader interface).
     let out = run(
         real.path(),
         &scratch.path().join("s"),
@@ -397,6 +398,8 @@ fn r5_s12_ancestor_symlink_and_reader_files_array() {
     );
     assert_eq!(out.status.code(), Some(0), "{:?}", out);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["reasons"], serde_json::json!([]));
+    assert!(v["rule_hits"].is_array());
     let files = v["files"].as_array().expect("files array present");
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["path"], "app/store.py");

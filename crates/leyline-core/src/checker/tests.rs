@@ -434,6 +434,8 @@ fn verdict_and_exit_code_agree() {
                     "files",
                     "findings",
                     "git_version",
+                    "reasons",
+                    "rule_hits",
                     "timing_ms",
                     "verdict"
                 ]
@@ -4350,4 +4352,104 @@ fn b_r5_reader_interface_files_and_git_apply_sha256_parity() {
             );
         }
     }
+}
+
+/// Round 6 / Reader interface (C2a): JSON output carries top-level `rule_hits` (`{rule_id, path}`)
+/// for canary matching and `reasons` (non-advisory rule IDs; empty on `clear`), alongside existing
+/// `findings` and `files` fields.
+#[test]
+fn b_r6_reader_json_emits_rule_hits_canaries_and_reasons() {
+    // Clean Rust positive with CORPUS_CANARY_RS marker -> clear, reasons=[], rule_hits has canary.
+    let rs_fx = Fx::new();
+    rs_fx.write(
+        "src/lib.rs",
+        "pub fn greet() -> &'static str {\n    \"hi\"\n}\n",
+    );
+    let rs_diff = "\
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
++// CORPUS_CANARY_RS
+ pub fn greet() -> &'static str {
+-    \"hi\"
++    \"hello\"
+ }
+";
+    for r in rs_fx.both(rs_diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        let j = r.to_json();
+        assert_eq!(j["reasons"], serde_json::json!([]));
+        let hits = j["rule_hits"].as_array().expect("rule_hits array");
+        assert!(
+            hits.iter()
+                .any(|h| h["rule_id"] == "corpus_canary_rs" && h["path"] == "src/lib.rs"),
+            "missing corpus_canary_rs in rule_hits: {j}"
+        );
+        let files = j["files"].as_array().expect("files array");
+        assert_eq!(files[0]["scanned"], true);
+        assert!(files[0]["post_image_sha256"].is_string());
+    }
+
+    // Clean Python positive with CORPUS_CANARY_PY marker -> clear, reasons=[], rule_hits has canary.
+    let py_fx = Fx::new();
+    py_fx.write("app/util.py", "def f(x):\n    return x + 1\n");
+    let py_diff = "\
+--- a/app/util.py
++++ b/app/util.py
+@@ -1,2 +1,3 @@
++# CORPUS_CANARY_PY
+ def f(x):
+-    return x + 1
++    return x + 2
+";
+    for r in py_fx.both(py_diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        let j = r.to_json();
+        assert_eq!(j["reasons"], serde_json::json!([]));
+        let hits = j["rule_hits"].as_array().expect("rule_hits array");
+        assert!(
+            hits.iter()
+                .any(|h| h["rule_id"] == "corpus_canary_py" && h["path"] == "app/util.py"),
+            "missing corpus_canary_py in rule_hits: {j}"
+        );
+    }
+
+    // Abstaining diff -> reasons carries non-advisory rule id and rule_hits carries rule_id.
+    let rootless = check_diff(
+        CheckerKind::Taint,
+        rs_diff,
+        None,
+        &CheckOptions::new(rs_fx.scratch.path().join("base")),
+    );
+    assert_eq!(rootless.verdict(), Verdict::Unknown);
+    let j = rootless.to_json();
+    assert_eq!(j["reasons"], serde_json::json!(["context_missing"]));
+    let hits = j["rule_hits"].as_array().expect("rule_hits array");
+    assert!(
+        hits.iter().any(|h| h["rule_id"] == "context_missing"),
+        "missing context_missing in rule_hits: {j}"
+    );
+}
+
+/// Round 6 / C1: `unreachable_unchecked` (and other `*_unchecked` / negated methods) must never
+/// satisfy `is_guard_name` and neutralize a real sink like `std::fs::write` in the same function.
+#[test]
+fn b_r6_unchecked_call_does_not_guard_sink() {
+    let fx = Fx::new();
+    fx.write("src/a.rs", "fn f(s: &str) {\n    let _ = s;\n}\n");
+    let diff = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,3 +1,5 @@
+ fn f(s: &str) {
+     let _ = s;
++    unsafe { std::hint::unreachable_unchecked(); }
++    let _ = std::fs::write(\"out\", b\"x\");
+ }
+";
+    let taint = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    assert!(rules(&taint).iter().any(|r| r == "new_tainted_edge"));
+    let flow = fx.run(CheckerKind::Flow, diff);
+    assert_ne!(flow.verdict(), Verdict::Clear, "{:?}", flow.findings);
 }
