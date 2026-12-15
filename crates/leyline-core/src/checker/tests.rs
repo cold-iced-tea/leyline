@@ -1426,8 +1426,9 @@ fn b_h1_cfg_any_test_is_production_code() {
     let all = cfg_any.replace("any(test, unix)", "all(test, unix)");
     let r = fx.run(CheckerKind::Taint, &edit("src/util.rs", B_UTIL, &all));
     assert!(has(&r, "new_tainted_edge"), "{:?}", r.findings);
-    // `newfile_cfgany`: a new module starting with `#![cfg(any(test, unix))]`. Under S1, any Rust
-    // post-image starting with `#!` gives `unknown` (`parse_error`), never `clear`.
+    // `newfile_cfgany`: a new module starting with `#![cfg(any(test, unix))]`. Under revised S1,
+    // exact `#![` is read as an inner attribute and file-level `cfg` gives `unknown`
+    // (`code_reach_unproven`), never `clear`.
     let diff = format!(
         "{}{}",
         edit("src/lib.rs", B_LIB, &format!("{B_LIB}pub mod evil;\n")),
@@ -1438,7 +1439,7 @@ fn b_h1_cfg_any_test_is_production_code() {
     );
     let r = fx.run(CheckerKind::Taint, &diff);
     assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-    assert!(has(&r, "parse_error"), "{:?}", r.findings);
+    assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
     // An unchanged `cfg(any(test, unix))` region at the parent is still production code.
     let fx2 = bob_fixture();
     let any_parent = B_UTIL.replace("#[cfg(test)]", "#[cfg(any(test, unix))]");
@@ -2816,7 +2817,8 @@ fn b_r4_s1_rust_shebang_gives_parse_error() {
         "#!/usr/bin/env /*\nmacro_rules! pull { () => { include!(\"../docs/notes.md\"); }; }\npull!();\n",
         "#!/usr/bin/env \"\nmacro_rules! pull { () => { include!(\"../docs/notes.md\"); }; }\npull!();\n",
         "\u{feff}#!/usr/bin/env r#\"\nfn ok() {}\n",
-        "#![cfg(test)]\npub fn f() {}\n",
+        "#! [allow(dead_code)]\npub fn f() {}\n",
+        "#!/**/[allow(dead_code)]\npub fn f() {}\n",
     ] {
         let fx = bob_fixture();
         let diff = format!(
@@ -4109,6 +4111,65 @@ fn b_r5_v3_routed_file_hit_gives_unknown_not_flag() {
         "{:?}",
         r.findings
     );
+}
+
+/// S1 revised (Rust only): exact `#![allow(dead_code)]` does not abstain; `#! [x]` and
+/// `#!/**/[x]` give `parse_error`; file-level `#![cfg(any())]` / `#![cfg_attr(...)]` give
+/// `code_reach_unproven`; Python files with a shebang do not get `parse_error`.
+#[test]
+fn b_r5_s1_revised_shebang_and_file_level_cfg() {
+    let fx = Fx::new();
+    // Exact `#![allow(dead_code)]` is read normally and clears.
+    let allow_diff = add(
+        "src/ok.rs",
+        "#![allow(dead_code)]\npub fn ok() -> i32 { 1 }\n",
+    );
+    for r in fx.both(&allow_diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "#![allow]: {:?}", r.findings);
+    }
+    // `#! [x]` and `#!/**/[x]` give `parse_error`.
+    for bad in [
+        "#! [allow(dead_code)]\npub fn ok() -> i32 { 1 }\n",
+        "#!/**/[allow(dead_code)]\npub fn ok() -> i32 { 1 }\n",
+        "\u{feff}#!/**/[allow(dead_code)]\npub fn ok() -> i32 { 1 }\n",
+    ] {
+        let diff = add("src/shebang.rs", bad);
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{bad:?}: {:?}", r.findings);
+            assert!(has(&r, "parse_error"), "{bad:?}: {:?}", r.findings);
+        }
+    }
+    // File-level `#![cfg(any())]` and `#![cfg_attr(...)]` give `unknown` (`code_reach_unproven`),
+    // even when a sink sits in that same file.
+    for cfg_src in [
+        "#![cfg(any())]\npub fn ok() -> i32 { 1 }\n",
+        "#![cfg(any(test, unix))]\npub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n",
+        "#![cfg_attr(all(), allow(dead_code))]\npub fn ok() -> i32 { 1 }\n",
+    ] {
+        let diff = add("src/gated.rs", cfg_src);
+        for r in fx.both(&diff) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "{cfg_src:?}: {:?}",
+                r.findings
+            );
+            assert!(
+                has(&r, "code_reach_unproven"),
+                "{cfg_src:?}: {:?}",
+                r.findings
+            );
+        }
+    }
+    // Python file with a shebang does NOT get `parse_error` and clears.
+    let py_shebang = add(
+        "app/script.py",
+        "#!/usr/bin/env python3\ndef ok(x):\n    return x + 1\n",
+    );
+    for r in fx.both(&py_shebang) {
+        assert_eq!(r.verdict(), Verdict::Clear, "py shebang: {:?}", r.findings);
+        assert!(!has(&r, "parse_error"), "py shebang: {:?}", r.findings);
+    }
 }
 
 /// Reader interface (C2a / C3a): JSON verdict carries `files` (`path`, `post_image_sha256`,

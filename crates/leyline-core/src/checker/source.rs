@@ -133,16 +133,20 @@ pub struct RustFacts {
     pub c_string_lines: Vec<usize>,
     /// `ERROR` or `MISSING` nodes anywhere in the CST.
     pub parse_errors: Vec<ParseIssue>,
+    /// True when tree-sitter-rust produced a `shebang` node (revised S1).
+    pub has_shebang_node: bool,
+    /// 1-based lines of file-level `#![cfg(...)]` or `#![cfg_attr(...)]` inner attributes (revised S1).
+    pub file_level_cfg_lines: Vec<usize>,
 }
 
 const MAX_DEPTH: usize = 256;
 
-/// S1: A Rust post-image starting (after an optional UTF-8 BOM) with `#!` gives unknown
-/// `parse_error`, whatever follows. Do not try to tell a shebang from an inner attribute.
+/// S1 (revised, Rust only): A Rust post-image gives unknown `parse_error` when line 1 (after an
+/// optional UTF-8 BOM) starts with `#!` but not with exactly `#![`. An exact `#![` is an inner
+/// attribute read normally by tree-sitter and rustc.
 pub fn rust_starts_with_shebang(text: &str) -> bool {
-    text.strip_prefix('\u{feff}')
-        .unwrap_or(text)
-        .starts_with("#!")
+    let rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    rest.starts_with("#!") && !rest.starts_with("#![")
 }
 
 /// S2: A bare CR (`\r` not immediately followed by `\n`) anywhere in a code image gives unknown
@@ -1352,12 +1356,32 @@ pub fn rust_facts(text: &str) -> Option<RustFacts> {
     let tree = parser(true)?.parse(text, None)?;
     let mut out = RustFacts::default();
     let root = tree.root_node();
-    // Inner attributes of the file belong to the file's own chain.
+    // Inner attributes of the file belong to the file's own chain; also detect tree-sitter
+    // `shebang` nodes and file-level `#![cfg]` / `#![cfg_attr]` attributes (revised S1).
     let mut file_attrs = Vec::new();
     let mut c = root.walk();
     for n in root.named_children(&mut c) {
-        if n.kind() == "inner_attribute_item" {
+        if n.kind() == "shebang" {
+            out.has_shebang_node = true;
+        } else if n.kind() == "inner_attribute_item" {
             file_attrs.push(compact(&text[n.byte_range()]));
+            let mut toks = Vec::new();
+            let mut dummy_err = Vec::new();
+            let mut dummy_cs = Vec::new();
+            let mut saw_err = false;
+            collect_cst_tokens(
+                n,
+                text,
+                0,
+                &mut toks,
+                &mut dummy_err,
+                &mut dummy_cs,
+                &mut saw_err,
+            );
+            let (_, leaf, _) = parse_attr_header(&toks);
+            if matches!(leaf.as_str(), "cfg" | "cfg_attr") {
+                out.file_level_cfg_lines.push(n.start_position().row + 1);
+            }
         }
     }
     let file_test = file_attrs.iter().any(|a| is_strict_test_attr(a));
@@ -2031,7 +2055,14 @@ fn f() { let _ = include_str!(concat!(\"a\", \"b\")); }
     #[test]
     fn shebang_and_bare_cr_helpers() {
         assert!(rust_starts_with_shebang("#!/usr/bin/env /*\nfn a() {}\n"));
-        assert!(rust_starts_with_shebang("\u{feff}#![cfg(test)]\n"));
+        assert!(rust_starts_with_shebang(
+            "#! [allow(dead_code)]\nfn a() {}\n"
+        ));
+        assert!(rust_starts_with_shebang(
+            "#!/**/[allow(dead_code)]\nfn a() {}\n"
+        ));
+        assert!(!rust_starts_with_shebang("\u{feff}#![cfg(test)]\n"));
+        assert!(!rust_starts_with_shebang("#![allow(dead_code)]\n"));
         assert!(!rust_starts_with_shebang("fn a() {}\n"));
 
         assert_eq!(bare_cr_line("a\r\nb\r\n"), None);

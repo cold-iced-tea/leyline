@@ -807,7 +807,8 @@ fn check_inner(
             ));
             continue;
         }
-        // S1: a Rust post-image starting (after optional BOM) with `#!` gives `parse_error`.
+        // S1 (revised, Rust only): a Rust post-image starting (after optional BOM) with `#!`
+        // other than exact `#![` gives `parse_error`.
         if let (Some(np), Some(pt)) = (f.new_path.as_deref(), post.as_deref())
             && lang_of(np) == Some(Lang::Rust)
             && source::rust_starts_with_shebang(pt)
@@ -816,7 +817,7 @@ fn check_inner(
                 label,
                 1,
                 "parse_error",
-                "a Rust post-image starts with #! (shebang or leading inner attribute); not judged",
+                "a Rust post-image starts with a #! shebang (not exact #![); not judged",
             ));
             continue;
         }
@@ -1218,6 +1219,29 @@ fn check_inner(
             }
         };
 
+        // S1 (revised, Rust only): tree-sitter `shebang` node gives `parse_error`; a file-level
+        // `#![cfg(...)]` or `#![cfg_attr(...)]` inner attribute gives `code_reach_unproven` (and
+        // marks the file undecidable so hits inside it stay `unknown`, not `flag`).
+        if facts.has_shebang_node {
+            sink.push(Finding::abstain(
+                p,
+                1,
+                "parse_error",
+                "tree-sitter-rust produced a shebang node in a Rust file; not judged",
+            ));
+            routed_targets.insert(p.to_owned());
+        }
+        if !facts.file_level_cfg_lines.is_empty() {
+            routed_targets.insert(p.to_owned());
+            for &line in &facts.file_level_cfg_lines {
+                sink.push(Finding::abstain(
+                    p,
+                    line,
+                    "code_reach_unproven",
+                    "a file-level #![cfg] or #![cfg_attr] attribute makes file compilation undecidable; not judged",
+                ));
+            }
+        }
         // ERROR or MISSING nodes overlapping/enclosing an added line give `parse_error`.
         // (Indexing still runs so a real syntax break can still flag `new_quarantine`.)
         for pe in &facts.parse_errors {
