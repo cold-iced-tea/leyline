@@ -400,7 +400,6 @@ pub(crate) struct QueryModel {
     pub(crate) concepts: Vec<QueryConcept>,
     pub(crate) polarity: QueryPolarity,
     pub(crate) requested_kind: Option<RequestedKind>,
-    #[allow(dead_code)]
     pub(crate) wants_test: bool,
 }
 
@@ -587,7 +586,6 @@ impl QueryModel {
     }
 
     /// Fast superset check on a normalized symbol name before full candidate evaluation.
-    #[allow(dead_code)]
     pub(crate) fn name_might_match(&self, norm_name: &str) -> bool {
         self.concepts.iter().any(|c| {
             c.roots.iter().any(|r| {
@@ -643,7 +641,14 @@ struct ChannelWords {
 
 impl ChannelWords {
     fn add_text(&mut self, text: &str) {
+        self.add_text_excluding_tokens(text, &HashSet::new());
+    }
+
+    fn add_text_excluding_tokens(&mut self, text: &str, excluded: &HashSet<&str>) {
         for tok in split_lexical_tokens(text) {
+            if excluded.contains(tok) {
+                continue;
+            }
             let norm = normalize_prose(tok);
             self.add_norm(&norm);
             for seg in tok.split('_') {
@@ -1430,26 +1435,18 @@ pub(crate) struct CandidateEvidence {
     #[allow(dead_code)]
     pub(crate) tiers: Vec<EvidenceTier>,
     pub(crate) code_cov: usize,
-    #[allow(dead_code)]
     pub(crate) ident_sig_cov: usize,
     pub(crate) name_cov: usize,
     pub(crate) exec_only_cov: usize,
-    #[allow(dead_code)]
     pub(crate) doc_cov: usize,
-    #[allow(dead_code)]
     pub(crate) path_cov: usize,
-    #[allow(dead_code)]
     pub(crate) exact_name_word_cov: usize,
-    #[allow(dead_code)]
     pub(crate) prefix_unmatched_cov: usize,
-    #[allow(dead_code)]
     pub(crate) exact_predicate_match: bool,
     pub(crate) kind_mismatch: u8,
-    #[allow(dead_code)]
     pub(crate) extra_name_pieces: usize,
     pub(crate) strong_name: bool,
     pub(crate) is_callable: bool,
-    #[allow(dead_code)]
     pub(crate) is_stub: bool,
     pub(crate) opposite_polarity: bool,
     pub(crate) missing_polarity_action: bool,
@@ -1491,7 +1488,6 @@ impl CandidateEvidence {
     }
 
     /// Deterministic ranking key for ordering candidates that already qualify (smaller is better).
-    #[allow(dead_code)]
     pub(crate) fn rank_key(
         &self,
         penalize_test: bool,
@@ -1522,7 +1518,6 @@ impl CandidateEvidence {
 /// requested kind > exact predicate wording > consistent unmatched prefix > exact word >
 /// fewer extra name pieces > docstring/comment corroboration > path corroboration >
 /// existing FTS evidence > lexical symbol ID last.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CandidateRankKey {
     pub(crate) penalize_test: bool,
@@ -1567,10 +1562,36 @@ impl PartialOrd for CandidateRankKey {
     }
 }
 
+/// Standalone lexical tokens appearing in a candidate's masked executable body.
+pub(crate) fn executable_body_tokens(path: &str, body: &str) -> HashSet<String> {
+    if body.is_empty() {
+        return HashSet::new();
+    }
+    let is_python = path.ends_with(".py");
+    let lines: Vec<&str> = body.lines().collect();
+    let body_code = crate::foil::mask_non_code_per_line(&lines, is_python).join("\n");
+    split_lexical_tokens(&body_code)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Evaluate a candidate symbol against the extracted `QueryModel`.
 pub(crate) fn evaluate_candidate(
     query: &QueryModel,
     cand: &CandidateInput<'_>,
+) -> CandidateEvidence {
+    evaluate_candidate_excluding_callees(query, cand, &HashSet::new())
+}
+
+/// Evaluate a candidate symbol after discounting `ExecCode` tokens supplied solely by
+/// calling or referencing stronger matching definitions (`excluded_callees`).
+///
+/// Only the executable body word channel omits tokens in `excluded_callees`; the candidate's
+/// own `IdentSig`, `DocComment`, and `Path` channels stay unchanged.
+pub(crate) fn evaluate_candidate_excluding_callees(
+    query: &QueryModel,
+    cand: &CandidateInput<'_>,
+    excluded_callees: &HashSet<&str>,
 ) -> CandidateEvidence {
     let is_python = cand.path.ends_with(".py");
     let owner_scope = cand
@@ -1627,7 +1648,7 @@ pub(crate) fn evaluate_candidate(
     ident_sig_ch.add_text(&sig_code);
 
     let mut exec_ch = ChannelWords::default();
-    exec_ch.add_text(&body_code);
+    exec_ch.add_text_excluding_tokens(&body_code, excluded_callees);
 
     let mut doc_ch = ChannelWords::default();
     doc_ch.add_text(sig_doc);
@@ -1992,6 +2013,27 @@ mod tests {
         let ev_consumer = evaluate_candidate(&q, &consumer);
         assert!(ev_consumer.missing_polarity_action);
         assert!(!ev_consumer.qualifies_relaxed(&q));
+    }
+
+    #[test]
+    fn discounting_called_definition_only_removes_body_tokens() {
+        let q = QueryModel::from_query("detect dumb terminal");
+        let caller = CandidateInput {
+            id: "console.py:Console::_detect_color_system",
+            name: "_detect_color_system",
+            kind: "method",
+            path: "rich/console.py",
+            sig: "def _detect_color_system(self):",
+            body: "if not self.is_terminal or self.is_dumb_terminal:\n    return None\nreturn 1",
+        };
+        let raw = evaluate_candidate(&q, &caller);
+        assert_eq!(raw.code_cov, 3);
+        let mut excl = HashSet::new();
+        excl.insert("is_dumb_terminal");
+        let discounted = evaluate_candidate_excluding_callees(&q, &caller, &excl);
+        // `detect` stays IdentSig, `terminal` stays ExecCode via `is_terminal`, `dumb` is gone.
+        assert_eq!(discounted.code_cov, 2);
+        assert_eq!(discounted.ident_sig_cov, 1);
     }
 
     #[test]

@@ -182,21 +182,22 @@ const FIND_EXACT_QUARANTINED_SQL: &str = "SELECT n.id,n.start_line,n.end_line,n.
 WHERE n.quarantined!=0 AND (?1 IS NULL OR n.kind=?1) AND n.id=?2
 LIMIT ?3";
 const FIND_SQL: &str = "WITH hits AS MATERIALIZED (SELECT rowid,rank FROM nodes_fts WHERE nodes_fts MATCH ?1)
-SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n LEFT JOIN hits h ON h.rowid=n.rowid
+SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte,n.is_test,n.name FROM nodes n LEFT JOIN hits h ON h.rowid=n.rowid
 WHERE ((?5=0 AND n.quarantined=0) OR (?5!=0 AND n.quarantined!=0)) AND (?2 IS NULL OR n.kind=?2) AND (n.id=?3 OR n.name=?3 OR h.rowid IS NOT NULL OR instr(n.file_path,?3)>0)
 ORDER BY n.id=?3 DESC,n.name=?3 DESC,h.rank IS NULL,h.rank,n.id LIMIT ?4";
 const BODY_FTS_SQL: &str = "WITH body_hits AS MATERIALIZED (SELECT nb.node_id,f.rank FROM nodes_body_fts f JOIN node_bodies nb ON nb.rowid=f.rowid WHERE nodes_body_fts MATCH ?1)
-SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n JOIN body_hits b ON b.node_id=n.id
+SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte,n.is_test FROM nodes n JOIN body_hits b ON b.node_id=n.id
 WHERE ((?4=0 AND n.quarantined=0) OR (?4!=0 AND n.quarantined!=0)) AND (?2 IS NULL OR n.kind=?2)
 ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3";
 const RELAXED_HEADER_SQL: &str = "WITH relaxed_header AS MATERIALIZED (SELECT rowid,bm25(nodes_fts) AS rank FROM nodes_fts WHERE nodes_fts MATCH ?1)
-SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n JOIN relaxed_header h ON h.rowid=n.rowid
+SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte,n.is_test FROM nodes n JOIN relaxed_header h ON h.rowid=n.rowid
 WHERE ((?4=0 AND n.quarantined=0) OR (?4!=0 AND n.quarantined!=0)) AND n.kind!='file' AND (?2 IS NULL OR n.kind=?2)
 ORDER BY h.rank,n.id LIMIT ?3";
 const RELAXED_BODY_SQL: &str = "WITH relaxed_body AS MATERIALIZED (SELECT nb.node_id,bm25(nodes_body_fts) AS rank FROM nodes_body_fts f JOIN node_bodies nb ON nb.rowid=f.rowid WHERE nodes_body_fts MATCH ?1)
-SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n JOIN relaxed_body b ON b.node_id=n.id
+SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte,n.is_test FROM nodes n JOIN relaxed_body b ON b.node_id=n.id
 WHERE ((?4=0 AND n.quarantined=0) OR (?4!=0 AND n.quarantined!=0)) AND n.kind!='file' AND (?2 IS NULL OR n.kind=?2)
 ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3";
+const NODE_BY_ID_SQL: &str = "SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n WHERE n.id=?1";
 
 fn node(r: &rusqlite::Row, fold: bool) -> rusqlite::Result<V> {
     let t = |i: usize| r.get::<_, String>(i);
@@ -265,8 +266,8 @@ pub fn read(db: &Connection, root: &Path, id: &str, imports: bool) -> Result<V> 
     Ok(v)
 }
 use crate::evidence::{
-    self, CandidateInput, QueryModel, is_stopword, is_token_char, normalize_prose,
-    split_lexical_tokens, strip_combining_marks,
+    self, CandidateInput, CandidateRankKey, QueryModel, is_stopword, is_stub_callable,
+    is_token_char, normalize_prose, split_lexical_tokens, strip_combining_marks,
 };
 
 fn query_tokens_with_fallback(q: &str, keep_colon: bool) -> (Vec<&str>, bool) {
@@ -474,6 +475,25 @@ fn relaxed_hit_is_confident(
         .is_some_and(|(_, ev)| ev.qualifies_relaxed(qmodel)))
 }
 
+/// Whether a symbol lives in test code: a test node, or a file under a test directory or named
+/// like a test module.
+fn is_test_path(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        matches!(stem, "test" | "tests" | "testing" | "conftest")
+            || stem.starts_with("test_")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests")
+    })
+}
+
+fn node_with_test(r: &rusqlite::Row, fold: bool) -> rusqlite::Result<(V, bool)> {
+    let v = node(r, fold)?;
+    let path = r.get_ref(9)?.as_str()?;
+    let test = r.get::<_, i64>(12)? != 0 || is_test_path(path);
+    Ok((v, test))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn header_candidates(
     db: &Connection,
@@ -487,20 +507,37 @@ fn header_candidates(
     terms: &str,
     q_flag: i64,
 ) -> Result<Vec<V>> {
+    let wants_test = qmodel.wants_test;
     let prose = q.contains(char::is_whitespace) && !q.contains("::");
-    let pool = if prose { relaxed_pool(limit) } else { limit };
-    let rows = db
+    let pool = if prose || !wants_test {
+        relaxed_pool(limit)
+    } else {
+        limit
+    };
+    let mut rows = db
         .prepare_cached(FIND_SQL)?
         .query_map(params![terms, kind, q, pool, q_flag], |r| {
-            node(r, detail == "fold")
+            let (v, test) = node_with_test(r, detail == "fold")?;
+            let id = r.get_ref(0)?.as_str()?;
+            let name = r.get_ref(13)?.as_str()?;
+            let tier: u8 = if id == q {
+                0
+            } else if name == q {
+                1
+            } else {
+                2
+            };
+            let penalize_test = tier > 0 && !wants_test && test;
+            Ok((tier, penalize_test, v))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !prose {
-        return Ok(rows);
+    if !wants_test {
+        rows.sort_by_key(|(tier, penalize_test, _)| (*tier, *penalize_test));
     }
     let mut out = Vec::with_capacity(limit as usize);
-    for row in rows {
-        if let Some(id) = row["symbol_id"].as_str()
+    for (_, _, row) in rows {
+        if prose
+            && let Some(id) = row["symbol_id"].as_str()
             && veto_opposite_polarity(db, root, src_cache, q, qmodel, id)?
         {
             continue;
@@ -529,6 +566,7 @@ fn find_candidates(
     initial: Option<Vec<V>>,
 ) -> Result<Vec<V>> {
     let q_flag: i64 = i64::from(quarantined);
+    let wants_test = qmodel.wants_test;
     let mut matches = match initial {
         Some(rows) => rows,
         None => header_candidates(
@@ -544,14 +582,21 @@ fn find_candidates(
                 .filter_map(|v| v["symbol_id"].as_str().map(str::to_owned))
                 .collect();
             let prose = q.contains(char::is_whitespace);
-            let pool = if prose { relaxed_pool(limit) } else { limit };
-            let body_matches = db
+            let pool = if prose || !wants_test {
+                relaxed_pool(limit)
+            } else {
+                limit
+            };
+            let mut body_matches = db
                 .prepare_cached(BODY_FTS_SQL)?
                 .query_map(params![body_terms, kind, pool, q_flag], |r| {
-                    node(r, detail == "fold")
+                    node_with_test(r, detail == "fold")
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for mut row in body_matches {
+            if !wants_test {
+                body_matches.sort_by_key(|(_, test)| *test);
+            }
+            for (mut row, _) in body_matches {
                 let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
                     continue;
                 };
@@ -585,35 +630,19 @@ fn find_candidates(
             let or_terms = fts_terms(&fallback_tokens, false, " OR ");
             let pool = relaxed_pool(limit);
             let mut seen = HashSet::new();
-            let header_matches = db
-                .prepare_cached(RELAXED_HEADER_SQL)?
-                .query_map(params![or_terms, kind, pool, q_flag], |r| {
-                    node(r, detail == "fold")
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for mut row in header_matches {
-                let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !seen.insert(id.clone())
-                    || !relaxed_hit_is_confident(db, root, src_cache, &id, qmodel)?
-                {
-                    continue;
-                }
-                row["match_kind"] = json!("relaxed");
-                matches.push(row);
-                if matches.len() >= limit as usize {
+            let mut confident: Vec<(bool, V)> = Vec::new();
+            let mut non_test_count = 0usize;
+            for sql in [RELAXED_HEADER_SQL, RELAXED_BODY_SQL] {
+                if non_test_count >= limit as usize {
                     break;
                 }
-            }
-            if matches.len() < limit as usize {
-                let body_matches = db
-                    .prepare_cached(RELAXED_BODY_SQL)?
+                let rows = db
+                    .prepare_cached(sql)?
                     .query_map(params![or_terms, kind, pool, q_flag], |r| {
-                        node(r, detail == "fold")
+                        node_with_test(r, detail == "fold")
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                for mut row in body_matches {
+                for (mut row, test) in rows {
                     let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
                         continue;
                     };
@@ -622,16 +651,303 @@ fn find_candidates(
                     {
                         continue;
                     }
+                    let penalize_test = !wants_test && test;
                     row["match_kind"] = json!("relaxed");
-                    matches.push(row);
-                    if matches.len() >= limit as usize {
+                    if !penalize_test {
+                        non_test_count += 1;
+                    }
+                    confident.push((penalize_test, row));
+                    if non_test_count >= limit as usize {
                         break;
                     }
                 }
             }
+            if !wants_test {
+                confident.sort_by_key(|(penalize_test, _)| *penalize_test);
+            }
+            matches.extend(confident.into_iter().take(limit as usize).map(|(_, v)| v));
         }
     }
     Ok(matches)
+}
+
+fn is_test_symbol(db: &Connection, id: &str) -> Result<bool> {
+    let row = db
+        .prepare_cached("SELECT is_test,file_path FROM nodes WHERE id=?1")?
+        .query_row([id], |r| {
+            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?))
+        })
+        .optional()?;
+    Ok(row.is_some_and(|(is_test, path)| is_test || is_test_path(&path)))
+}
+
+fn is_stub_symbol(db: &Connection, id: &str) -> Result<bool> {
+    let row = db
+        .prepare_cached(
+            "SELECT n.kind,n.file_path,coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?1",
+        )?
+        .query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    Ok(row.is_some_and(|(kind, path, body)| is_stub_callable(&kind, &path, &body)))
+}
+
+/// Re-rank a prose query's candidates using the shared tiered evidence model.
+///
+/// Scans healthy non-file symbols whose normalized name overlaps at least one query concept
+/// (plus existing FTS hits so they are compared together), evaluates each with
+/// `evidence::evaluate_candidate` using unflattened signatures when needed, discounts
+/// `ExecCode` evidence supplied solely by calling or referencing a stronger matching definition,
+/// enforces the shared code-backed qualification, polarity, and stub rules, and orders qualified
+/// symbols by `CandidateRankKey`. Every promoted hit stays graded `"relaxed"`.
+#[allow(clippy::too_many_arguments)]
+fn rank_by_evidence(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    qmodel: &QueryModel,
+    detail: &str,
+    kind: Option<&str>,
+    limit: u64,
+    matches: Vec<V>,
+) -> Result<Vec<V>> {
+    if qmodel.concepts.is_empty() {
+        return Ok(matches);
+    }
+    let has_and_hit = matches
+        .iter()
+        .any(|m| m.get("match_kind").is_none() || m["match_kind"] == "body");
+    let existing_ids: HashSet<String> = matches
+        .iter()
+        .filter_map(|m| m["symbol_id"].as_str().map(str::to_owned))
+        .collect();
+    let wants_test = qmodel.wants_test;
+    let mut has_non_test_match = false;
+    let mut has_non_stub_match = false;
+    for m in &matches {
+        let Some(id) = m["symbol_id"].as_str() else {
+            continue;
+        };
+        if !wants_test && !has_non_test_match && !is_test_symbol(db, id)? {
+            has_non_test_match = true;
+        }
+        if !has_non_stub_match && !is_stub_symbol(db, id)? {
+            has_non_stub_match = true;
+        }
+    }
+
+    let n = qmodel.concepts.len();
+    let qualifies = |ev: &evidence::CandidateEvidence| -> bool {
+        if ev.name_cov == 0 || ev.opposite_polarity || ev.missing_polarity_action {
+            return false;
+        }
+        if has_and_hit {
+            ev.code_cov == n
+        } else if matches.is_empty() {
+            ev.code_cov == n
+                || (ev.is_callable && ev.code_cov > 0 && ev.code_cov + ev.prefix_unmatched_cov == n)
+        } else {
+            ev.qualifies_relaxed(qmodel)
+        }
+    };
+
+    struct QualifiedCand {
+        id: String,
+        name: String,
+        kind: String,
+        path: String,
+        sig: String,
+        body: String,
+        penalize_test: bool,
+        is_existing: bool,
+        ev: evidence::CandidateEvidence,
+    }
+
+    struct StrongDef {
+        id: String,
+        name: String,
+        path: String,
+        ident_sig_cov: usize,
+        name_cov: usize,
+        penalize_test: bool,
+    }
+
+    let mut stmt = db.prepare_cached(
+        "SELECT n.id,n.name,n.kind,n.file_path,n.is_test,n.start_byte,n.end_byte,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.quarantined=0 AND n.kind!='file' AND (?1 IS NULL OR n.kind=?1)",
+    )?;
+    let mut rows = stmt.query(params![kind])?;
+    let mut qualified: Vec<QualifiedCand> = Vec::new();
+    let mut strong_defs: Vec<StrongDef> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id = r.get_ref(0)?.as_str()?;
+        let is_existing = existing_ids.contains(id);
+        let name = r.get_ref(1)?.as_str()?;
+        if !is_existing {
+            let norm_name = normalize_prose(name);
+            if !qmodel.name_might_match(&norm_name) {
+                continue;
+            }
+        }
+        let path = r.get_ref(3)?.as_str()?;
+        let test = r.get::<_, i64>(4)? != 0 || is_test_path(path);
+        let penalize_test = !wants_test && test;
+        if !is_existing && (has_and_hit || has_non_test_match) && penalize_test {
+            continue;
+        }
+        let sym_kind = r.get_ref(2)?.as_str()?;
+        let start_byte = r.get::<_, usize>(5)?;
+        let end_byte = r.get::<_, usize>(6)?;
+        let sig = r.get_ref(7)?.as_str()?;
+        let body = r.get_ref(8)?.as_str()?;
+        let sig_for_ev =
+            unflattened_signature(db, root, src_cache, path, (start_byte, end_byte), sig, body);
+        let cand = CandidateInput {
+            id,
+            name,
+            kind: sym_kind,
+            path,
+            sig: sig_for_ev.as_ref(),
+            body,
+        };
+        let ev = evidence::evaluate_candidate(qmodel, &cand);
+        if ev.opposite_polarity {
+            continue;
+        }
+        let passes = qualifies(&ev) && !(has_non_stub_match && ev.is_stub);
+        let is_strong_def = !ev.is_stub
+            && !ev.missing_polarity_action
+            && ev.name_cov > 0
+            && (passes || is_existing || ev.qualifies_relaxed(qmodel));
+        if is_strong_def {
+            strong_defs.push(StrongDef {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                path: path.to_owned(),
+                ident_sig_cov: ev.ident_sig_cov,
+                name_cov: ev.name_cov,
+                penalize_test,
+            });
+        }
+        if passes {
+            qualified.push(QualifiedCand {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                kind: sym_kind.to_owned(),
+                path: path.to_owned(),
+                sig: sig_for_ev.into_owned(),
+                body: body.to_owned(),
+                penalize_test,
+                is_existing,
+                ev,
+            });
+        }
+    }
+    if qualified.is_empty() {
+        return Ok(matches);
+    }
+
+    // Discount `ExecCode` evidence supplied solely by calling or referencing a stronger
+    // matching definition, so a caller does not displace the defining routine.
+    let mut scored: Vec<CandidateRankKey> = Vec::with_capacity(qualified.len());
+    for mut qcand in qualified {
+        if !qcand.body.is_empty() && !strong_defs.is_empty() {
+            let body_tokens = evidence::executable_body_tokens(&qcand.path, &qcand.body);
+            let mut calls_targets: Option<HashSet<String>> = None;
+            let mut excluded: HashSet<&str> = HashSet::new();
+            for def in &strong_defs {
+                if def.id == qcand.id || def.name == qcand.name {
+                    continue;
+                }
+                if def.penalize_test && !qcand.penalize_test {
+                    continue;
+                }
+                if (def.ident_sig_cov, def.name_cov) <= (qcand.ev.ident_sig_cov, qcand.ev.name_cov)
+                    || def.name_cov < qcand.ev.name_cov
+                {
+                    continue;
+                }
+                if !body_tokens.contains(def.name.as_str()) {
+                    continue;
+                }
+                let linked = if def.path == qcand.path || def.name_cov >= 2 {
+                    true
+                } else {
+                    let targets = match calls_targets.as_ref() {
+                        Some(t) => t,
+                        None => {
+                            let set = db
+                                .prepare_cached(
+                                    "SELECT dst_id FROM edges WHERE src_id=?1 AND kind='CALLS'",
+                                )?
+                                .query_map([&qcand.id], |r| r.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<HashSet<_>>>()?;
+                            calls_targets.insert(set)
+                        }
+                    };
+                    targets.contains(def.id.as_str())
+                };
+                if linked {
+                    excluded.insert(def.name.as_str());
+                }
+            }
+            if !excluded.is_empty() {
+                let cand_input = CandidateInput {
+                    id: &qcand.id,
+                    name: &qcand.name,
+                    kind: &qcand.kind,
+                    path: &qcand.path,
+                    sig: &qcand.sig,
+                    body: &qcand.body,
+                };
+                qcand.ev =
+                    evidence::evaluate_candidate_excluding_callees(qmodel, &cand_input, &excluded);
+                if !qualifies(&qcand.ev) {
+                    continue;
+                }
+            }
+        }
+        scored.push(
+            qcand
+                .ev
+                .rank_key(qcand.penalize_test, !qcand.is_existing, qcand.id),
+        );
+    }
+    if scored.is_empty() {
+        return Ok(matches);
+    }
+    scored.sort();
+    let mut out = Vec::with_capacity(limit as usize);
+    let mut seen = HashSet::new();
+    for key in scored.into_iter().take(limit as usize) {
+        let Some(mut row) = db
+            .prepare_cached(NODE_BY_ID_SQL)?
+            .query_row([&key.id], |r| node(r, detail == "fold"))
+            .optional()?
+        else {
+            continue;
+        };
+        row["match_kind"] = json!("relaxed");
+        seen.insert(key.id);
+        out.push(row);
+    }
+    for row in matches {
+        if out.len() >= limit as usize {
+            break;
+        }
+        if row["symbol_id"]
+            .as_str()
+            .is_some_and(|id| seen.contains(id))
+        {
+            continue;
+        }
+        out.push(row);
+    }
+    Ok(out)
 }
 
 fn hydrate_full_matches(db: &Connection, root: &Path, matches: &mut [V]) -> Result<()> {
@@ -724,7 +1040,7 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
             return emit_find_reply(db, root, detail, exact_quarantined, Some(q), true);
         }
     }
-    let matches = find_candidates(
+    let mut matches = find_candidates(
         db,
         root,
         &mut src_cache,
@@ -738,6 +1054,21 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         false,
         Some(healthy_header),
     )?;
+    let exact_full_id = matches
+        .iter()
+        .any(|m| m.get("match_kind").is_none() && m["symbol_id"].as_str() == Some(q));
+    if q.contains(char::is_whitespace) && !exact_full_id && !q.contains("::") {
+        matches = rank_by_evidence(
+            db,
+            root,
+            &mut src_cache,
+            &qmodel,
+            detail,
+            kind,
+            limit,
+            matches,
+        )?;
+    }
     if matches.is_empty() {
         let quarantined_matches = find_candidates(
             db,
