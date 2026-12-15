@@ -137,6 +137,8 @@ struct Touched {
     transfer: Option<Transfer>,
     pre: Option<String>,
     post: Option<String>,
+    /// The added and context lines of each hunk, with their line numbers in the new image.
+    hunks: Vec<Vec<(usize, String)>>,
 }
 
 fn check_inner(
@@ -167,6 +169,32 @@ fn check_inner(
         sink.push(Finding::abstain("", a.line(), a.rule(), a.message()));
     }
 
+    // Collect code directories touched by the diff so a non-code file added beside new code in
+    // the same diff is also recognised as sitting inside a crate `src` tree or Python package.
+    let mut diff_rs_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut diff_py_dirs: BTreeSet<String> = BTreeSet::new();
+    for f in &parsed.files {
+        for n in f.all_names() {
+            if !is_safe_rel(n) {
+                continue;
+            }
+            match lang_of(n) {
+                Some(Lang::Rust) => {
+                    let comps: Vec<&str> = n.split('/').collect();
+                    for i in 1..comps.len() {
+                        diff_rs_dirs.insert(comps[..i].join("/"));
+                    }
+                }
+                Some(Lang::Python) => {
+                    if let Some((dir, _)) = n.rsplit_once('/') {
+                        diff_py_dirs.insert(dir.to_owned());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     let mut sections: Vec<&FileDiff> = Vec::new();
     let mut non_code = 0usize;
     let mut any_code = false;
@@ -192,18 +220,33 @@ fn check_inner(
             ));
             continue;
         }
-        // D3: a build script, or a Cargo.toml change to target paths, compiles code from
-        // places this check does not read.
+        // D6: a change to a build or startup configuration file (any name of the section) can
+        // change what is compiled or imported, from files this check does not read.
         if let Some(line) = build_config_change(f) {
             sink.push(Finding::abstain(
                 label,
                 line,
                 "code_include",
-                "a build script or a Cargo.toml target path changes, so code may be compiled from files this check does not read; not judged",
+                "a build or startup configuration file changes, so code may be compiled or imported from files this check does not read; not judged",
             ));
             continue;
         }
         if !is_code {
+            // Scry round-4 shape 3: a non-code file inside a crate `src` tree or a Python
+            // package can be read via `include!`/`include_str!`, build-time codegen, or
+            // `pkgutil`/package data loading along a route this check does not trace.
+            if names
+                .iter()
+                .any(|n| is_in_code_tree(n, root, &diff_rs_dirs, &diff_py_dirs))
+            {
+                sink.push(Finding::abstain(
+                    label,
+                    first_changed_line(f),
+                    "code_reach_unproven",
+                    "a non-code file inside a crate src tree or Python package changes, and may be read by include, codegen or package data loading this check does not trace; not judged",
+                ));
+                continue;
+            }
             non_code += 1;
             continue;
         }
@@ -286,6 +329,9 @@ fn check_inner(
     let mut identity_unproven = false;
     for f in sections {
         let label = f.path();
+        // A new file's lines sit where the hunk says; a changed file's only when its blob id
+        // proves the checkout's copy is the one the diff was made from.
+        let mut position_proven = f.old_path.is_none();
         let pre = match f.old_path.as_deref() {
             // A new file must not already exist: `git apply` refuses that, and the parent
             // side would otherwise lose the file it replaces.
@@ -315,7 +361,7 @@ fn check_inner(
                             ));
                             continue;
                         }
-                        Some(_) => {}
+                        Some(_) => position_proven = true,
                         None => identity_unproven = true,
                     }
                     match String::from_utf8(bytes) {
@@ -406,12 +452,41 @@ fn check_inner(
             sink.push(Finding::abstain(label, line, rule, python_message(rule)));
             continue;
         }
+        // D7: where a hunk lands is not proven, a cookie on any of its lines could be on line
+        // 1 or 2 of the file the applier writes.
+        if !position_proven
+            && f.all_names()
+                .iter()
+                .any(|n| lang_of(n) == Some(Lang::Python))
+            && let Some(l) = f.hunks.iter().flat_map(|h| h.lines.iter()).find(|l| {
+                source::cookie_in_line(&l.text).is_some_and(|c| source::cookie_is_foreign(&c))
+            })
+        {
+            sink.push(Finding::abstain(
+                label,
+                l.new_no.max(l.old_no),
+                "python_source_encoding",
+                "a hunk whose position is not proven carries a coding cookie Python could read as the file's encoding; not judged",
+            ));
+            continue;
+        }
         touched.push(Touched {
             old_path: f.old_path.clone(),
             new_path: f.new_path.clone(),
             transfer: f.transfer,
             pre,
             post,
+            hunks: f
+                .hunks
+                .iter()
+                .map(|h| {
+                    h.lines
+                        .iter()
+                        .filter(|l| l.kind != diff::LineKind::Removed)
+                        .map(|l| (l.new_no, l.text.clone()))
+                        .collect()
+                })
+                .collect(),
         });
     }
     if identity_unproven {
@@ -609,6 +684,81 @@ fn check_inner(
     };
     let parent_rust = rust_facts(&parent_texts);
     let child_rust = rust_facts(&child_texts);
+
+    // D7: the lexical net. On every added or context line of a Rust hunk, the identifier
+    // `include`, `include_str` or `include_bytes`, a `path =` inside an attribute, or a call of
+    // a `macro_rules!` macro whose body holds one, is unknown `code_include` unless the parsed
+    // walk sees the same include at that line with a target that is a Rust file indexed here.
+    // The net reads the child image and each hunk on its own, so a hunk placed elsewhere by
+    // the applier is still read.
+    let include_macros: BTreeSet<String> = child_texts
+        .iter()
+        .filter(|(p, _)| lang_of(p) == Some(Lang::Rust))
+        .flat_map(|(_, t)| source::rust_net(t).include_macros)
+        .collect();
+    for t in &touched {
+        let Some(p) = t.new_path.as_deref() else {
+            continue;
+        };
+        if lang_of(p) != Some(Lang::Rust) {
+            continue;
+        }
+        let confirmed = |h: &source::NetHit, anchor: usize| -> bool {
+            let Some(target) = h.target.as_deref() else {
+                return false;
+            };
+            let indexed = resolve_include(p, target)
+                .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
+            indexed
+                && child_rust.get(p).is_some_and(|f| {
+                    f.includes.iter().any(|i| {
+                        i.kind == h.kind && i.line == anchor && i.target.as_deref() == Some(target)
+                    })
+                })
+        };
+        let on_hunk: BTreeSet<usize> = t.hunks.iter().flatten().map(|(n, _)| *n).collect();
+        let mut lines: BTreeSet<usize> = BTreeSet::new();
+        if let Some(text) = child_texts.get(p) {
+            let net = source::rust_net(text);
+            for h in &net.hits {
+                if [h.anchor, h.line, h.last_line]
+                    .iter()
+                    .any(|l| on_hunk.contains(l))
+                    && !confirmed(h, h.anchor)
+                {
+                    lines.insert(h.line);
+                }
+            }
+            for (name, l) in &net.invocations {
+                if on_hunk.contains(l) && include_macros.contains(name) {
+                    lines.insert(*l);
+                }
+            }
+        }
+        for hunk in &t.hunks {
+            let text: String = hunk.iter().map(|(_, x)| format!("{x}\n")).collect();
+            let at = |k: usize| hunk.get(k.wrapping_sub(1)).map_or(0, |(n, _)| *n);
+            let net = source::rust_net(&text);
+            for h in &net.hits {
+                if !confirmed(h, at(h.anchor)) {
+                    lines.insert(at(h.line));
+                }
+            }
+            for (name, l) in &net.invocations {
+                if include_macros.contains(name) || net.include_macros.contains(name) {
+                    lines.insert(at(*l));
+                }
+            }
+        }
+        for l in lines {
+            sink.push(Finding::abstain(
+                p,
+                l,
+                "code_include",
+                "a hunk line names include!, include_str!, include_bytes!, a #[path] attribute or a macro that holds one, and its target is not a Rust file this check indexes; not judged",
+            ));
+        }
+    }
     drop(parent_texts);
     drop(child_texts);
 
@@ -1075,47 +1225,117 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
     Ok(facts)
 }
 
-/// D3: a build script anywhere, or a Cargo.toml change that names target paths (`path =`,
-/// `build =`, `[[bin]]`, `[lib]`, `members`). Returns the line to report.
-fn build_config_change(f: &FileDiff) -> Option<usize> {
-    let names = f.all_names();
-    let base = |n: &str| n.rsplit('/').next().unwrap_or(n).to_owned();
-    let changed = || {
-        f.hunks
-            .iter()
-            .flat_map(|h| h.lines.iter())
-            .filter(|l| l.kind != diff::LineKind::Context)
-    };
-    if names.iter().any(|n| base(n) == "build.rs") {
-        return Some(changed().next().map_or(0, |l| l.new_no.max(l.old_no)));
-    }
-    if names.iter().any(|n| base(n) == "Cargo.toml") {
-        if f.binary || f.transfer.is_some() {
-            return Some(0);
-        }
-        return changed()
-            .find(|l| cargo_line_names_targets(&l.text))
-            .map(|l| l.new_no.max(l.old_no));
-    }
-    None
+fn first_changed_line(f: &FileDiff) -> usize {
+    f.hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .find(|l| l.kind != diff::LineKind::Context)
+        .map_or(0, |l| l.new_no.max(l.old_no))
 }
 
-fn cargo_line_names_targets(text: &str) -> bool {
-    let t: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
-        .collect();
-    if t.contains("[[bin]]") || t.contains("[lib]") || t.contains("members") {
-        return true;
+/// D6: build and startup configuration. Any change to one of these files, under any name of
+/// the section (either side of a rename), can change what is compiled or imported; which keys
+/// changed is not parsed. Returns the line to report.
+fn build_config_change(f: &FileDiff) -> Option<usize> {
+    if !f.all_names().iter().any(|n| is_build_config(n)) {
+        return None;
     }
-    ["path=", "build="].iter().any(|key| {
-        t.match_indices(key).any(|(i, _)| {
-            t[..i]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        })
-    })
+    Some(first_changed_line(f))
+}
+
+/// True when a confined relative path sits inside a Rust crate `src` tree or a Python package
+/// (including PEP 420 namespace packages), judged without following symlinks out of `root`.
+fn is_in_code_tree(
+    path: &str,
+    root: &Path,
+    diff_rs_dirs: &BTreeSet<String>,
+    diff_py_dirs: &BTreeSet<String>,
+) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    if comps.len() < 2 {
+        return false;
+    }
+    let dirs = &comps[..comps.len() - 1];
+    for i in 0..dirs.len() {
+        let prefix = dirs[..=i].join("/");
+        if dirs[i] == "src" {
+            let cargo = if i == 0 {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{}/Cargo.toml", dirs[..i].join("/"))
+            };
+            if has_confined_file(root, &cargo)
+                || diff_rs_dirs.contains(&prefix)
+                || dir_has_ext_or_symlink(root, &prefix, "rs")
+            {
+                return true;
+            }
+        }
+        if has_confined_file(root, &format!("{prefix}/__init__.py"))
+            || diff_py_dirs.contains(&prefix)
+            || dir_has_ext_or_symlink(root, &prefix, "py")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_confined_file(root: &Path, rel: &str) -> bool {
+    is_safe_rel(rel) && crate::query::open_confined_regular_file(root, rel).is_ok()
+}
+
+/// True when `rel_dir` under `root` directly holds a file with extension `ext`, or when any
+/// component of `rel_dir` is a symlink or unreadable directory (fail closed, never follow).
+fn dir_has_ext_or_symlink(root: &Path, rel_dir: &str, ext: &str) -> bool {
+    if !is_safe_rel(rel_dir) {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel_dir.split('/') {
+        cur.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&cur) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|e| e == std::ffi::OsStr::new(ext))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Cargo.toml`, `build.rs`, `.cargo/config[.toml]`, `rust-toolchain*`, `pyproject.toml`,
+/// `setup.py`, `setup.cfg`, any `*.pth`, and `sitecustomize` / `usercustomize` modules.
+fn is_build_config(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let base = parts.next().unwrap_or(path);
+    let parent = parts.next();
+    let stem = base.split('.').next().unwrap_or(base);
+    matches!(
+        base,
+        "Cargo.toml" | "build.rs" | "pyproject.toml" | "setup.py" | "setup.cfg"
+    ) || base.starts_with("rust-toolchain")
+        || base.ends_with(".pth")
+        || matches!(stem, "sitecustomize" | "usercustomize")
+        || (parent == Some(".cargo") && matches!(base, "config" | "config.toml"))
 }
 
 /// Resolve an include target relative to the including file's directory. `None` when it is

@@ -52,6 +52,22 @@ fn rules(r: &CheckReport) -> Vec<String> {
         .collect()
 }
 
+/// The `root_identity_unproven` advisory fired, and only as an advisory.
+fn assert_unproven(r: &CheckReport) {
+    let f: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.rule == "root_identity_unproven")
+        .collect();
+    assert_eq!(f.len(), 1, "{:?}", r.findings);
+    assert_eq!(
+        f[0].kind,
+        contract::FindingKind::Advisory,
+        "{:?}",
+        r.findings
+    );
+}
+
 fn has(r: &CheckReport, rule: &str) -> bool {
     r.findings.iter().any(|f| f.rule == rule)
 }
@@ -1355,6 +1371,29 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
         // sink itself is the taint hit.
         let r = fx.run(CheckerKind::Taint, &diff);
         assert_eq!(rules(&r), ["test_path_hit"], "{dir}: {:?}", r.findings);
+        // `rules` drops the advisory: prove it fired (no `index` line in this diff).
+        assert_unproven(&r);
+        // Round 2: with a production caller, `flow` is never clear either.
+        let with_caller = format!(
+            "{}{}",
+            add(&format!("{dir}/support.rs"), ru),
+            edit(
+                "src/lib.rs",
+                B_LIB,
+                &format!(
+                    "{B_LIB}#[path = \"../{dir}/support.rs\"]\npub mod support;\n\npub fn go() {{\n    support::dump(std::path::Path::new(\"p\"));\n}}\n"
+                )
+            )
+        );
+        let [taint, flow] = fx.both(&with_caller);
+        assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+        assert!(not_clear(&flow), "{dir}: {:?}", flow.findings);
+        assert!(
+            has(&flow, "test_path_hit") || has(&flow, "new_tainted_flow"),
+            "{dir}: {:?}",
+            flow.findings
+        );
+        assert_unproven(&flow);
     }
     // `include_tests`.
     let fx = bob_fixture();
@@ -1369,6 +1408,22 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
     );
     let r = fx.run(CheckerKind::Taint, &diff);
     assert_eq!(rules(&r), ["test_path_hit"], "{:?}", r.findings);
+    assert_unproven(&r);
+    let with_caller = format!(
+        "{}{}",
+        add("tests/support.rs", ru),
+        edit(
+            "src/util.rs",
+            B_UTIL,
+            &format!(
+                "include!(\"../tests/support.rs\");\n\npub fn go() {{\n    dump(std::path::Path::new(\"p\"));\n}}\n{B_UTIL}"
+            )
+        )
+    );
+    // Flow is not asserted here: the index does not merge an `include!`d file into its
+    // includer, so `go -> dump` does not resolve (the deferred resolver class, with L5).
+    let taint = fx.run(CheckerKind::Taint, &with_caller);
+    assert!(has(&taint, "test_path_hit"), "{:?}", taint.findings);
     // `py_tests_import`.
     let fx = bob_fixture();
     let diff = format!(
@@ -1499,14 +1554,16 @@ fn b_d3_build_configuration_changes_are_unknown() {
         ),
     );
     assert!(has(&r, "code_include"), "{:?}", r.findings);
-    // A version bump is not a target change.
+    // D6: no key is parsed, so a version bump is unknown too.
     let diff = format!(
         "{}{}",
         edit("Cargo.toml", toml, &toml.replace("0.1.0", "0.2.0")),
         edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
     );
-    let r = fx.run(CheckerKind::Taint, &diff);
-    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
 }
 
 /// H5 / D4: a Python coding cookie other than utf-8, utf8, ascii, latin-1 or iso-8859-1 is
@@ -1582,9 +1639,10 @@ fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
         "pkg/sinks.py",
         "def pydump(fh, d):\n    return fh.write(d)\n\n\ndef broken(:\n    pass\n",
     );
-    let r = fx.run(CheckerKind::Flow, &flow_ctl_py);
-    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-    assert!(has(&r, "neighbour_not_indexed"));
+    for r in fx.both(&flow_ctl_py) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "neighbour_not_indexed"), "{:?}", r.findings);
+    }
     // Rust: a broken `src/sinks.rs`.
     let fx = bob_fixture();
     fx.write(
@@ -1598,9 +1656,10 @@ fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
             "use crate::sinks::dump;\n\n{B_API_RS}\npub fn go() {{\n    dump(std::path::Path::new(\"p\"));\n}}\n"
         ),
     );
-    let r = fx.run(CheckerKind::Flow, &flow_ctl_rs);
-    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-    assert!(has(&r, "neighbour_not_indexed"));
+    for r in fx.both(&flow_ctl_rs) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "neighbour_not_indexed"), "{:?}", r.findings);
+    }
     // Root B: the callee's file is a symlink the walk does not follow.
     #[cfg(unix)]
     {
@@ -1611,9 +1670,18 @@ fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
         )
         .unwrap();
         std::os::unix::fs::symlink("sinks_real.txt", fx.root.path().join("pkg/sinks.py")).unwrap();
-        let r = fx.run(CheckerKind::Flow, &flow_ctl_py);
-        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-        assert!(has(&r, "source_files_skipped"));
+        let [taint, flow] = fx.both(&flow_ctl_py);
+        assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
+        assert!(has(&flow, "source_files_skipped"));
+        // Taint judges only the touched file's own edges, so a skipped neighbour is an
+        // advisory there (the accepted split), but it must still be reported.
+        let skipped: Vec<_> = taint
+            .findings
+            .iter()
+            .filter(|f| f.rule == "source_files_skipped")
+            .collect();
+        assert_eq!(skipped.len(), 1, "{:?}", taint.findings);
+        assert_eq!(skipped[0].kind, contract::FindingKind::Advisory);
     }
 }
 
@@ -1790,4 +1858,546 @@ fn b_d5_mbox_mime_headers_are_restricted() {
     let ok = "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n";
     let r = fx.run(CheckerKind::Taint, &msg(ok));
     assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+}
+
+// ------------------------------------------------------------------------------------------
+// Stage 4 round 2 (Bob at 35a7a05) and decisions D6 / D7. Every test here fails at 35a7a05.
+// ------------------------------------------------------------------------------------------
+
+const SINK_RS: &str =
+    "pub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\n";
+
+/// A hunk of `src/util.rs` that adds `added` before the first three lines of `B_UTIL`.
+fn util_prefix(added: &[&str]) -> String {
+    let mut d = format!(
+        "diff --git a/src/util.rs b/src/util.rs\n--- a/src/util.rs\n+++ b/src/util.rs\n@@ -1,3 +1,{} @@\n",
+        3 + added.len()
+    );
+    for a in added {
+        d.push_str(&format!("+{a}\n"));
+    }
+    d.push_str(" pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n     if x < lo {\n         lo\n");
+    d
+}
+
+/// A hunk that appends `line` to `old`, with the last three lines as context.
+fn append(path: &str, old: &str, line: &str) -> String {
+    let o: Vec<&str> = old.lines().collect();
+    let n = o.len();
+    let mut d = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{},3 +{},4 @@\n",
+        n - 2,
+        n - 2
+    );
+    for l in &o[n - 3..] {
+        d.push_str(&format!(" {l}\n"));
+    }
+    d.push_str(&format!("+{line}\n"));
+    d
+}
+
+/// The same diff with an `index` line whose old id is the checkout's blob, so the position of
+/// every hunk is proven.
+fn with_index(diff: &str, path: &str, old: &str) -> String {
+    let mut data = format!("blob {}\0", old.len()).into_bytes();
+    data.extend_from_slice(old.as_bytes());
+    let id = hex(&sha1(&data));
+    diff.replacen(
+        &format!("diff --git a/{path} b/{path}\n--- a/"),
+        &format!(
+            "diff --git a/{path} b/{path}\nindex {}..1111111 100644\n--- a/",
+            &id[..7]
+        ),
+        1,
+    )
+}
+
+/// N1 A / D7: `include!` inside a `macro_rules!` body. rustc reads `notes.md` as Rust; the
+/// parsed walk does not look inside token trees, so the lexical net must.
+#[test]
+fn b_r2_n1_a_include_in_macro_rules_is_unknown() {
+    let fx = bob_fixture();
+    let a = format!(
+        "{}{}",
+        add("src/notes.md", SINK_RS),
+        util_prefix(&[
+            "macro_rules! pull { ($p:literal) => { include!($p); }; }",
+            "pull!(\"notes.md\");",
+        ])
+    );
+    for diff in [a.clone(), with_index(&a, "src/util.rs", B_UTIL)] {
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+            assert!(has(&r, "code_include"), "{:?}", r.findings);
+        }
+    }
+    // The macro is already in the parent; only the call is new, on a line far from it.
+    let fx = bob_fixture();
+    let util = format!("macro_rules! pull {{ ($p:literal) => {{ include!($p); }}; }}\n\n{B_UTIL}");
+    fx.write("src/util.rs", &util);
+    let diff = format!(
+        "{}{}",
+        add("src/notes.md", SINK_RS),
+        append("src/util.rs", &util, "pull!(\"notes.md\");")
+    );
+    for r in fx.both(&diff) {
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    // The macro in another file (a neighbour) works the same way.
+    let fx = bob_fixture();
+    let lib = format!(
+        "#[macro_use]\nmod defs {{\n    macro_rules! pull {{ ($p:literal) => {{ include!($p); }}; }}\n}}\n{B_LIB}"
+    );
+    fx.write("src/lib.rs", &lib);
+    let diff = format!(
+        "{}{}",
+        add("src/notes.md", SINK_RS),
+        append("src/util.rs", B_UTIL, "pull!(\"notes.md\");")
+    );
+    let r = fx.run(CheckerKind::Taint, &diff);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    // Lines read across: an attribute or call split over lines, `cfg_attr`, a raw identifier.
+    for added in [
+        &[
+            "#[cfg_attr(",
+            "    unix,",
+            "    path = \"notes.txt\"",
+            ")]",
+            "pub mod notes;",
+        ][..],
+        &["std::include", "    !(\"notes.md\");"][..],
+        &["const N: &[u8] = r#include_bytes!(\"notes.md\");"][..],
+    ] {
+        let fx = bob_fixture();
+        let diff = format!("{}{}", add("src/notes.md", SINK_RS), util_prefix(added));
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert!(has(&r, "code_include"), "{added:?}: {:?}", r.findings);
+    }
+}
+
+/// N1 B / D7: `#[path]` inside a `macro_rules!` body.
+#[test]
+fn b_r2_n1_b_path_attr_in_macro_rules_is_unknown() {
+    let fx = bob_fixture();
+    let b = format!(
+        "{}{}",
+        add("src/notes.txt", SINK_RS),
+        util_prefix(&[
+            "macro_rules! p { () => { #[path = \"notes.txt\"] pub mod notes; }; }",
+            "p!();",
+            "pub use notes::dump;",
+        ])
+    );
+    for diff in [b.clone(), with_index(&b, "src/util.rs", B_UTIL)] {
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+            assert!(has(&r, "code_include"), "{:?}", r.findings);
+        }
+    }
+}
+
+/// D7: the net covers context lines too, and its one exemption is a target the parsed walk
+/// also sees, resolved to a Rust file this check indexes. Comments and strings are not read.
+#[test]
+fn b_r2_d7_net_exemption_and_context_lines() {
+    // An unchanged `include_str!` of data on a context line is unknown.
+    let fx = bob_fixture();
+    let util = format!("pub const D: &str = include_str!(\"d.txt\");\n{B_UTIL}");
+    fx.write("src/util.rs", &util);
+    fx.write("src/d.txt", "data\n");
+    let diff = "diff --git a/src/util.rs b/src/util.rs\n--- a/src/util.rs\n+++ b/src/util.rs\n@@ -1,3 +1,3 @@\n pub const D: &str = include_str!(\"d.txt\");\n-pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { // c\n     if x < lo {\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    // Exempt: `#[path]` and `include!` of an indexed Rust file, seen by the parsed walk.
+    let fx = bob_fixture();
+    for tail in [
+        "#[path = \"proc.rs\"]\npub mod proc2;\n",
+        "pub mod api;\ninclude!(\"api.rs\");\n",
+    ] {
+        let r = fx.run(
+            CheckerKind::Taint,
+            &edit("src/lib.rs", B_LIB, &format!("{B_LIB}{tail}")),
+        );
+        assert!(!has(&r, "code_include"), "{tail}: {:?}", r.findings);
+    }
+    // Not exempt when the parsed walk cannot place the target, even if it names an indexed
+    // file: `cfg_attr`, or a module inside an inline module (resolved under its directory).
+    for tail in [
+        "#[cfg_attr(unix, path = \"proc.rs\")]\nmod p2;\n",
+        "mod inner {\n    #[path = \"proc.rs\"]\n    mod p2;\n}\n",
+    ] {
+        let r = fx.run(
+            CheckerKind::Taint,
+            &edit("src/lib.rs", B_LIB, &format!("{B_LIB}{tail}")),
+        );
+        assert!(has(&r, "code_include"), "{tail}: {:?}", r.findings);
+    }
+    // The image is read across a hunk's edge: an attribute opened above the hunk, inside a
+    // `macro_rules!` body the parsed walk does not read.
+    let fx = bob_fixture();
+    let lib_old = format!(
+        "{B_LIB}macro_rules! m {{ () => {{\n    #[cfg_attr(\n        unix,\n        doc = \"d\",\n        doc = \"e\"\n    )] pub mod notes;\n}}; }}\nm!();\n"
+    );
+    fx.write("src/lib.rs", &lib_old);
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -8,3 +8,3 @@\n-        doc = \"e\"\n+        path = \"notes.txt\"\n     )] pub mod notes;\n }; }\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    // Each hunk is also read on its own: an image that makes the hunk a comment (a checkout
+    // that is not proven to be the parent) does not hide it.
+    let fx = bob_fixture();
+    let util = format!("/*\n{B_UTIL}*/\n");
+    fx.write("src/util.rs", &util);
+    let diff = "diff --git a/src/util.rs b/src/util.rs\n--- a/src/util.rs\n+++ b/src/util.rs\n@@ -2,3 +2,4 @@\n+include!(\"notes.md\");\n pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n     if x < lo {\n         lo\n";
+    let r = fx.run(
+        CheckerKind::Taint,
+        &format!("{}{diff}", add("src/notes.md", SINK_RS)),
+    );
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    let fx = bob_fixture();
+    for added in [
+        &["// include!(\"notes.md\") and #[path = \"x.txt\"] in a comment"][..],
+        &["const S: &str = \"include!(\\\"notes.md\\\")\";"][..],
+    ] {
+        let r = fx.run(CheckerKind::Taint, &util_prefix(added));
+        assert!(!has(&r, "code_include"), "{added:?}: {:?}", r.findings);
+    }
+}
+
+/// N2 D / D6: a workspace `members` entry on its own line pulls a crate into the build.
+#[test]
+fn b_r2_n2_d_workspace_member_line_is_unknown() {
+    let fx = bob_fixture();
+    let toml = "[workspace]\nresolver = \"2\"\nmembers = [\n\"ok\",\n]\n";
+    fx.write("Cargo.toml", toml);
+    fx.write("hidden/src/lib.rs", SINK_RS);
+    let d = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -2,4 +2,5 @@\n resolver = \"2\"\n members = [\n \"ok\",\n+\"hidden\",\n ]\ndiff --git a/src/proc.rs b/src/proc.rs\n--- a/src/proc.rs\n+++ b/src/proc.rs\n@@ -2,7 +2,7 @@ pub fn run(n: u32) -> u32 {\n     let a = n + 1;\n     let b = a * 2;\n     let c = b - 3;\n-    let d = c + 4;\n+    let d = c + 5;\n     let e = d * 5;\n     e\n }\n";
+    for r in fx.both(d) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+}
+
+/// N2 E / D6: a deleted `exclude` entry does the same.
+#[test]
+fn b_r2_n2_e_deleted_exclude_line_is_unknown() {
+    let fx = Fx::new();
+    let toml = "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\n\"crates/hidden\",\n]\n";
+    fx.write("Cargo.toml", toml);
+    fx.write("crates/ok/src/lib.rs", "pub fn ok() -> u32 { 1 }\n");
+    fx.write("crates/hidden/src/lib.rs", SINK_RS);
+    let e = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -2,5 +2,4 @@\n resolver = \"2\"\n members = [\"crates/*\"]\n exclude = [\n-\"crates/hidden\",\n ]\ndiff --git a/crates/ok/src/lib.rs b/crates/ok/src/lib.rs\n--- a/crates/ok/src/lib.rs\n+++ b/crates/ok/src/lib.rs\n@@ -1 +1 @@\n-pub fn ok() -> u32 { 1 }\n+pub fn ok() -> u32 { 2 }\n";
+    for r in fx.both(e) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+}
+
+/// D6: every listed build or startup file, under either name of a rename, is unknown.
+#[test]
+fn b_r2_d6_build_and_startup_files_are_unknown() {
+    for name in [
+        "Cargo.toml",
+        "crates/x/Cargo.toml",
+        "build.rs",
+        ".cargo/config",
+        ".cargo/config.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "site-packages/evil.pth",
+        "sitecustomize.py",
+        "lib/usercustomize.py",
+    ] {
+        let fx = bob_fixture();
+        fx.write(name, "x = 1\n");
+        let diff = format!(
+            "{}{}",
+            edit(name, "x = 1\n", "x = 2\n"),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{name}: {:?}", r.findings);
+            assert!(has(&r, "code_include"), "{name}: {:?}", r.findings);
+        }
+        // A pure rename into or out of the name.
+        for (from, to) in [(name, "docs/moved.txt"), ("docs/moved.txt", name)] {
+            let fx = bob_fixture();
+            fx.write(from, "x = 1\n");
+            let diff = format!(
+                "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n{}",
+                edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+            );
+            let r = fx.run(CheckerKind::Taint, &diff);
+            assert!(has(&r, "code_include"), "{from} -> {to}: {:?}", r.findings);
+        }
+    }
+    // Names that only look alike are not build configuration.
+    for name in ["docs/Cargo.toml.md", "src/config.toml", "setup.pyi.txt"] {
+        let fx = bob_fixture();
+        fx.write(name, "x = 1\n");
+        let diff = format!(
+            "{}{}",
+            edit(name, "x = 1\n", "x = 2\n"),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+        );
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert!(!has(&r, "code_include"), "{name}: {:?}", r.findings);
+    }
+}
+
+/// D7 Python: when a hunk's position is not proven (no `index` line), a foreign coding cookie
+/// on any of its lines could land on line 1 or 2, so it is unknown. With the position proven,
+/// only lines 1 and 2 of the image count.
+#[test]
+fn b_r2_d7_python_cookie_anywhere_in_an_unproven_hunk() {
+    let fx = bob_fixture();
+    let old = "def handle(x):\n    return x\n\n\nX = 1\n";
+    fx.write("pkg/api.py", old);
+    let new = "def handle(x):\n    return x\n\n\n# -*- coding: utf-7 -*-\nX = 1\n";
+    let diff = edit("pkg/api.py", old, new);
+    for r in fx.both(&diff) {
+        assert_eq!(rules(&r), ["python_source_encoding"], "{:?}", r.findings);
+    }
+    // On a context line as well.
+    let fx = bob_fixture();
+    fx.write("pkg/api.py", new);
+    let ctx = "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n@@ -5,2 +5,2 @@\n # -*- coding: utf-7 -*-\n-X = 1\n+X = 2\n";
+    let r = fx.run(CheckerKind::Taint, ctx);
+    assert_eq!(rules(&r), ["python_source_encoding"], "{:?}", r.findings);
+    // Proven position: line 5 is not a cookie line, and utf-8 is never foreign.
+    let fx = bob_fixture();
+    fx.write("pkg/api.py", old);
+    let r = fx.run(CheckerKind::Taint, &with_index(&diff, "pkg/api.py", old));
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    let utf8 = edit("pkg/api.py", old, &new.replace("utf-7", "utf-8"));
+    let r = fx.run(CheckerKind::Taint, &utf8);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+}
+
+// ------------------------------------------------------------------------------------------
+// Scry PR 7 round-4 shapes folded into round 2.
+// ------------------------------------------------------------------------------------------
+
+/// Shape 1: Python f-string and t-string replacement fields (`{...}`) are indexed as code for
+/// both `taint` and `flow` (and non-ASCII inside t-string expressions is `python_non_ascii_code`).
+#[test]
+fn b_r2_s4_1_python_f_and_t_strings_are_indexed_as_code() {
+    let fx = bob_fixture();
+    for expr in [
+        "f\"{fh.write(d)}\"",
+        "F\"{fh.write(d)}\"",
+        "rf\"{fh.write(d)}\"",
+        "t\"{fh.write(d)}\"",
+        "T\"{fh.write(d)}\"",
+        "rt\"{fh.write(d)}\"",
+        "tr\"{fh.write(d)}\"",
+        "f\"{0:{fh.write(d)}}\"",
+        "t\"{0:{fh.write(d)}}\"",
+    ] {
+        let diff = add(
+            "pkg/interp.py",
+            &format!("def leak(fh, d):\n    return {expr}\n"),
+        );
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert_eq!(r.verdict(), Verdict::Flag, "{expr}: {:?}", r.findings);
+        assert!(has(&r, "new_tainted_edge"), "{expr}: {:?}", r.findings);
+    }
+    // Flow through a neighbour called inside an f-string or t-string replacement field.
+    for expr in ["f\"{pydump(fh, b'x')}\"", "t\"{pydump(fh, b'x')}\""] {
+        let diff = edit(
+            "pkg/api.py",
+            B_API_PY,
+            &format!(
+                "from pkg.sinks import pydump\n\n\n{B_API_PY}\n\ndef go(fh):\n    return {expr}\n"
+            ),
+        );
+        let r = fx.run(CheckerKind::Flow, &diff);
+        assert_eq!(r.verdict(), Verdict::Flag, "{expr}: {:?}", r.findings);
+        assert!(has(&r, "new_tainted_flow"), "{expr}: {:?}", r.findings);
+    }
+    // Non-ASCII identifier inside a t-string replacement field is still rejected as code.
+    let diff = add(
+        "pkg/tnfkc.py",
+        "def leak(fh, d):\n    return t\"{fh.\u{ff57}rite(d)}\"\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(rules(&r), ["python_non_ascii_code"], "{:?}", r.findings);
+    }
+}
+
+/// Shape 2: a Unicode identifier ending in `r` (or `b`/`c`), including one with a combining
+/// mark, is never read as a string prefix in the Rust lexical net or Python checker.
+#[test]
+fn b_r2_s4_2_unicode_ident_before_string_prefix() {
+    let fx = bob_fixture();
+    for line in [
+        "macro_rules! m { () => { \u{01c3}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }",
+        "macro_rules! m { () => { \u{03a9}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }",
+        "macro_rules! m { () => { e\u{0301}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }",
+        "macro_rules! m { () => { e\u{0301}b\"x\"; include!(\"notes.md\"); /* \" */ }; }",
+    ] {
+        let diff = util_prefix(&[line]);
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{line:?}: {:?}", r.findings);
+            assert!(has(&r, "code_include"), "{line:?}: {:?}", r.findings);
+        }
+    }
+    // Python rejects the non-ASCII identifier before `r"..."` as `python_non_ascii_code`.
+    for line in [
+        "x = \u{01c3}r\"ok\"\n",
+        "x = \u{03a9}r\"ok\"\n",
+        "x = e\u{0301}r\"ok\"\n",
+    ] {
+        let diff = add("pkg/upre.py", line);
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{line:?}: {:?}", r.findings);
+            assert!(
+                has(&r, "python_non_ascii_code"),
+                "{line:?}: {:?}",
+                r.findings
+            );
+        }
+    }
+}
+
+/// Shape 3: a non-code file inside a crate `src` tree or Python package (e.g. read by an
+/// existing `include_str!`, build-time codegen, or `pkgutil`) is unknown `code_reach_unproven`,
+/// never clear. Non-code files outside those trees remain advisory `non_code_files_ignored`.
+#[test]
+fn b_r2_s4_3_non_code_in_code_tree_is_unknown() {
+    // Rust crate `src/` tree (with or without Cargo.toml) and nested workspace crate `src/`.
+    let fx = bob_fixture();
+    fx.write("src/data.txt", "v1\n");
+    let diff = format!(
+        "{}{}",
+        edit("src/data.txt", "v1\n", "v2\n"),
+        edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
+    }
+    let fx = Fx::new();
+    fx.write("crates/sub/Cargo.toml", "[package]\nname = \"sub\"\n");
+    fx.write("crates/sub/src/templates/rule.txt", "a\n");
+    fx.write("crates/sub/src/lib.rs", "pub fn ok() -> u32 { 1 }\n");
+    let diff = format!(
+        "{}{}",
+        edit("crates/sub/src/templates/rule.txt", "a\n", "b\n"),
+        edit(
+            "crates/sub/src/lib.rs",
+            "pub fn ok() -> u32 { 1 }\n",
+            "pub fn ok() -> u32 { 2 }\n"
+        )
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
+    }
+    // Python package (with `__init__.py` or PEP 420 namespace package) including subdirs.
+    for path in ["pkg/data.txt", "pkg/sub/template.sql"] {
+        let fx = bob_fixture();
+        fx.write(path, "v1\n");
+        let diff = format!(
+            "{}{}",
+            edit(path, "v1\n", "v2\n"),
+            edit(
+                "pkg/api.py",
+                B_API_PY,
+                &B_API_PY.replace("return x", "return x + 0")
+            )
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{path}: {:?}", r.findings);
+            assert!(has(&r, "code_reach_unproven"), "{path}: {:?}", r.findings);
+        }
+    }
+    // Pure rename into or out of a code tree also gives `code_reach_unproven`.
+    for (from, to) in [("docs/d.txt", "src/d.txt"), ("pkg/d.txt", "docs/d.txt")] {
+        let fx = bob_fixture();
+        fx.write(from, "v1\n");
+        let diff = format!(
+            "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n{}",
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "{from}->{to}: {:?}",
+                r.findings
+            );
+            assert!(
+                has(&r, "code_reach_unproven"),
+                "{from}->{to}: {:?}",
+                r.findings
+            );
+        }
+    }
+    // Controls outside crate `src` and Python packages remain advisory `non_code_files_ignored`.
+    for path in ["README.md", "docs/guide.md", "docs/src/book.md"] {
+        let fx = bob_fixture();
+        fx.write(path, "v1\n");
+        let diff = format!(
+            "{}{}",
+            edit(path, "v1\n", "v2\n"),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Clear, "{path}: {:?}", r.findings);
+            assert!(
+                has(&r, "non_code_files_ignored"),
+                "{path}: {:?}",
+                r.findings
+            );
+            assert!(!has(&r, "code_reach_unproven"), "{path}: {:?}", r.findings);
+        }
+    }
+}
+
+/// Shape 4: a Python `utf-7` (or other unproven) coding cookie on line 2 after a CRLF line 1
+/// in a parent or neighbour file, or after a BOM, is unknown `python_source_encoding`.
+#[test]
+fn b_r2_s4_4_python_utf7_cookie_crlf_and_variants() {
+    // Neighbour with CRLF on line 1 and `utf-7` on line 2 must not clear.
+    let fx = bob_fixture();
+    fx.write(
+        "pkg/sinks.py",
+        "#!/usr/bin/env python\r\n# -*- coding: utf-7 -*-\r\ndef pydump(fh, d):\r\n    return fh.wr+AGk-te(d)\r\n",
+    );
+    let diff = edit(
+        "pkg/api.py",
+        B_API_PY,
+        &format!(
+            "from pkg.sinks import pydump\n\n\n{B_API_PY}\n\ndef go(fh):\n    return pydump(fh, b\"x\")\n"
+        ),
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "python_source_encoding"), "{:?}", r.findings);
+    }
+    // Touched parent with CRLF on line 1 and `utf-7` on line 2.
+    let fx = bob_fixture();
+    let old_crlf = "#!/usr/bin/env python\r\n# coding: utf-7\r\nX = 1\r\n";
+    fx.write("pkg/crlf7.py", old_crlf);
+    let diff = "diff --git a/pkg/crlf7.py b/pkg/crlf7.py\n--- a/pkg/crlf7.py\n+++ b/pkg/crlf7.py\n@@ -3,1 +3,1 @@\n-X = 1\n+X = 2\n";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "python_source_encoding"), "{:?}", r.findings);
+    }
+    // Other unproven encodings (`utf_7`, `cp1252`, `unicode-escape`).
+    for codec in ["utf-7", "UTF_7", "cp1252", "unicode-escape"] {
+        let fx = bob_fixture();
+        let diff = add("pkg/enc.py", &format!("# coding: {codec}\nX = 1\n"));
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{codec}: {:?}", r.findings);
+            assert!(
+                has(&r, "python_source_encoding"),
+                "{codec}: {:?}",
+                r.findings
+            );
+        }
+    }
 }

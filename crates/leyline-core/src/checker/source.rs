@@ -310,34 +310,426 @@ fn walk(
     }
 }
 
+/// A place where Rust source may pull in another file, found by the lexical net (D7). The net
+/// reads tokens, not syntax, so it also sees token trees (`macro_rules!` bodies, attribute
+/// arguments, `cfg_attr`) the parsed walk cannot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetHit {
+    pub kind: IncludeKind,
+    /// The plain string literal that follows, when there is exactly one.
+    pub target: Option<String>,
+    /// The line of the identifier (`include`, `include_str`, `include_bytes`, `path`).
+    pub line: usize,
+    /// The line the parsed walk would report: the attribute's `#` for `path`, else `line`.
+    pub anchor: usize,
+    /// The last line the hit spans (its literal, or `line`).
+    pub last_line: usize,
+}
+
+/// What the lexical net found in one text.
+#[derive(Debug, Default)]
+pub struct Net {
+    pub hits: Vec<NetHit>,
+    /// Names of `macro_rules!` macros whose body holds a hit.
+    pub include_macros: BTreeSet<String>,
+    /// Every `name!` invocation, as (name, line).
+    pub invocations: Vec<(String, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tk {
+    Ident(String),
+    Punct(char),
+    /// A string literal and its text when it is a plain one (no escape, not raw).
+    Str(Option<String>),
+    Other,
+}
+
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Rust tokens with their 1-based lines. Comments are skipped; strings, chars and lifetimes
+/// are single tokens so their text is never read as code.
+fn lex_rust(text: &str) -> Vec<(Tk, usize)> {
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let at = |k: usize| cs.get(k).copied();
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && at(i + 1) == Some('/') {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && at(i + 1) == Some('*') {
+            let mut depth = 0usize;
+            while i < cs.len() {
+                if cs[i] == '/' && at(i + 1) == Some('*') {
+                    depth += 1;
+                    i += 2;
+                } else if cs[i] == '*' && at(i + 1) == Some('/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if cs[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let start_line = line;
+        // String prefixes: r"..", r#".."#, b"..", br"..", c"..", cr"..", b'..'.
+        if ident_char(c) && !c.is_ascii_digit() {
+            let mut j = i;
+            while j < cs.len() && ident_char(cs[j]) {
+                j += 1;
+            }
+            let word: String = cs[i..j].iter().collect();
+            // A string prefix (`r`, `br`, `cr`, `b`, `c`) must be a whole token, never the tail
+            // of a Unicode identifier (e.g. `ǃr"..."`, `Ωr"..."`, or a combining mark
+            // `e\u{0301}r#"..."#`).
+            let whole_prefix = i == 0 || cs[i - 1].is_ascii() || cs[i - 1].is_whitespace();
+            let raw_prefix = whole_prefix && matches!(word.as_str(), "r" | "br" | "cr");
+            if raw_prefix && matches!(at(j), Some('"' | '#')) {
+                let mut k = j;
+                let mut hashes = 0usize;
+                while at(k) == Some('#') {
+                    hashes += 1;
+                    k += 1;
+                }
+                if at(k) == Some('"') {
+                    k += 1;
+                    loop {
+                        match at(k) {
+                            None => break,
+                            Some('"') if (1..=hashes).all(|h| at(k + h) == Some('#')) => {
+                                k += 1 + hashes;
+                                break;
+                            }
+                            Some(ch) => {
+                                if ch == '\n' {
+                                    line += 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                    out.push((Tk::Str(None), start_line));
+                    i = k;
+                    continue;
+                }
+                if word == "r" && hashes == 1 && at(k).is_some_and(ident_char) {
+                    // A raw identifier `r#name`.
+                    let mut e = k;
+                    while e < cs.len() && ident_char(cs[e]) {
+                        e += 1;
+                    }
+                    out.push((Tk::Ident(cs[k..e].iter().collect()), start_line));
+                    i = e;
+                    continue;
+                }
+            }
+            if whole_prefix
+                && matches!(word.as_str(), "b" | "c")
+                && matches!(at(j), Some('"' | '\''))
+            {
+                // A byte or C literal: one token, never a target.
+                let (ni, nl) = lex_quoted(&cs, j, line);
+                i = ni;
+                line = nl;
+                out.push((Tk::Str(None), start_line));
+                continue;
+            }
+            out.push((Tk::Ident(word), start_line));
+            i = j;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while i < cs.len() && (ident_char(cs[i]) || cs[i] == '.') {
+                if cs[i] == '.' && at(i + 1) == Some('.') {
+                    break;
+                }
+                i += 1;
+            }
+            out.push((Tk::Other, start_line));
+            continue;
+        }
+        if c == '"' {
+            let mut k = i + 1;
+            let mut s = String::new();
+            let mut plain = true;
+            while let Some(ch) = at(k) {
+                if ch == '\\' {
+                    plain = false;
+                    if at(k + 1) == Some('\n') {
+                        line += 1;
+                    }
+                    k += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    k += 1;
+                    break;
+                }
+                if ch == '\n' {
+                    line += 1;
+                }
+                s.push(ch);
+                k += 1;
+            }
+            let v = (plain && !s.is_empty()).then_some(s);
+            out.push((Tk::Str(v), start_line));
+            i = k;
+            continue;
+        }
+        if c == '\'' {
+            let (ni, nl) = lex_quoted(&cs, i, line);
+            out.push((Tk::Other, start_line));
+            i = ni;
+            line = nl;
+            continue;
+        }
+        out.push((Tk::Punct(c), start_line));
+        i += 1;
+    }
+    out
+}
+
+/// Skip a char literal, a lifetime, or a `b"..."`/`c"..."` string starting at `i`. Returns the
+/// next index and line.
+fn lex_quoted(cs: &[char], i: usize, mut line: usize) -> (usize, usize) {
+    let at = |k: usize| cs.get(k).copied();
+    let q = cs[i];
+    if q == '"' {
+        let mut k = i + 1;
+        while let Some(ch) = at(k) {
+            if ch == '\\' {
+                if at(k + 1) == Some('\n') {
+                    line += 1;
+                }
+                k += 2;
+                continue;
+            }
+            k += 1;
+            if ch == '"' {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+            }
+        }
+        return (k, line);
+    }
+    // `'`: a char literal ('x', '\n', '\u{..}') or a lifetime ('a).
+    if at(i + 1) == Some('\\') {
+        // Skip the escaped character itself, then read to the closing quote.
+        let mut k = i + 3;
+        while let Some(ch) = at(k) {
+            k += 1;
+            if ch == '\'' || ch == '\n' {
+                if ch == '\n' {
+                    line += 1;
+                }
+                break;
+            }
+        }
+        return (k, line);
+    }
+    if at(i + 2) == Some('\'') {
+        return (i + 3, line);
+    }
+    let mut k = i + 1;
+    while at(k).is_some_and(ident_char) {
+        k += 1;
+    }
+    (k.max(i + 1), line)
+}
+
+/// D7: the lexical net over Rust text. Every identifier `include`, `include_str` or
+/// `include_bytes`, and every `path =` inside an attribute (across lines, inside `cfg_attr`,
+/// inside any token tree), is a hit. Strings and comments are never read.
+pub fn rust_net(text: &str) -> Net {
+    let toks = lex_rust(text);
+    let mut net = Net::default();
+    struct Frame {
+        close: char,
+        attr_line: Option<usize>,
+        macro_name: Option<String>,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut pending_attr: Option<(usize, usize)> = None;
+    let mut pending_macro: Option<(usize, String)> = None;
+    let tk = |k: usize| toks.get(k).map(|t| &t.0);
+    for (i, (t, line)) in toks.iter().enumerate() {
+        match t {
+            Tk::Punct('#') => {
+                if tk(i + 1) == Some(&Tk::Punct('[')) {
+                    pending_attr = Some((i + 1, *line));
+                } else if tk(i + 1) == Some(&Tk::Punct('!')) && tk(i + 2) == Some(&Tk::Punct('[')) {
+                    pending_attr = Some((i + 2, *line));
+                }
+            }
+            Tk::Punct(o @ ('(' | '[' | '{')) => {
+                let close = match o {
+                    '(' => ')',
+                    '[' => ']',
+                    _ => '}',
+                };
+                let attr_line = pending_attr.filter(|(k, _)| *k == i).map(|(_, l)| l);
+                let macro_name = pending_macro
+                    .as_ref()
+                    .filter(|(k, _)| *k == i)
+                    .map(|(_, n)| n.clone());
+                stack.push(Frame {
+                    close,
+                    attr_line,
+                    macro_name,
+                });
+            }
+            Tk::Punct(c @ (')' | ']' | '}')) => {
+                // Pop to the matching frame; an unbalanced closer pops nothing.
+                if let Some(pos) = stack.iter().rposition(|f| f.close == *c) {
+                    stack.truncate(pos);
+                }
+            }
+            Tk::Ident(w) => {
+                if w == "macro_rules"
+                    && tk(i + 1) == Some(&Tk::Punct('!'))
+                    && let Some(Tk::Ident(name)) = tk(i + 2)
+                {
+                    pending_macro = Some((i + 3, name.clone()));
+                } else if tk(i + 1) == Some(&Tk::Punct('!')) {
+                    net.invocations.push((w.clone(), *line));
+                }
+                let attr = stack.iter().rev().find_map(|f| f.attr_line);
+                let hit = match w.as_str() {
+                    "include" | "include_str" | "include_bytes" => {
+                        let kind = if w == "include" {
+                            IncludeKind::Include
+                        } else {
+                            IncludeKind::IncludeData
+                        };
+                        let lit = (tk(i + 1) == Some(&Tk::Punct('!'))
+                            && matches!(tk(i + 2), Some(Tk::Punct('(' | '[' | '{'))))
+                        .then(|| match (toks.get(i + 3), tk(i + 4)) {
+                            (Some((Tk::Str(Some(v)), l)), Some(Tk::Punct(')' | ']' | '}'))) => {
+                                Some((v.clone(), *l))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
+                        Some(NetHit {
+                            kind,
+                            target: lit.as_ref().map(|x| x.0.clone()),
+                            line: *line,
+                            anchor: *line,
+                            last_line: lit.map_or(*line, |x| x.1),
+                        })
+                    }
+                    "path" if tk(i + 1) == Some(&Tk::Punct('=')) => attr.map(|a| {
+                        let lit = match toks.get(i + 2) {
+                            Some((Tk::Str(Some(v)), l)) => Some((v.clone(), *l)),
+                            _ => None,
+                        };
+                        NetHit {
+                            kind: IncludeKind::PathAttr,
+                            target: lit.as_ref().map(|x| x.0.clone()),
+                            line: *line,
+                            anchor: a,
+                            last_line: lit.map_or(*line, |x| x.1),
+                        }
+                    }),
+                    _ => None,
+                };
+                if let Some(h) = hit {
+                    for f in &stack {
+                        if let Some(n) = &f.macro_name {
+                            net.include_macros.insert(n.clone());
+                        }
+                    }
+                    net.hits.push(h);
+                }
+            }
+            _ => {}
+        }
+    }
+    net
+}
+
+/// A PEP 263 coding cookie in one line (`coding[:=]\s*([-\w.]+)` in a comment), lowercased.
+pub fn cookie_in_line(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let t = line.trim_start_matches([' ', '\t', '\x0c']);
+    let comment = t.strip_prefix('#')?;
+    let mut rest = comment;
+    while let Some(i) = rest.find("coding") {
+        let after = &rest[i + 6..];
+        if let Some(v) = after.strip_prefix([':', '=']) {
+            let v = v.trim_start_matches([' ', '\t']);
+            let name: String = v
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect();
+            if !name.is_empty() {
+                return Some(name.to_ascii_lowercase());
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// A cookie naming a codec whose reading differs from the index's UTF-8 reading.
+pub fn cookie_is_foreign(codec: &str) -> bool {
+    !PY_CODECS.contains(&codec.replace('_', "-").as_str())
+}
+
 /// Codecs whose reading of a source file agrees with the index's UTF-8 reading of it.
 const PY_CODECS: &[&str] = &["utf-8", "utf8", "ascii", "latin-1", "iso-8859-1"];
 
 /// A PEP 263 coding cookie on line 1 or 2 (`coding[:=]\s*([-\w.]+)` in a comment), lowercased.
+/// Handles LF, CRLF and bare CR line endings (never counting `\r\n` as two lines), and an
+/// optional leading UTF-8 BOM on line 1.
 pub fn python_cookie(text: &str) -> Option<(usize, String)> {
-    let mut lines = text.split_inclusive(['\n', '\r']);
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
     for no in 1..=2 {
-        let line = lines.next()?;
-        let line = line.trim_end_matches(['\n', '\r']);
-        let t = line.trim_start_matches([' ', '\t', '\x0c']);
-        let Some(comment) = t.strip_prefix('#') else {
-            continue;
-        };
-        let mut rest = comment;
-        while let Some(i) = rest.find("coding") {
-            let after = &rest[i + 6..];
-            if let Some(v) = after.strip_prefix([':', '=']) {
-                let v = v.trim_start_matches([' ', '\t']);
-                let name: String = v
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                    .collect();
-                if !name.is_empty() {
-                    return Some((no, name.to_ascii_lowercase()));
-                }
-            }
-            rest = after;
+        if rest.is_empty() {
+            break;
         }
+        let (line, next) = match rest.find(['\n', '\r']) {
+            Some(i) => {
+                let skip =
+                    if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                (&rest[..i], &rest[i + skip..])
+            }
+            None => (rest, ""),
+        };
+        if let Some(c) = cookie_in_line(line) {
+            return Some((no, c));
+        }
+        rest = next;
     }
     None
 }
@@ -349,11 +741,10 @@ pub fn python_cookie(text: &str) -> Option<(usize, String)> {
 /// - `python_non_ascii_code`: a non-ASCII character outside a string's text or a comment
 ///   (Python NFKC-folds identifiers, so `ｗｒｉｔｅ` is `write`).
 pub fn python_problem(text: &str) -> Option<(&'static str, usize)> {
-    if let Some((line, codec)) = python_cookie(text) {
-        let codec = codec.replace('_', "-");
-        if !PY_CODECS.contains(&codec.as_str()) {
-            return Some(("python_source_encoding", line));
-        }
+    if let Some((line, codec)) = python_cookie(text)
+        && cookie_is_foreign(&codec)
+    {
+        return Some(("python_source_encoding", line));
     }
     if text.is_ascii() {
         return None;
@@ -446,6 +837,62 @@ mod tests {
     }
 
     #[test]
+    fn rust_net_reads_tokens_not_text() {
+        let lines = |src: &str| -> Vec<(IncludeKind, Option<String>, usize, usize)> {
+            rust_net(src)
+                .hits
+                .into_iter()
+                .map(|h| (h.kind, h.target, h.line, h.anchor))
+                .collect()
+        };
+        // Comments, strings, raw strings, chars and lifetimes hide nothing and show nothing.
+        assert!(
+            lines("// include!(\"a\")\n/* /* include */ path = */\nfn f<'a>(x: &'a str) { let _ = ('\\'', '\"', \"include!(x)\", r#\"include\"#, b\"path\"); }\n")
+                .is_empty()
+        );
+        // A multi-line attribute inside `cfg_attr` and a `macro_rules!` body.
+        let net = rust_net(
+            "macro_rules! m { () => { #[path = \"x.txt\"] mod x; include_bytes!(\"y\"); }; }\n#[cfg_attr(\n  unix,\n  path = \"z.rs\"\n)]\nmod z;\nm!();\n",
+        );
+        assert_eq!(net.include_macros.into_iter().collect::<Vec<_>>(), ["m"]);
+        assert!(net.invocations.contains(&("m".to_owned(), 7)));
+        assert_eq!(
+            lines(
+                "macro_rules! m { () => { #[path = \"x.txt\"] mod x; include_bytes!(\"y\"); }; }\n#[cfg_attr(\n  unix,\n  path = \"z.rs\"\n)]\nmod z;\n"
+            ),
+            [
+                (IncludeKind::PathAttr, Some("x.txt".to_owned()), 1, 1),
+                (IncludeKind::IncludeData, Some("y".to_owned()), 1, 1),
+                (IncludeKind::PathAttr, Some("z.rs".to_owned()), 4, 2),
+            ]
+        );
+        // `path =` outside an attribute is ordinary code; an escaped or computed target is
+        // unreadable.
+        assert!(lines("fn f() { let path = 1; }\n").is_empty());
+        assert_eq!(
+            lines("include!(concat!(\"a\", \"b\"));\ninclude!(\"a\\x41\");\n")
+                .iter()
+                .map(|h| h.1.clone())
+                .collect::<Vec<_>>(),
+            [None, None]
+        );
+        // A Unicode identifier ending in `r`/`b` (including one with a combining mark) is not a
+        // raw/byte string prefix and cannot swallow a following `include!`.
+        for src in [
+            "macro_rules! m { () => { \u{01c3}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
+            "macro_rules! m { () => { \u{03a9}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
+            "macro_rules! m { () => { e\u{0301}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
+            "macro_rules! m { () => { e\u{0301}b\"x\"; include!(\"notes.md\"); /* \" */ }; }\n",
+        ] {
+            assert_eq!(
+                lines(src),
+                [(IncludeKind::Include, Some("notes.md".to_owned()), 1, 1)],
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
     fn python_reading_differences() {
         assert_eq!(
             python_problem("# -*- coding: utf-7 -*-\nx = 1\n").map(|p| p.0),
@@ -468,6 +915,19 @@ mod tests {
         assert_eq!(
             python_problem("f\"{fh.\u{ff57}rite(d)}\"\n").map(|p| p.0),
             Some("python_non_ascii_code")
+        );
+        assert_eq!(
+            python_problem("t\"{fh.\u{ff57}rite(d)}\"\n").map(|p| p.0),
+            Some("python_non_ascii_code")
+        );
+        // CRLF on line 1 must not push a line-2 coding cookie past line 2.
+        assert_eq!(
+            python_problem("#!/usr/bin/env python\r\n# -*- coding: utf-7 -*-\r\nx = 1\r\n"),
+            Some(("python_source_encoding", 2))
+        );
+        assert_eq!(
+            python_problem("\u{feff}# coding: utf-7\nx = 1\n"),
+            Some(("python_source_encoding", 1))
         );
     }
 }
