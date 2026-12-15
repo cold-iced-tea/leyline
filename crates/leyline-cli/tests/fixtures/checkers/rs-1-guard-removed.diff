@@ -1,0 +1,11 @@
+diff --git a/src/store.rs b/src/store.rs
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -1,7 +1,6 @@
+ use std::path::Path;
+ 
+ pub fn persist(path: &Path, data: &[u8]) -> std::io::Result<usize> {
+-    check_len(data)?;
+     std::fs::write(path, data)?;
+     Ok(data.len())
+ }

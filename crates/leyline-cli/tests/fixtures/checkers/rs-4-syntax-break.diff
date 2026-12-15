@@ -1,0 +1,9 @@
+diff --git a/src/util.rs b/src/util.rs
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -5,5 +5,4 @@
+         hi
+     } else {
+         x
+-    }
+ }

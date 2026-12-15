@@ -1,0 +1,11 @@
+diff --git a/pkg/util.py b/pkg/util.py
+--- a/pkg/util.py
++++ b/pkg/util.py
+@@ -1,6 +1,5 @@
+ def normalize(key):
+-    cleaned = key.strip()
+-    return cleaned.lower()
++    return key.strip().lower()
+ 
+ 
+ def total(values):

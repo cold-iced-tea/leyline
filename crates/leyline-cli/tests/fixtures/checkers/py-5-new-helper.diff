@@ -1,0 +1,9 @@
+diff --git a/pkg/mathx.py b/pkg/mathx.py
+new file mode 100644
+--- /dev/null
++++ b/pkg/mathx.py
+@@ -0,0 +1,4 @@
++def mean(values):
++    if not values:
++        return 0
++    return sum(values) / len(values)

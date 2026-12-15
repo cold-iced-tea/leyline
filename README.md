@@ -125,6 +125,38 @@ Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and 
   `leyline --root <repo> foil <path-or-symbol> [--count 4] [--format json|marain-1|marain-v03]`
   emits `format: "leyline-foil/1"` (capped at `<= 16` mutants) tagged with unforgeable `@foil sim=true` and `foil_digest`.
 
+## Diff checkers: `taint` and `flow`
+
+```sh
+"$bin" taint --diff change.diff --root ../parent-checkout
+"$bin" flow --diff - --root ../parent-checkout < change.diff
+```
+
+Both commands score one unified diff against the checkout under `--root`, which is the parent of the change. stdout carries one JSON object, the shared checker contract also used by `scry verify --diff` and summonr's `checker bug-scan`:
+
+```json
+{"checker":"leyline-taint","verdict":"flag","findings":[{"file":"app/store.py","line":3,"rule":"new_tainted_edge","message":"adds a call to a sink-class function (write) from a symbol with no guard-class call"}],"timing_ms":40}
+```
+
+| exit | verdict | meaning |
+|---|---|---|
+| 0 | `clear` | every touched code file was indexed on both sides and nothing new was found |
+| 1 | `flag` | a new quarantine, tainted edge (`taint`) or tainted flow (`flow`) |
+| 3 | `unknown` | not judged; the abstaining finding's `rule` is the reason. Never reported as clear. |
+| 2 | (none) | usage error (bad flags, unreadable `--diff` or `--root`, `--orth`); stdout is empty |
+
+A flag outranks unknown. Advisory findings (`non_code_files_ignored`, `neighbour_names_ambiguous`, `neighbour_files_too_large`) never change the verdict. Logs go to stderr. The verdict is offline and deterministic; only `timing_ms` varies.
+
+**What is compared.** The touched `.rs` and `.py` files and their direct neighbours are copied into a private scratch tree twice, once as they are and once with the diff applied in memory, and each copy is indexed on its own. A neighbour is one hop away, found lexically: it defines a name a touched file calls, calls a name a touched file defines, is imported by a touched file, or imports one. A name or module stem shared by more than 16 files selects no neighbours, because Leyline's unique-name resolution could not link it anyway; such names are reported as an advisory. A tainted edge is a call from a non-test symbol to a sink-class callee (a name containing `exec`, `write`, `apply`, `delete` or `send`) when that symbol makes no guard-class call (`verify`, `check`, `validate`, `guard`, `redact`, `auth`). These are the word lists `@aspect` already uses for its taint tags. A tainted flow is a resolved call from a non-test, unguarded symbol to a symbol with a tainted edge. A quarantine is a touched file that no longer parses. A change flags when the changed side has one of these and the parent did not; renamed files keep their parent baseline.
+
+**Diff grammar.** Each file section is read with the strict state-machine grammar of scry PR 7 (rule A): `diff --git`, extended headers, `---`/`+++`, then hunks exactly as long as their headers say. Any line out of place, disagreeing names, a nonstandard `\` marker, lines past a hunk's count, or a bare CR in a header makes the section `unknown`. Combined, context and normal diffs are `unknown` (`unsupported_format`). Coverage comes before clear (rule B, summonr PR 169): a code file that arrives as a binary patch or a symlink entry, carries a bare CR inside a line, does not apply, is not UTF-8, is quarantined at the parent, or is not indexed (for example under a hidden directory) makes the verdict `unknown`. A diff with no Rust or Python file is `unknown` with `unsupported_language`.
+
+**Untrusted input.** Names in the diff are data. Each must be a confined relative path with no `..`, `.`, empty or `.git` segment, no backslash, drive prefix or absolute path, and no control or format character, or the section is `unknown` (`unsafe_path`). Quoted names are C-unquoted first. `--root` is only read, never written, through a per-component `O_NOFOLLOW` open, so no symlink inside the checkout is followed; the neighbour walk does not follow links either. Findings carry a sanitized file label, a line number, a rule and a fixed message, never added text.
+
+**Caps (a breach is `unknown`).** Diff: 16 MiB, 64 KiB per line, 1M lines, 5,000 file sections, 100,000 lines per hunk, hunk numbers up to 10^9. Index: 256 touched code files, 50,000 source files walked, 4 MiB per file, 256 MiB scanned, 768 files and 96 MiB per side, 60 s in all. At most 256 findings of each kind are listed; the rest are counted in one `findings_truncated` entry.
+
+**Scratch.** The scratch tree lives under `LEYLINE_SCRATCH_DIR`, or `~/.cache/agent-targets` when it is unset, in a fresh mode-0700 directory removed when the check ends. It must not be inside `--root`.
+
 ## Verification
 
 ```sh

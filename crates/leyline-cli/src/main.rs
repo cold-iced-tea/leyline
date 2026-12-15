@@ -255,6 +255,18 @@ enum Command {
         /// Path to the Scry repo digest JSON file.
         file: PathBuf,
     },
+    /// Score a unified diff for new quarantines or tainted edges against the checkout at --root (the parent). Prints one JSON verdict; exits 0 clear, 1 flag, 3 unknown, 2 usage error.
+    Taint {
+        /// Unified diff file to score, or '-' to read it from stdin.
+        #[arg(long)]
+        diff: String,
+    },
+    /// Score a unified diff for new quarantines or tainted call flows one hop through neighbours, against the checkout at --root (the parent). Prints one JSON verdict; exits 0 clear, 1 flag, 3 unknown, 2 usage error.
+    Flow {
+        /// Unified diff file to score, or '-' to read it from stdin.
+        #[arg(long)]
+        diff: String,
+    },
     /// Run the Leyline MCP server over stdio.
     Mcp {
         /// Disable claim anchoring and allow read/verify operations only.
@@ -271,6 +283,14 @@ fn main() -> Result<ExitCode> {
         }
         Err(e) => e.exit(),
     };
+    if let Command::Taint { diff } | Command::Flow { diff } = &cli.command {
+        let kind = if matches!(cli.command, Command::Taint { .. }) {
+            leyline_core::checker::CheckerKind::Taint
+        } else {
+            leyline_core::checker::CheckerKind::Flow
+        };
+        return run_diff_checker(kind, diff, &cli.root, cli.orth);
+    }
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
         let trimmed = payload.strip_suffix('\n').unwrap_or(&payload);
@@ -329,7 +349,10 @@ fn main() -> Result<ExitCode> {
                 ),
                 None | Some(Format::MarainV03 | Format::Marain1) => None,
             },
-            Command::Mcp { .. } | Command::OrthCheck { .. } => None,
+            Command::Mcp { .. }
+            | Command::OrthCheck { .. }
+            | Command::Taint { .. }
+            | Command::Flow { .. } => None,
         };
         if let Some(reason) = orth_incompatible {
             eprintln!("E_ORTH_VIOLATION: {reason}");
@@ -498,7 +521,9 @@ fn main() -> Result<ExitCode> {
             };
             return emit_with_orth(&text, cli.orth);
         }
-        Command::OrthCheck { .. } => unreachable!("handled before engine open"),
+        Command::OrthCheck { .. } | Command::Taint { .. } | Command::Flow { .. } => {
+            unreachable!("handled before engine open")
+        }
         Command::ClaimCheck {
             action,
             claims,
@@ -571,6 +596,111 @@ fn ensure_no_symlink_dir(path: &Path) -> Result<()> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Environment variable naming the directory under which `taint`/`flow` create their private
+/// scratch tree (default `~/.cache/agent-targets`). The tree is removed when the check ends.
+const SCRATCH_DIR_ENV: &str = "LEYLINE_SCRATCH_DIR";
+
+/// `leyline taint|flow --diff FILE --root CHECKOUT`: one JSON verdict on stdout, exit 0 clear,
+/// 1 flag, 3 unknown, 2 usage error (nothing on stdout).
+fn run_diff_checker(
+    kind: leyline_core::checker::CheckerKind,
+    diff: &str,
+    root: &Path,
+    orth: bool,
+) -> Result<ExitCode> {
+    use leyline_core::checker::{CheckOptions, check_diff_bytes, contract::safe_text};
+    let usage = |msg: &str| -> Result<ExitCode> {
+        eprintln!("{}: {}", kind.name(), safe_text(msg));
+        Ok(ExitCode::from(2))
+    };
+    if orth {
+        return usage("emits the JSON checker verdict and cannot run under --orth");
+    }
+    let root = match root.canonicalize() {
+        Ok(r) if r.is_dir() => r,
+        _ => return usage("--root is not a readable directory"),
+    };
+    let mut opts = CheckOptions::new(PathBuf::new());
+    let cap = opts.limits.max_input_bytes;
+    let bytes = if diff == "-" {
+        let mut buf = Vec::new();
+        if io::stdin()
+            .take(cap as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return usage("could not read the diff from stdin");
+        }
+        buf
+    } else {
+        match fs::File::open(diff) {
+            Ok(f) => {
+                let mut buf = Vec::new();
+                if f.take(cap as u64 + 1).read_to_end(&mut buf).is_err() {
+                    return usage("could not read --diff");
+                }
+                buf
+            }
+            Err(_) => return usage("could not open --diff"),
+        }
+    };
+    opts.scratch_base = match std::env::var_os(SCRATCH_DIR_ENV).filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => match resolve_default_cache_dir(
+            &[".cache", "agent-targets"],
+            "set HOME or LEYLINE_SCRATCH_DIR",
+        ) {
+            Ok(d) => d,
+            Err(e) => return usage(&e.to_string()),
+        },
+    };
+    if resolve_existing_prefix(&opts.scratch_base).starts_with(&root) {
+        return usage("the scratch directory must not be inside --root");
+    }
+    let report = check_diff_bytes(kind, &bytes, &root, &opts);
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    eprintln!(
+        "{}: verdict={} findings={} rules={:?} timing_ms={}",
+        kind.name(),
+        report.verdict().as_str(),
+        report.findings.len(),
+        rules,
+        report.timing_ms
+    );
+    write_stdout_line(&report.to_json_string())?;
+    Ok(ExitCode::from(
+        u8::try_from(report.exit_code()).unwrap_or(3),
+    ))
+}
+
+/// Canonicalize the longest existing ancestor of `path` and append the rest, so a scratch path
+/// that does not exist yet is still compared against `--root` through any symlinks.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut rest = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for seg in rest.iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return abs,
+        }
     }
 }
 

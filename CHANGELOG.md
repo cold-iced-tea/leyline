@@ -17,6 +17,7 @@
 
 ### Added
 
+- `leyline taint --diff FILE --root CHECKOUT` and `leyline flow --diff FILE --root CHECKOUT` score a unified diff on the shared checker contract (one JSON verdict; exit 0 clear, 1 flag, 3 unknown, 2 usage error). They index only the touched Rust and Python files and their direct neighbours, at the parent and with the diff applied, in a private scratch tree outside the checkout (`LEYLINE_SCRATCH_DIR`, default `~/.cache/agent-targets`). See "Diff checkers" in the README.
 - `LEYLINE_MARAIN_FORMAT` environment variable (`marain-1` | `marain-v03`) selecting the default Marain format. An explicit `--format` or MCP `"format"` overrides it. It is read only when a Marain default is needed (`--orth` without `--format`, or `mcp`), and any other value fails closed there. JSON-only commands, explicit formats and non-`--orth` `aspect` never read it, so a bad value cannot break them.
 
 ### Not changed (deliberate exception)

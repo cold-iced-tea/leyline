@@ -1,0 +1,11 @@
+diff --git a/pkg/util.py b/pkg/util.py
+--- a/pkg/util.py
++++ b/pkg/util.py
+@@ -5,6 +5,6 @@
+ 
+ def total(values):
+     out = 0
+-    for v in values:
++    for v in values
+         out += v
+     return out

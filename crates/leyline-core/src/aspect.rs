@@ -620,22 +620,29 @@ fn role_for_edge(kind: &str, dir: Direction) -> Option<&'static str> {
     crate::marain::cpg_role_for_edge(kind, dir).map(::marain::CpgRole::as_str)
 }
 
-fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {
+/// Name fragments that mark a callee as a sink (it executes, writes, applies, deletes or
+/// sends). Shared by `@aspect` taint tags and the `taint`/`flow` diff checkers.
+pub(crate) const SINK_WORDS: &[&str] = &["exec", "write", "apply", "delete", "send"];
+/// Name fragments that mark a callee as a guard (it verifies, checks, validates, guards,
+/// redacts or authenticates).
+pub(crate) const GUARD_WORDS: &[&str] = &["verify", "check", "validate", "guard", "redact", "auth"];
+
+/// The sink word a name contains, if any (case-insensitive).
+pub(crate) fn sink_word(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("exec")
-        || lower.contains("write")
-        || lower.contains("apply")
-        || lower.contains("delete")
-        || lower.contains("send")
-    {
+    SINK_WORDS.iter().copied().find(|w| lower.contains(w))
+}
+
+/// True when a name contains a guard word (case-insensitive).
+pub(crate) fn is_guard_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    GUARD_WORDS.iter().any(|w| lower.contains(w))
+}
+
+fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {
+    if sink_word(name).is_some() {
         Some("sink")
-    } else if lower.contains("verify")
-        || lower.contains("check")
-        || lower.contains("validate")
-        || lower.contains("guard")
-        || lower.contains("redact")
-        || lower.contains("auth")
-    {
+    } else if is_guard_name(name) {
         Some("guard")
     } else {
         None

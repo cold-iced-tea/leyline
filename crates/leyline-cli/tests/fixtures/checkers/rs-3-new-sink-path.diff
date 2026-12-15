@@ -1,0 +1,11 @@
+diff --git a/src/api.rs b/src/api.rs
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -8,3 +8,7 @@
+ pub fn measure(body: &[u8]) -> usize {
+     size(body)
+ }
++
++pub fn dump(path: &Path, body: &[u8]) -> usize {
++    std::fs::write(path, body).map(|_| body.len()).unwrap_or(0)
++}

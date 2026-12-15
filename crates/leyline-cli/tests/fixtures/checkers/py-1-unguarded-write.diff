@@ -1,0 +1,11 @@
+diff --git a/pkg/store.py b/pkg/store.py
+--- a/pkg/store.py
++++ b/pkg/store.py
+@@ -1,5 +1,6 @@
+ def save(path, data):
+-    return len(data)
++    with open(path, "w") as fh:
++        return fh.write(data)
+ 
+ 
+ def load(path):

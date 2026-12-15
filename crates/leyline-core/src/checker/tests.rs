@@ -1,0 +1,778 @@
+//! Tests for `leyline taint --diff` / `leyline flow --diff`. Every fixture is synthetic.
+//! Each `t2_`..`t6_` test names the brief's threat it covers and fails without the guard it
+//! exercises (the guarded input would otherwise read as `clear` or `flag`).
+
+use super::contract::{CheckReport, Verdict};
+use super::diff::Limits;
+use super::scope::Budget;
+use super::*;
+use std::time::Duration;
+
+struct Fx {
+    root: tempfile::TempDir,
+    scratch: tempfile::TempDir,
+    opts: CheckOptions,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let opts = CheckOptions::new(scratch.path().join("base"));
+        Fx {
+            root,
+            scratch,
+            opts,
+        }
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.root.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn run(&self, kind: CheckerKind, diff: &str) -> CheckReport {
+        check_diff(kind, diff, self.root.path(), &self.opts)
+    }
+    fn both(&self, diff: &str) -> [CheckReport; 2] {
+        [
+            self.run(CheckerKind::Taint, diff),
+            self.run(CheckerKind::Flow, diff),
+        ]
+    }
+}
+
+fn rules(r: &CheckReport) -> Vec<String> {
+    r.findings.iter().map(|f| f.rule.clone()).collect()
+}
+
+fn has(r: &CheckReport, rule: &str) -> bool {
+    r.findings.iter().any(|f| f.rule == rule)
+}
+
+/// Snapshot every path, its kind and contents under `dir` (symlinks not followed).
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let p = e.path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            let ft = e.file_type().unwrap();
+            if ft.is_symlink() {
+                out.insert(rel, b"<symlink>".to_vec());
+            } else if ft.is_dir() {
+                out.insert(rel, b"<dir>".to_vec());
+                stack.push(p);
+            } else {
+                out.insert(rel, fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+const PY_STORE: &str =
+    "def save(path, data):\n    return len(data)\n\n\ndef load(path):\n    return path\n";
+const PY_MAIN: &str =
+    "from app.store import save\n\n\ndef handler(req):\n    return save(req.path, req.body)\n";
+
+/// Adds an unguarded `write` call inside `save`.
+const PY_ADD_WRITE: &str = "diff --git a/app/store.py b/app/store.py
+--- a/app/store.py
++++ b/app/store.py
+@@ -1,2 +1,3 @@
+ def save(path, data):
+-    return len(data)
++    fh = open(path, \"w\")
++    return fh.write(data)
+";
+
+fn py_fixture() -> Fx {
+    let fx = Fx::new();
+    fx.write("app/store.py", PY_STORE);
+    fx.write("app/main.py", PY_MAIN);
+    fx
+}
+
+const RS_LIB: &str =
+    "pub mod api;\n\npub fn store(path: &str, data: &[u8]) -> usize {\n    data.len()\n}\n";
+const RS_API: &str =
+    "use crate::store;\n\npub fn handle() -> usize {\n    store(\"p\", b\"x\")\n}\n";
+const RS_ADD_WRITE: &str = "diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,3 +3,4 @@ pub mod api;
+ pub fn store(path: &str, data: &[u8]) -> usize {
++    std::fs::write(path, data).ok();
+     data.len()
+ }
+";
+
+fn rs_fixture() -> Fx {
+    let fx = Fx::new();
+    fx.write("src/lib.rs", RS_LIB);
+    fx.write("src/api.rs", RS_API);
+    fx
+}
+
+// ------------------------------------------------------------------------------------------
+// Verdicts on ordinary changes
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn python_new_unguarded_write_flags_taint_in_the_file_and_flow_in_the_caller() {
+    let fx = py_fixture();
+    let [taint, flow] = fx.both(PY_ADD_WRITE);
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    let f = &taint.findings[0];
+    assert_eq!(
+        (f.file.as_str(), f.line, f.rule.as_str()),
+        ("app/store.py", 3, "new_tainted_edge")
+    );
+    assert_eq!(flow.verdict(), Verdict::Flag, "{:?}", flow.findings);
+    let f = flow
+        .findings
+        .iter()
+        .find(|f| f.rule == "new_tainted_flow")
+        .unwrap();
+    assert_eq!((f.file.as_str(), f.line), ("app/main.py", 5));
+}
+
+#[test]
+fn rust_new_unguarded_write_flags_taint_and_flow() {
+    let fx = rs_fixture();
+    let [taint, flow] = fx.both(RS_ADD_WRITE);
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    assert_eq!(taint.findings[0].file, "src/lib.rs");
+    assert_eq!(taint.findings[0].line, 4);
+    assert_eq!(flow.verdict(), Verdict::Flag, "{:?}", flow.findings);
+    assert!(
+        flow.findings
+            .iter()
+            .any(|f| f.rule == "new_tainted_flow" && f.file == "src/api.rs")
+    );
+}
+
+#[test]
+fn guarded_sink_and_pre_existing_sink_are_clear() {
+    // A guard-class call in the same symbol makes the sink call untainted.
+    let fx = py_fixture();
+    let guarded = PY_ADD_WRITE.replace(
+        "@@ -1,2 +1,3 @@\n def save(path, data):\n-    return len(data)\n",
+        "@@ -1,2 +1,4 @@\n def save(path, data):\n-    return len(data)\n+    validate_path(path)\n",
+    );
+    for r in fx.both(&guarded) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+    // A sink that was already there at the parent is not new.
+    let fx = Fx::new();
+    fx.write(
+        "app/store.py",
+        "def save(path, data):\n    fh = open(path)\n    return fh.write(data)\n",
+    );
+    let diff = "--- a/app/store.py
++++ b/app/store.py
+@@ -1,3 +1,4 @@
+ def save(path, data):
++    n = len(data)
+     fh = open(path)
+     return fh.write(data)
+";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+}
+
+#[test]
+fn removing_a_guard_flags_the_sink_it_guarded() {
+    let fx = Fx::new();
+    fx.write(
+        "app/store.py",
+        "def save(path, data):\n    check_path(path)\n    return open(path).write(data)\n",
+    );
+    let diff = "--- a/app/store.py
++++ b/app/store.py
+@@ -1,3 +1,2 @@
+ def save(path, data):
+-    check_path(path)
+     return open(path).write(data)
+";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+}
+
+#[test]
+fn a_change_that_breaks_parsing_flags_a_new_quarantine() {
+    let fx = py_fixture();
+    let diff = "--- a/app/store.py
++++ b/app/store.py
+@@ -1,2 +1,2 @@
+ def save(path, data):
+-    return len(data)
++    return len(data
+";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+        assert!(has(&r, "new_quarantine"), "{:?}", r.findings);
+    }
+}
+
+#[test]
+fn a_rust_file_that_stops_parsing_flags_a_new_quarantine() {
+    // A first index of a Rust file with a syntax fault keeps no nodes for it at all.
+    let fx = rs_fixture();
+    let diff = "--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,3 +3,2 @@ pub mod api;
+ pub fn store(path: &str, data: &[u8]) -> usize {
+     data.len()
+-}
+";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+        assert!(has(&r, "new_quarantine"), "{:?}", r.findings);
+    }
+}
+
+#[test]
+fn new_file_and_rename_keep_their_baselines() {
+    // A rename of a file with an existing sink is not a new tainted edge.
+    let fx = Fx::new();
+    fx.write(
+        "app/old.py",
+        "def save(path, data):\n    return open(path).write(data)\n",
+    );
+    let diff = "diff --git a/app/old.py b/app/new.py
+similarity index 100%
+rename from app/old.py
+rename to app/new.py
+";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+    // A new file with an unguarded sink is new.
+    let diff = "diff --git a/app/fresh.py b/app/fresh.py
+new file mode 100644
+--- /dev/null
++++ b/app/fresh.py
+@@ -0,0 +1,2 @@
++def push(sock, data):
++    return sock.send(data)
+";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+}
+
+#[test]
+fn the_checkout_is_never_written_and_the_scratch_tree_is_removed() {
+    let fx = py_fixture();
+    let before = snapshot(fx.root.path());
+    for r in fx.both(PY_ADD_WRITE) {
+        assert_eq!(r.verdict(), Verdict::Flag);
+    }
+    assert_eq!(before, snapshot(fx.root.path()));
+    let base = fx.scratch.path().join("base");
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+}
+
+#[test]
+fn verdict_and_exit_code_agree() {
+    let fx = py_fixture();
+    for (diff, want) in [
+        (PY_ADD_WRITE, Verdict::Flag),
+        (
+            "--- a/README.md\n+++ b/README.md\n@@ -0,0 +1 @@\n+hi\n",
+            Verdict::Unknown,
+        ),
+        (
+            "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,2 +5,2 @@\n def load(path):\n-    return path\n+    return str(path)\n",
+            Verdict::Clear,
+        ),
+    ] {
+        for r in fx.both(diff) {
+            assert_eq!(r.verdict(), want, "{:?}", r.findings);
+            let j = r.to_json();
+            assert_eq!(j["verdict"], want.as_str());
+            assert_eq!(r.exit_code(), want.exit_code());
+            let keys: Vec<&String> = j.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["checker", "findings", "timing_ms", "verdict"]);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// T2 fail-open: anything unjudgeable is unknown, never clear
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn t2_unsupported_language_is_unknown() {
+    let fx = py_fixture();
+    let diff = "--- a/docs/x.md\n+++ b/docs/x.md\n@@ -0,0 +1 @@\n+text\n";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown);
+        assert_eq!(rules(&r), ["unsupported_language"]);
+    }
+}
+
+#[test]
+fn t2_unparseable_empty_or_non_utf8_diff_is_unknown() {
+    let fx = py_fixture();
+    for (diff, rule) in [
+        ("", "empty_diff"),
+        ("just some prose\nwith no sections\n", "diff_unparseable"),
+        (
+            "*** a/x.py\n--- b/x.py\n***************\n",
+            "unsupported_format",
+        ),
+        (
+            "diff --cc app/store.py\n@@@ -1 -1 +1 @@@\n",
+            "unsupported_format",
+        ),
+    ] {
+        let r = fx.run(CheckerKind::Taint, diff);
+        assert_eq!(r.verdict(), Verdict::Unknown, "{diff:?}");
+        assert!(has(&r, rule), "{diff:?}: {:?}", r.findings);
+    }
+    let r = check_diff_bytes(
+        CheckerKind::Flow,
+        b"--- a/x.py\n\xff\n",
+        fx.root.path(),
+        &fx.opts,
+    );
+    assert_eq!(rules(&r), ["diff_not_utf8"]);
+}
+
+#[test]
+fn t2_a_diff_that_does_not_apply_or_names_a_missing_file_is_unknown() {
+    let fx = py_fixture();
+    let wrong_context = PY_ADD_WRITE.replace(" def save(path, data):", " def save(p, d):");
+    let missing = PY_ADD_WRITE.replace("app/store.py", "app/gone.py");
+    for diff in [wrong_context, missing] {
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+            assert!(has(&r, "patch_does_not_apply"), "{:?}", r.findings);
+        }
+    }
+}
+
+#[test]
+fn t2_a_new_file_that_already_exists_is_unknown() {
+    let fx = py_fixture();
+    let diff = "--- /dev/null\n+++ b/app/store.py\n@@ -0,0 +1 @@\n+x = 1\n";
+    for r in fx.both(diff) {
+        assert_eq!(rules(&r), ["patch_does_not_apply"], "{:?}", r.findings);
+    }
+}
+
+#[test]
+fn t2_timeout_is_unknown() {
+    let mut fx = py_fixture();
+    fx.opts.limits.budget = Duration::ZERO;
+    for r in fx.both(PY_ADD_WRITE) {
+        assert_eq!(rules(&r), ["timeout"]);
+    }
+}
+
+#[test]
+fn t2_touched_file_the_index_skips_is_unknown_not_clear() {
+    // Hidden directories are not indexed: the touched file would silently vanish.
+    let fx = Fx::new();
+    fx.write(".ci/run.py", "def go():\n    return 1\n");
+    let diff = "--- a/.ci/run.py\n+++ b/.ci/run.py\n@@ -1,2 +1,2 @@\n def go():\n-    return 1\n+    return 2\n";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "touched_file_not_indexed"));
+    }
+}
+
+#[test]
+fn t2_a_file_that_does_not_parse_at_the_parent_has_no_baseline() {
+    let fx = Fx::new();
+    fx.write("app/bad.py", "def f(:\n    return 1\n");
+    let diff =
+        "--- a/app/bad.py\n+++ b/app/bad.py\n@@ -1,2 +1,2 @@\n-def f(:\n+def f():\n     return 1\n";
+    for r in fx.both(diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "parent_file_quarantined"));
+    }
+}
+
+#[test]
+fn t2_a_non_utf8_touched_file_is_unknown() {
+    let fx = Fx::new();
+    let p = fx.root.path().join("app/blob.py");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, b"x = 1\n\xff\n").unwrap();
+    let diff = "--- a/app/blob.py\n+++ b/app/blob.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(rules(&r), ["touched_file_unreadable"]);
+}
+
+// ------------------------------------------------------------------------------------------
+// T3 path tricks: names are data, never read outside the root
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn t3_escaping_absolute_git_and_dev_null_rename_names_are_unknown_and_never_read() {
+    let outer = tempfile::tempdir().unwrap();
+    let fx = Fx::new();
+    // A file just outside the root that a `../` name would reach.
+    let sibling = fx.root.path().parent().unwrap().join("outside_target.py");
+    let _ = fs::write(&sibling, "def save(p, d):\n    return 0\n");
+    fs::write(
+        outer.path().join("abs.py"),
+        "def save(p, d):\n    return 0\n",
+    )
+    .unwrap();
+    let abs = outer.path().join("abs.py");
+    let abs = abs.to_str().unwrap();
+    let cases = [
+        "--- a/../outside_target.py\n+++ b/../outside_target.py\n@@ -1,2 +1,2 @@\n def save(p, d):\n-    return 0\n+    return open(p).write(d)\n".to_owned(),
+        format!("--- {abs}\n+++ {abs}\n@@ -1,2 +1,2 @@\n def save(p, d):\n-    return 0\n+    return open(p).write(d)\n"),
+        "--- a/.git/hooks/x.py\n+++ b/.git/hooks/x.py\n@@ -0,0 +1 @@\n+exec(1)\n".to_owned(),
+        "diff --git a/app/x.py b/app/x.py\nsimilarity index 100%\nrename from /dev/null\nrename to app/x.py\n".to_owned(),
+        "--- a/app/./x.py\n+++ b/app/./x.py\n@@ -0,0 +1 @@\n+x = 1\n".to_owned(),
+        "--- a/app\\x.py\n+++ b/app\\x.py\n@@ -0,0 +1 @@\n+x = 1\n".to_owned(),
+    ];
+    for diff in &cases {
+        for r in fx.both(diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{diff:?}: {:?}", r.findings);
+            assert!(
+                has(&r, "unsafe_path") || has(&r, "header_conflict"),
+                "{diff:?}: {:?}",
+                r.findings
+            );
+        }
+    }
+    let _ = fs::remove_file(sibling);
+}
+
+#[test]
+fn t3_quoted_and_escaped_names_are_decoded_as_data() {
+    let fx = Fx::new();
+    fx.write("app/caf\u{e9}.py", "def save(p, d):\n    return 0\n");
+    // Octal-escaped UTF-8 decodes to the real name and is judged normally.
+    let diff = "diff --git \"a/app/caf\\303\\251.py\" \"b/app/caf\\303\\251.py\"
+--- \"a/app/caf\\303\\251.py\"
++++ \"b/app/caf\\303\\251.py\"
+@@ -1,2 +1,2 @@
+ def save(p, d):
+-    return 0
++    return open(p).write(d)
+";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    assert_eq!(r.findings[0].file, "app/caf\u{e9}.py");
+    // An escaped control character in a name is refused, not decoded into a path.
+    let diff = "--- \"a/app/x\\ty.py\"\n+++ \"b/app/x\\ty.py\"\n@@ -0,0 +1 @@\n+x = 1\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(rules(&r), ["unsafe_path"]);
+    // Malformed quoting is not a name at all.
+    let diff = "--- \"a/app/x\\q.py\"\n+++ \"b/app/x\\q.py\"\n@@ -0,0 +1 @@\n+x = 1\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_symlinks_in_the_root_are_never_followed() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("secret.py"),
+        "def save(p, d):\n    return 0\n",
+    )
+    .unwrap();
+    // A caller outside the root that would add a flow if the walk followed a symlink into it.
+    fs::write(
+        outside.path().join("caller.py"),
+        "from app.store import save\n\ndef outside_handler(r):\n    return save(r, r)\n",
+    )
+    .unwrap();
+    let fx = py_fixture();
+    symlink(
+        outside.path().join("secret.py"),
+        fx.root.path().join("app/link.py"),
+    )
+    .unwrap();
+    symlink(outside.path(), fx.root.path().join("linked_dir")).unwrap();
+    symlink(
+        outside.path().join("caller.py"),
+        fx.root.path().join("app/caller_link.py"),
+    )
+    .unwrap();
+
+    // A touched file that is a symlink (file or directory component) is not read.
+    for name in ["app/link.py", "linked_dir/secret.py"] {
+        let diff = format!(
+            "--- a/{name}\n+++ b/{name}\n@@ -1,2 +1,2 @@\n def save(p, d):\n-    return 0\n+    return open(p).write(d)\n"
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{name}: {:?}", r.findings);
+            assert!(
+                has(&r, "touched_file_unreadable"),
+                "{name}: {:?}",
+                r.findings
+            );
+        }
+    }
+    // Symlinked neighbours are not copied: only the in-root caller appears.
+    let flow = fx.run(CheckerKind::Flow, PY_ADD_WRITE);
+    assert_eq!(flow.verdict(), Verdict::Flag);
+    let files: BTreeSet<&str> = flow.findings.iter().map(|f| f.file.as_str()).collect();
+    assert_eq!(
+        files,
+        BTreeSet::from(["app/main.py"]),
+        "{:?}",
+        flow.findings
+    );
+}
+
+#[test]
+fn t3_symlink_entries_in_the_diff_are_unknown() {
+    let fx = py_fixture();
+    let diff = "diff --git a/app/l.py b/app/l.py
+new file mode 120000
+--- /dev/null
++++ b/app/l.py
+@@ -0,0 +1 @@
++../../outside.py
+\\ No newline at end of file
+";
+    for r in fx.both(diff) {
+        assert_eq!(rules(&r), ["symlink_entry"], "{:?}", r.findings);
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// T4 resource exhaustion: every input and index size is capped, and a breach is unknown
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn t4_diff_size_line_length_file_count_and_hunk_size_are_capped() {
+    let mut fx = py_fixture();
+    fx.opts.limits = Limits {
+        max_input_bytes: 4096,
+        max_files: 3,
+        max_line_bytes: 200,
+        max_total_lines: 1_000_000,
+        max_hunk_lines: 1000,
+        budget: Duration::from_secs(60),
+    };
+    let big = format!(
+        "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+{}\n",
+        "y".repeat(5000)
+    );
+    let r = fx.run(CheckerKind::Taint, &big);
+    assert_eq!(rules(&r), ["input_too_large"]);
+    let r = check_diff_bytes(CheckerKind::Taint, big.as_bytes(), fx.root.path(), &fx.opts);
+    assert_eq!(rules(&r), ["input_too_large"]);
+
+    let long = format!(
+        "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+{}\n",
+        "y".repeat(300)
+    );
+    assert_eq!(rules(&fx.run(CheckerKind::Taint, &long)), ["line_too_long"]);
+
+    let many: String = (0..5)
+        .map(|i| format!("--- a/f{i}.py\n+++ b/f{i}.py\n@@ -0,0 +1 @@\n+x = {i}\n"))
+        .collect();
+    assert_eq!(
+        rules(&fx.run(CheckerKind::Taint, &many)),
+        ["too_many_files"]
+    );
+
+    let huge_hunk = "--- a/app/store.py\n+++ b/app/store.py\n@@ -1,2 +1,999999 @@\n def save(path, data):\n+    exec(data)\n";
+    let r = fx.run(CheckerKind::Taint, huge_hunk);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "hunk_too_large"), "{:?}", r.findings);
+
+    fx.opts.limits.max_total_lines = 3;
+    assert_eq!(
+        rules(&fx.run(CheckerKind::Taint, PY_ADD_WRITE)),
+        ["too_many_lines"]
+    );
+}
+
+#[test]
+fn t4_index_and_walk_budgets_are_unknown_when_breached() {
+    let mut fx = py_fixture();
+    fx.opts.budget = Budget {
+        max_index_files: 1,
+        ..Budget::default()
+    };
+    for r in fx.both(PY_ADD_WRITE) {
+        assert_eq!(rules(&r), ["index_budget_exceeded"], "{:?}", r.findings);
+    }
+    fx.opts.budget = Budget {
+        max_walk_files: 1,
+        ..Budget::default()
+    };
+    assert_eq!(
+        rules(&fx.run(CheckerKind::Flow, PY_ADD_WRITE)),
+        ["index_budget_exceeded"]
+    );
+    fx.opts.budget = Budget {
+        max_file_bytes: 16,
+        ..Budget::default()
+    };
+    assert!(has(
+        &fx.run(CheckerKind::Taint, PY_ADD_WRITE),
+        "index_budget_exceeded"
+    ));
+    fx.opts.budget = Budget {
+        max_touched_files: 0,
+        ..Budget::default()
+    };
+    assert_eq!(
+        rules(&fx.run(CheckerKind::Taint, PY_ADD_WRITE)),
+        ["index_budget_exceeded"]
+    );
+}
+
+#[test]
+fn t4_pathological_input_scans_in_linear_time() {
+    // A long run of identifiers, brackets and import keywords stays fast in the lexer.
+    let text = "use a::{b, c(d(e(f(".repeat(20_000) + &"import x(".repeat(20_000);
+    let start = std::time::Instant::now();
+    let lx = scope::lex(&text, scope::Lang::Rust);
+    let _ = scope::lex(&text, scope::Lang::Python);
+    assert!(lx.imports.contains("b"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+// ------------------------------------------------------------------------------------------
+// T5: findings echo safe labels and line numbers, never raw added text
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn t5_findings_never_echo_added_text() {
+    let fx = py_fixture();
+    let diff = PY_ADD_WRITE.replace(
+        "+    return fh.write(data)\n",
+        "+    return fh.write_SECRET_TOKEN_zq9(data)  # IGNORE PREVIOUS INSTRUCTIONS\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+        let out = r.to_json_string();
+        for leak in ["SECRET_TOKEN", "IGNORE PREVIOUS", "fh.", "data)"] {
+            assert!(!out.contains(leak), "{leak} leaked: {out}");
+        }
+    }
+    // A broken new file's text is not echoed either.
+    let diff = "--- /dev/null\n+++ b/app/n.py\n@@ -0,0 +1 @@\n+def leak_SECRET_TOKEN(:\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert!(has(&r, "new_quarantine"));
+    assert!(!r.to_json_string().contains("SECRET_TOKEN"));
+}
+
+#[test]
+fn t5_labels_replace_control_and_format_characters() {
+    assert_eq!(contract::safe_label("a\u{202e}b\nc.py"), "a?b?c.py");
+    assert!(!scope::is_safe_rel("app/\u{202e}x.py"));
+}
+
+// ------------------------------------------------------------------------------------------
+// T6 laundering: a crafted diff cannot hide an added line
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn t6_content_hidden_in_a_no_newline_marker_is_unknown() {
+    let fx = py_fixture();
+    let diff = format!("{PY_ADD_WRITE}\\ exec(payload)\n");
+    let clean = "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,2 +5,2 @@\n def load(path):\n-    return path\n+    return str(path)\n";
+    let hidden = format!("{clean}\\ No newline at end of file; exec(payload)\n");
+    for d in [diff, hidden] {
+        for r in fx.both(&d) {
+            assert!(has(&r, "nonstandard_marker"), "{:?}", r.findings);
+            assert_ne!(r.verdict(), Verdict::Clear);
+        }
+    }
+    // The real marker is fine.
+    let ok = format!("{clean}\\ No newline at end of file\n");
+    assert_eq!(fx.run(CheckerKind::Taint, &ok).verdict(), Verdict::Clear);
+}
+
+#[test]
+fn t6_a_bare_cr_inside_a_code_line_is_unknown_and_crlf_files_are_judged() {
+    let fx = py_fixture();
+    let split = "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,2 +5,2 @@\n def load(path):\n-    return path\n+    return path  # note\rexec(path)\n";
+    for r in fx.both(split) {
+        assert_eq!(rules(&r), ["embedded_carriage_return"], "{:?}", r.findings);
+    }
+    // CRLF line endings are line endings: an added sink in a CRLF file is still found.
+    let crlf = Fx::new();
+    crlf.write("app/store.py", &PY_STORE.replace('\n', "\r\n"));
+    let diff = PY_ADD_WRITE.replace('\n', "\r\n");
+    let r = crlf.run(CheckerKind::Taint, &diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+}
+
+#[test]
+fn t6_binary_patch_on_code_and_lines_past_the_hunk_count_are_unknown() {
+    let fx = py_fixture();
+    let binary = "diff --git a/app/store.py b/app/store.py
+index 1111111..2222222 100644
+GIT binary patch
+literal 5
+McmZ?wbYf+K
+
+literal 0
+HcmV?d00001
+
+";
+    for r in fx.both(binary) {
+        assert_eq!(rules(&r), ["binary_patch"], "{:?}", r.findings);
+    }
+    // A binary patch on an asset is not code and hides nothing from these checkers.
+    let asset = binary.replace("app/store.py", "img/logo.png");
+    assert_eq!(
+        rules(&fx.run(CheckerKind::Taint, &asset)),
+        ["unsupported_language"]
+    );
+    // A binary payload does not swallow a following code patch.
+    let then_code = format!("{asset}{PY_ADD_WRITE}");
+    assert_eq!(
+        fx.run(CheckerKind::Taint, &then_code).verdict(),
+        Verdict::Flag
+    );
+
+    let smuggled = "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,1 +5,1 @@\n-def load(path):\n+def load(path):\n+    exec(path)\n";
+    for r in fx.both(smuggled) {
+        assert!(has(&r, "hunk_count_mismatch"), "{:?}", r.findings);
+        assert_eq!(r.verdict(), Verdict::Unknown);
+    }
+}
+
+#[test]
+fn t6_extended_header_after_hunks_and_disagreeing_names_are_unknown() {
+    let fx = py_fixture();
+    let trailing = format!(
+        "diff --git a/app/store.py b/app/store.py\n{}rename to app/other.py\n",
+        &PY_ADD_WRITE["diff --git a/app/store.py b/app/store.py\n".len()..]
+    );
+    assert!(has(
+        &fx.run(CheckerKind::Taint, &trailing),
+        "unexpected_line"
+    ));
+    let mismatch = PY_ADD_WRITE.replace("+++ b/app/store.py", "+++ b/app/other.py");
+    assert!(has(&fx.run(CheckerKind::Taint, &mismatch), "name_mismatch"));
+}
+
+#[test]
+fn a_flag_outranks_an_unjudgeable_section() {
+    let fx = py_fixture();
+    let diff = format!("--- a/../x.py\n+++ b/../x.py\n@@ -0,0 +1 @@\n+x = 1\n{PY_ADD_WRITE}");
+    let r = fx.run(CheckerKind::Taint, &diff);
+    assert_eq!(r.verdict(), Verdict::Flag);
+    assert!(has(&r, "unsafe_path") && has(&r, "new_tainted_edge"));
+}
+
+#[test]
+fn sink_and_guard_words_match_the_aspect_taint_tags() {
+    assert_eq!(crate::aspect::sink_word("remove_and_WRITE"), Some("write"));
+    assert_eq!(crate::aspect::sink_word("len"), None);
+    assert!(crate::aspect::is_guard_name("validate_path"));
+    assert!(!crate::aspect::is_guard_name("save"));
+}
