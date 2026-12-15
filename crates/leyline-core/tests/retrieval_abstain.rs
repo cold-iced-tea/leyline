@@ -141,8 +141,13 @@ fn strong_name_evidence_and_negative_controls() {
         assert_eq!(res["matches"][0]["match_kind"], "relaxed");
     }
 
-    // Negative controls: no body op, parameter-only tie, or weak 1-of-4 name overlap must abstain.
+    // Negative controls: arithmetic operator cannot support domain objects (PR #11 H1),
+    // missing operator abstains, no body op, parameter-only tie, or weak 1-of-4 name overlap abstain.
     for q in [
+        "add a user",
+        "add payroll deductions",
+        "add invoice",
+        "multiply invoice",
         "summarize invoice",
         "verify token issuer authority",
         "decode an audio frame header and its sample rate",
@@ -151,6 +156,12 @@ fn strong_name_evidence_and_negative_controls() {
         assert_eq!(res["status"], "not_found", "{q}: {res}");
         assert_eq!(res["do_not_infer"], true, "{q}: {res}");
     }
+
+    // Without the `+` operator in body code, `add two numbers` must abstain.
+    let mut no_op = Repo::new(&[("noop.py", "def add(x, y):\n    pass\n")]);
+    let res_no_op = no_op.find("add two numbers");
+    assert_eq!(res_no_op["status"], "not_found", "{res_no_op}");
+    assert_eq!(res_no_op["do_not_infer"], true, "{res_no_op}");
 }
 
 #[test]
@@ -176,6 +187,26 @@ fn final_e_stemming_and_acronym_splitting() {
         assert_eq!(res["status"], "ok", "{q}: {res}");
         assert_eq!(ids(&res)[0], want, "{q}: {res}");
         assert_eq!(res["matches"][0]["match_kind"], "relaxed", "{q}: {res}");
+    }
+
+    // Conservative inflection: bare roots never drop final `e` (PR #11 M2: `rate` != `rat`, `write` != `writ`).
+    let mut bare = Repo::new(&[(
+        "roots.py",
+        "def rate(data):\n    return data\n\ndef write(data):\n    return data\n",
+    )]);
+    for q in ["rat data ledger", "writ data ledger"] {
+        let res = bare.find(q);
+        assert_eq!(res["status"], "not_found", "{q}: {res}");
+        assert_eq!(res["do_not_infer"], true, "{q}: {res}");
+    }
+    // Inflected positive controls on the same repo still pass.
+    for (q, want) in [
+        ("rating data", "roots.py:rate"),
+        ("writing data", "roots.py:write"),
+    ] {
+        let res = bare.find(q);
+        assert_eq!(res["status"], "ok", "{q}: {res}");
+        assert_eq!(ids(&res)[0], want, "{q}: {res}");
     }
 }
 
@@ -214,6 +245,24 @@ fn unicode_nfc_nfd_turkish_and_german_parity() {
         assert_eq!(res["status"], "ok", "{q}: {res}");
         assert_eq!(ids(&res)[0], "i18n.py:straße", "{q}: {res}");
     }
+
+    // Stacked interior accents (PR #11 M1 Vietnamese `ế` = `e` + U+0302 + U+0301) and interior
+    // combining mark (`re\u{0301}sumer` kills dropping U+0300..036F from combining-mark detection).
+    let mut vn = Repo::new(&[(
+        "vn.py",
+        "def tiếng(menu):\n    return menu\n\ndef résumer(menu):\n    return menu\n",
+    )]);
+    for (q, want) in [
+        ("tiếng menu lookup", "vn.py:tiếng"),
+        ("tie\u{0302}\u{0301}ng menu lookup", "vn.py:tiếng"),
+        ("résumer menu lookup", "vn.py:résumer"),
+        ("re\u{0301}sumer menu lookup", "vn.py:résumer"),
+    ] {
+        let res = vn.find(q);
+        assert_eq!(res["status"], "ok", "{q}: {res}");
+        assert_eq!(ids(&res)[0], want, "{q}: {res}");
+        assert_eq!(res["matches"][0]["match_kind"], "relaxed", "{q}: {res}");
+    }
 }
 
 #[test]
@@ -239,10 +288,11 @@ fn verbatim_code_escape_requires_standalone_case_preserving_identifier() {
     assert_eq!(ids(&verbatim_attr)[0], "app.py:inspect", "{verbatim_attr}");
     assert_eq!(verbatim_attr["matches"][0]["match_kind"], "relaxed");
 
-    // Genuine standalone verbatim identifiers (snake_case, CamelCase, embedded digits) pass.
+    // Genuine standalone verbatim identifiers (snake_case, CamelCase, acronym UPPER-UPPER-lower,
+    // and embedded digits) pass on their own; acronym-only kills disabling the 3-byte window.
     let mut pos = Repo::new(&[(
         "app.py",
-        "def load_settings_file(path):\n    return path\n\ndef readValue():\n    return 1\n\ndef sha256():\n    return 2\n",
+        "def load_settings_file(path):\n    return path\n\ndef readValue():\n    return 1\n\ndef sha256():\n    return 2\n\ndef handle(x):\n    return HTTPResponse(x)\n",
     )]);
     for (q, want) in [
         (
@@ -251,6 +301,10 @@ fn verbatim_code_escape_requires_standalone_case_preserving_identifier() {
         ),
         ("readValue fails under heavy contention", "app.py:readValue"),
         ("sha256 fails under heavy contention", "app.py:sha256"),
+        (
+            "HTTPResponse drops frames during upstream partition",
+            "app.py:handle",
+        ),
     ] {
         let res = pos.find(q);
         assert_eq!(res["status"], "ok", "{q}: {res}");
@@ -287,6 +341,19 @@ fn non_executable_comments_docstrings_strings_and_paths_alone_abstain() {
             "def preview():\n    \"\"\"Example output: compress_archive()\"\"\"\n    return 0\n",
         ),
         ("customer_order_ledger.py", "def sync():\n    pass\n"),
+        // PR #11 H2: one executable code match (`process` / `os.walk`) MUST NOT unlock
+        // TODO comments or string literals (`"module"`) to qualify missing distinguishing concepts.
+        (
+            "payroll_todo.py",
+            "def process(data):\n    # TODO implement payroll tax withholding\n    return data\n",
+        ),
+        (
+            "startproject_test.py",
+            "def test_startproject_permissions(root):\n    os.walk(root)\n    label = \"module\"\n    return label\n",
+        ),
+        // Path segment in FTS5 (`charge/`, `retry/`) MUST NOT qualify missing actions on a class.
+        ("charge/models.py", "class CreditCard:\n    pass\n"),
+        ("retry/policy.py", "class HTTPClient:\n    pass\n"),
     ]);
     for q in [
         "compute customs tariff audit",
@@ -296,11 +363,74 @@ fn non_executable_comments_docstrings_strings_and_paths_alone_abstain() {
         "rotate_certs encrypts vault private data",
         "compress_archive unpacks zip contents",
         "sync ledger order customer invoices",
+        "process payroll tax withholding now",
+        "walk modules",
+        "charge credit card",
+        "http client retry",
     ] {
         let res = r.find(q);
         assert_eq!(res["status"], "not_found", "{q}: {res}");
         assert_eq!(res["do_not_infer"], true, "{q}: {res}");
     }
+
+    // Positive control: executable body code alone (distinct from name/signature/comments)
+    // qualifies when it covers the distinguishing concepts.
+    let mut body_pos = Repo::new(&[(
+        "exec.py",
+        "def run(blob):\n    return verify(checksum(blob))\n",
+    )]);
+    let res = body_pos.find("verify checksum extra");
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(ids(&res)[0], "exec.py:run", "{res}");
+    assert_eq!(res["matches"][0]["match_kind"], "relaxed", "{res}");
+}
+
+#[test]
+fn opposite_polarity_candidates_abstain_in_both_directions() {
+    // 1. with <-> without (uses body/parameter evidence so relaxed FTS OR retrieves the symbol)
+    let mut with_only = Repo::new(&[(
+        "zip.py",
+        "def export_with_compression(export, compression):\n    return compress(export, compression)\n",
+    )]);
+    let neg_without = with_only.find("export without compression");
+    assert_eq!(neg_without["status"], "not_found", "{neg_without}");
+    let pos_with = with_only.find("export with compression");
+    assert_eq!(pos_with["status"], "ok", "{pos_with}");
+    assert_eq!(ids(&pos_with)[0], "zip.py:export_with_compression");
+
+    let mut without_only = Repo::new(&[(
+        "raw.py",
+        "def export_without_compression(export, compression):\n    return export\n",
+    )]);
+    let neg_with = without_only.find("export with compression");
+    assert_eq!(neg_with["status"], "not_found", "{neg_with}");
+    let pos_without = without_only.find("export without compression");
+    assert_eq!(pos_without["status"], "ok", "{pos_without}");
+    assert_eq!(ids(&pos_without)[0], "raw.py:export_without_compression");
+
+    // 2. enable <-> disable
+    let mut dis_only = Repo::new(&[(
+        "cache.py",
+        "def disable_cache(cache):\n    return cache.clear()\n",
+    )]);
+    assert_eq!(dis_only.find("enable cache")["status"], "not_found");
+    assert_eq!(dis_only.find("disable cache")["status"], "ok");
+
+    let mut en_only = Repo::new(&[(
+        "cache.py",
+        "def enable_cache(cache):\n    return cache.init()\n",
+    )]);
+    assert_eq!(en_only.find("disable cache")["status"], "not_found");
+    assert_eq!(en_only.find("enable cache")["status"], "ok");
+
+    // 3. state predicate (`is_closed`) <-> mutating action (`close`)
+    let mut close_only = Repo::new(&[("conn.py", "def close(conn):\n    conn.fd = -1\n")]);
+    assert_eq!(close_only.find("conn is closed")["status"], "not_found");
+    assert_eq!(close_only.find("close conn")["status"], "ok");
+
+    let mut pred_only = Repo::new(&[("conn.py", "def is_closed(conn):\n    return conn.fd < 0\n")]);
+    assert_eq!(pred_only.find("close conn")["status"], "not_found");
+    assert_eq!(pred_only.find("conn is closed")["status"], "ok");
 }
 
 #[test]
