@@ -699,13 +699,17 @@ fn is_stub_symbol(db: &Connection, id: &str) -> Result<bool> {
 
 /// Re-rank a prose query's candidates using the shared tiered evidence model.
 ///
-/// Scans healthy non-file symbols whose normalized name overlaps at least one query concept,
-/// evaluates each with `evidence::evaluate_candidate`, enforces the shared code-backed
-/// qualification, polarity, and stub rules (never letting comments/strings/paths qualify a
-/// candidate), and orders qualified symbols by `CandidateRankKey`. Every promoted hit stays
-/// graded `"relaxed"`.
+/// Scans healthy non-file symbols whose normalized name overlaps at least one query concept
+/// (plus existing FTS hits so they are compared together), evaluates each with
+/// `evidence::evaluate_candidate` using unflattened signatures when needed, discounts
+/// `ExecCode` evidence supplied solely by calling or referencing a stronger matching definition,
+/// enforces the shared code-backed qualification, polarity, and stub rules, and orders qualified
+/// symbols by `CandidateRankKey`. Every promoted hit stays graded `"relaxed"`.
+#[allow(clippy::too_many_arguments)]
 fn rank_by_evidence(
     db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
     qmodel: &QueryModel,
     detail: &str,
     kind: Option<&str>,
@@ -738,54 +742,180 @@ fn rank_by_evidence(
     }
 
     let n = qmodel.concepts.len();
-    let mut stmt = db.prepare_cached(
-        "SELECT n.id,n.name,n.kind,n.file_path,n.is_test,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.quarantined=0 AND n.kind!='file' AND (?1 IS NULL OR n.kind=?1)",
-    )?;
-    let mut rows = stmt.query(params![kind])?;
-    let mut scored: Vec<CandidateRankKey> = Vec::new();
-    while let Some(r) = rows.next()? {
-        let name = r.get_ref(1)?.as_str()?;
-        let norm_name = normalize_prose(name);
-        if !qmodel.name_might_match(&norm_name) {
-            continue;
+    let qualifies = |ev: &evidence::CandidateEvidence| -> bool {
+        if ev.name_cov == 0 || ev.opposite_polarity || ev.missing_polarity_action {
+            return false;
         }
-        let id = r.get_ref(0)?.as_str()?;
-        let path = r.get_ref(3)?.as_str()?;
-        let test = r.get::<_, i64>(4)? != 0 || is_test_path(path);
-        let penalize_test = !wants_test && test;
-        if (has_and_hit || has_non_test_match) && penalize_test {
-            continue;
-        }
-        let sym_kind = r.get_ref(2)?.as_str()?;
-        let sig = r.get_ref(5)?.as_str()?;
-        let body = r.get_ref(6)?.as_str()?;
-        let cand = CandidateInput {
-            id,
-            name,
-            kind: sym_kind,
-            path,
-            sig,
-            body,
-        };
-        let ev = evidence::evaluate_candidate(qmodel, &cand);
-        if ev.name_cov == 0 || ev.opposite_polarity {
-            continue;
-        }
-        if has_non_stub_match && ev.is_stub {
-            continue;
-        }
-        let qualifies = if has_and_hit {
+        if has_and_hit {
             ev.code_cov == n
         } else if matches.is_empty() {
             ev.code_cov == n
                 || (ev.is_callable && ev.code_cov > 0 && ev.code_cov + ev.prefix_unmatched_cov == n)
         } else {
             ev.qualifies_relaxed(qmodel)
-        };
-        if !qualifies {
+        }
+    };
+
+    struct QualifiedCand {
+        id: String,
+        name: String,
+        kind: String,
+        path: String,
+        sig: String,
+        body: String,
+        penalize_test: bool,
+        is_existing: bool,
+        ev: evidence::CandidateEvidence,
+    }
+
+    struct StrongDef {
+        id: String,
+        name: String,
+        path: String,
+        ident_sig_cov: usize,
+        name_cov: usize,
+        penalize_test: bool,
+    }
+
+    let mut stmt = db.prepare_cached(
+        "SELECT n.id,n.name,n.kind,n.file_path,n.is_test,n.start_byte,n.end_byte,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.quarantined=0 AND n.kind!='file' AND (?1 IS NULL OR n.kind=?1)",
+    )?;
+    let mut rows = stmt.query(params![kind])?;
+    let mut qualified: Vec<QualifiedCand> = Vec::new();
+    let mut strong_defs: Vec<StrongDef> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id = r.get_ref(0)?.as_str()?;
+        let is_existing = existing_ids.contains(id);
+        let name = r.get_ref(1)?.as_str()?;
+        if !is_existing {
+            let norm_name = normalize_prose(name);
+            if !qmodel.name_might_match(&norm_name) {
+                continue;
+            }
+        }
+        let path = r.get_ref(3)?.as_str()?;
+        let test = r.get::<_, i64>(4)? != 0 || is_test_path(path);
+        let penalize_test = !wants_test && test;
+        if !is_existing && (has_and_hit || has_non_test_match) && penalize_test {
             continue;
         }
-        scored.push(ev.rank_key(penalize_test, !existing_ids.contains(id), id.to_owned()));
+        let sym_kind = r.get_ref(2)?.as_str()?;
+        let start_byte = r.get::<_, usize>(5)?;
+        let end_byte = r.get::<_, usize>(6)?;
+        let sig = r.get_ref(7)?.as_str()?;
+        let body = r.get_ref(8)?.as_str()?;
+        let sig_for_ev =
+            unflattened_signature(db, root, src_cache, path, (start_byte, end_byte), sig, body);
+        let cand = CandidateInput {
+            id,
+            name,
+            kind: sym_kind,
+            path,
+            sig: sig_for_ev.as_ref(),
+            body,
+        };
+        let ev = evidence::evaluate_candidate(qmodel, &cand);
+        if ev.opposite_polarity {
+            continue;
+        }
+        let passes = qualifies(&ev) && !(has_non_stub_match && ev.is_stub);
+        let is_strong_def = !ev.is_stub
+            && !ev.missing_polarity_action
+            && ev.name_cov > 0
+            && (passes || is_existing || ev.qualifies_relaxed(qmodel));
+        if is_strong_def {
+            strong_defs.push(StrongDef {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                path: path.to_owned(),
+                ident_sig_cov: ev.ident_sig_cov,
+                name_cov: ev.name_cov,
+                penalize_test,
+            });
+        }
+        if passes {
+            qualified.push(QualifiedCand {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                kind: sym_kind.to_owned(),
+                path: path.to_owned(),
+                sig: sig_for_ev.into_owned(),
+                body: body.to_owned(),
+                penalize_test,
+                is_existing,
+                ev,
+            });
+        }
+    }
+    if qualified.is_empty() {
+        return Ok(matches);
+    }
+
+    // Discount `ExecCode` evidence supplied solely by calling or referencing a stronger
+    // matching definition, so a caller does not displace the defining routine.
+    let mut scored: Vec<CandidateRankKey> = Vec::with_capacity(qualified.len());
+    for mut qcand in qualified {
+        if !qcand.body.is_empty() && !strong_defs.is_empty() {
+            let body_tokens = evidence::executable_body_tokens(&qcand.path, &qcand.body);
+            let mut calls_targets: Option<HashSet<String>> = None;
+            let mut excluded: HashSet<&str> = HashSet::new();
+            for def in &strong_defs {
+                if def.id == qcand.id || def.name == qcand.name {
+                    continue;
+                }
+                if def.penalize_test && !qcand.penalize_test {
+                    continue;
+                }
+                if (def.ident_sig_cov, def.name_cov) <= (qcand.ev.ident_sig_cov, qcand.ev.name_cov)
+                    || def.name_cov < qcand.ev.name_cov
+                {
+                    continue;
+                }
+                if !body_tokens.contains(def.name.as_str()) {
+                    continue;
+                }
+                let linked = if def.path == qcand.path || def.name_cov >= 2 {
+                    true
+                } else {
+                    let targets = match calls_targets.as_ref() {
+                        Some(t) => t,
+                        None => {
+                            let set = db
+                                .prepare_cached(
+                                    "SELECT dst_id FROM edges WHERE src_id=?1 AND kind='CALLS'",
+                                )?
+                                .query_map([&qcand.id], |r| r.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<HashSet<_>>>()?;
+                            calls_targets.insert(set)
+                        }
+                    };
+                    targets.contains(def.id.as_str())
+                };
+                if linked {
+                    excluded.insert(def.name.as_str());
+                }
+            }
+            if !excluded.is_empty() {
+                let cand_input = CandidateInput {
+                    id: &qcand.id,
+                    name: &qcand.name,
+                    kind: &qcand.kind,
+                    path: &qcand.path,
+                    sig: &qcand.sig,
+                    body: &qcand.body,
+                };
+                qcand.ev =
+                    evidence::evaluate_candidate_excluding_callees(qmodel, &cand_input, &excluded);
+                if !qualifies(&qcand.ev) {
+                    continue;
+                }
+            }
+        }
+        scored.push(
+            qcand
+                .ev
+                .rank_key(qcand.penalize_test, !qcand.is_existing, qcand.id),
+        );
     }
     if scored.is_empty() {
         return Ok(matches);
@@ -928,7 +1058,16 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         .iter()
         .any(|m| m.get("match_kind").is_none() && m["symbol_id"].as_str() == Some(q));
     if q.contains(char::is_whitespace) && !exact_full_id && !q.contains("::") {
-        matches = rank_by_evidence(db, &qmodel, detail, kind, limit, matches)?;
+        matches = rank_by_evidence(
+            db,
+            root,
+            &mut src_cache,
+            &qmodel,
+            detail,
+            kind,
+            limit,
+            matches,
+        )?;
     }
     if matches.is_empty() {
         let quarantined_matches = find_candidates(

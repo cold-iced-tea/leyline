@@ -711,3 +711,173 @@ fn off_topic_queries_still_abstain_with_name_ranking() {
         assert_eq!(res["do_not_infer"], true, "{q} {res}");
     }
 }
+
+#[test]
+fn rust_struct_field_comments_do_not_outrank_getter() {
+    // High 1 (PR 12 rayon shape): field comment `/// The number of threads...` on
+    // ThreadPoolBuilder must not supply IdentSig credit for `number` and displace
+    // ThreadPool::current_num_threads.
+    let mut r = Repo::new(&[
+        (
+            "src/lib.rs",
+            r#"
+pub struct ThreadPoolBuilder {
+    /// The number of threads in the thread pool.
+    num_threads: usize,
+    /// The thread we're building from will also be part of the pool.
+    use_current_thread: bool,
+    stack_size: Option<usize>,
+}
+"#,
+        ),
+        (
+            "src/thread_pool/mod.rs",
+            r#"
+pub struct ThreadPool;
+impl ThreadPool {
+    /// Returns the current number of threads in the pool.
+    pub fn current_num_threads(&self) -> usize {
+        4
+    }
+}
+"#,
+        ),
+    ]);
+    let res = r.find("current number of threads", "preview");
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(
+        ids(&res)[0],
+        "src/thread_pool/mod.rs:ThreadPool::current_num_threads",
+        "{res}"
+    );
+    // Positive control: real field names after stripped field comments remain searchable
+    // (`builder` alone is 1/3; preserving `stack_size` after `///` comments reaches 3/3).
+    let field_hit = r.find("builder stack size", "preview");
+    assert_eq!(field_hit["status"], "ok", "{field_hit}");
+    assert_eq!(
+        ids(&field_hit)[0],
+        "src/lib.rs:ThreadPoolBuilder",
+        "{field_hit}"
+    );
+}
+
+#[test]
+fn defining_routine_outranks_caller_that_only_uses_it() {
+    // High 7 witness 1 (Rich shape): Console::is_dumb_terminal must rank ahead of
+    // Console::_detect_color_system, both when the definition has a matching docstring
+    // (`body` AND hit) and when neither has a docstring (relaxed ranking).
+    let rich_with_doc = r#"
+class Console:
+    def _detect_color_system(self):
+        """Detect color system from env vars."""
+        if not self.is_terminal or self.is_dumb_terminal:
+            return None
+        return "standard"
+
+    @property
+    def is_dumb_terminal(self):
+        """Detect dumb terminal."""
+        term = self._environ.get("TERM", "")
+        return self.is_terminal and term in ("dumb", "unknown")
+"#;
+    let mut rich_doc = Repo::new(&[("rich/console.py", rich_with_doc)]);
+    let res_doc = rich_doc.find("detect dumb terminal", "preview");
+    assert_eq!(res_doc["status"], "ok", "{res_doc}");
+    assert_eq!(
+        ids(&res_doc)[0],
+        "rich/console.py:Console::is_dumb_terminal",
+        "{res_doc}"
+    );
+
+    let rich_no_doc = r#"
+class Console:
+    def _detect_color_system(self):
+        if not self.is_terminal or self.is_dumb_terminal:
+            return None
+        return "standard"
+
+    @property
+    def is_dumb_terminal(self):
+        term = self._environ.get("TERM", "")
+        return self.is_terminal and term in ("dumb", "unknown")
+"#;
+    let mut rich_plain = Repo::new(&[("rich/console.py", rich_no_doc)]);
+    let res_plain = rich_plain.find("detect dumb terminal", "preview");
+    assert_eq!(res_plain["status"], "ok", "{res_plain}");
+    assert_eq!(
+        ids(&res_plain)[0],
+        "rich/console.py:Console::is_dumb_terminal",
+        "{res_plain}"
+    );
+
+    // High 7 witness 2 (Leyline shape): expand_use_tree must rank ahead of its caller
+    // parse_rust_use_declaration even though the caller also has a local `paths` variable.
+    let graph_rs = r#"
+pub fn parse_rust_use_declaration(raw: &str) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    expand_use_tree(raw, &mut paths);
+    paths
+}
+
+pub fn expand_use_tree(root_tree: &str, out: &mut Vec<Vec<String>>) {
+    let cleaned = clean_rust_segment(root_tree);
+    out.push(vec![cleaned.to_owned()]);
+}
+
+fn clean_rust_segment(seg: &str) -> &str {
+    seg.trim()
+}
+"#;
+    let mut ley = Repo::new(&[("src/graph.rs", graph_rs)]);
+    let res_ley = ley.find("expand a nested rust use tree into flat paths", "preview");
+    assert_eq!(res_ley["status"], "ok", "{res_ley}");
+    assert_eq!(
+        ids(&res_ley)[0],
+        "src/graph.rs:expand_use_tree",
+        "{res_ley}"
+    );
+
+    // Cross-file CALLS-edge discounting (1-concept callee name with stronger IdentSig):
+    // `a_caller.rs:handle` reaches 4/4 only by calling `z_helper.rs:verify`; the `CALLS` edge
+    // discounts `verify`, tying at 3/4 so `verify` (`ident_sig_cov = 3 > 2`) wins.
+    let mut cross = Repo::new(&[
+        (
+            "src/a_caller.rs",
+            "use crate::z_helper::verify;\npub fn handle(schema: &str) -> bool { let rule = schema; verify(schema, rule) }\n",
+        ),
+        (
+            "src/z_helper.rs",
+            "pub fn verify(schema: &str, rule: &str) -> bool { !schema.is_empty() && !rule.is_empty() }\n",
+        ),
+    ]);
+    let res_cross = cross.find("handle verify schema rule", "preview");
+    assert_eq!(res_cross["status"], "ok", "{res_cross}");
+    assert_eq!(ids(&res_cross)[0], "src/z_helper.rs:verify", "{res_cross}");
+
+    // Positive control: calling a weaker qualifying helper (`read_file`, 1 name concept, 2/3 code)
+    // must NOT discount a stronger caller (`z_cfg.rs:load_config`, 2 name concepts, 3/3 code)
+    // below an earlier rival (`a_cfg.rs:load_config`, 2/3 code).
+    let mut pos = Repo::new(&[
+        (
+            "src/a_cfg.rs",
+            "pub fn load_config(data: &str) -> String { data.to_owned() }\n",
+        ),
+        (
+            "src/z_cfg.rs",
+            "pub fn load_config(data: &str) -> String { read_file(data) }\npub fn read_file(config: &str) -> String { config.to_owned() }\n",
+        ),
+    ]);
+    let res_pos = pos.find("load config file", "preview");
+    assert_eq!(res_pos["status"], "ok", "{res_pos}");
+    assert_eq!(ids(&res_pos)[0], "src/z_cfg.rs:load_config", "{res_pos}");
+
+    // Empty-recovery prefix match must still enforce code-backed polarity action (`disable`):
+    // a 4-char prefix (`disa`) in an unrelated identifier must not recover a consumer.
+    let mut prefix_neg = Repo::new(&[(
+        "src/retry.rs",
+        "pub fn disa_retry_budget() -> bool { true }\n",
+    )]);
+    let miss = prefix_neg.find("disable retry budget", "preview");
+    assert_eq!(miss["status"], "not_found", "{miss}");
+    assert_eq!(miss["do_not_infer"], true, "{miss}");
+}
