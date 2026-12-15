@@ -228,7 +228,7 @@ fn try_char_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Mask comments and string/char literals with ASCII spaces while preserving exact byte offsets
 /// of every real code character on each line.
-fn mask_non_code_per_line(lines: &[&str], is_python: bool) -> Vec<String> {
+pub(crate) fn mask_non_code_per_line(lines: &[&str], is_python: bool) -> Vec<String> {
     let mut state = LexState::Code;
     let mut out = Vec::with_capacity(lines.len());
 

@@ -264,9 +264,87 @@ pub fn read(db: &Connection, root: &Path, id: &str, imports: bool) -> Result<V> 
     }
     Ok(v)
 }
+/// Combining diacritical mark (kept attached to its base letter during tokenization,
+/// and dropped during prose normalization to match SQLite FTS5 `unicode61` diacritic folding).
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_token_char(c: char, keep_colon: bool) -> bool {
+    c.is_alphanumeric() || c == '_' || is_combining_mark(c) || (keep_colon && c == ':')
+}
+
+fn split_lexical_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !is_token_char(c, false))
+        .filter(|s| !s.is_empty())
+}
+
+/// Strip combining marks from a token before quoting it for SQLite FTS5, so NFC (`café`)
+/// and NFD (`cafe\u{0301}`) reach `unicode61` identically.
+fn strip_combining_marks(s: &str) -> String {
+    s.chars().filter(|&c| !is_combining_mark(c)).collect()
+}
+
+/// Fold a precomposed accented Latin scalar to its lowercase ASCII base, matching SQLite
+/// FTS5 `unicode61` diacritic removal while keeping distinct letters such as Turkish dotless `ı`
+/// (`U+0131`) separate from `i`.
+fn fold_latin_diacritic(c: char) -> Option<char> {
+    match c {
+        'À'..='Å' | 'à'..='å' | 'Ā'..='ą' => Some('a'),
+        'Ç' | 'ç' | 'Ć'..='č' => Some('c'),
+        'Ď'..='đ' => Some('d'),
+        'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' => Some('e'),
+        'Ĝ'..='ģ' => Some('g'),
+        'Ĥ'..='ħ' => Some('h'),
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' => Some('i'),
+        'Ĵ' | 'ĵ' => Some('j'),
+        'Ķ' | 'ķ' => Some('k'),
+        'Ĺ'..='ł' => Some('l'),
+        'Ñ' | 'ñ' | 'Ń'..='ň' => Some('n'),
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō'..='ő' => Some('o'),
+        'Ŕ'..='ř' => Some('r'),
+        'Ś'..='š' => Some('s'),
+        'Ţ'..='ŧ' => Some('t'),
+        'Ù'..='Ü' | 'ù'..='ü' | 'Ũ'..='ų' => Some('u'),
+        'Ŵ' | 'ŵ' => Some('w'),
+        'Ý' | 'ý' | 'ÿ' | 'Ŷ'..='Ÿ' => Some('y'),
+        'Ź'..='ž' => Some('z'),
+        _ => None,
+    }
+}
+
+/// Shared prose normalizer: strips combining marks, folds Latin diacritics (matching FTS5
+/// `unicode61`), folds German `ß`/`ẞ` to `ss`, and lowercases while dropping combining marks
+/// emitted by case conversion (such as `İ` -> `i\u{0307}` -> `i`). Never used for verbatim
+/// code-identifier matching.
+fn normalize_prose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, 'ß' | 'ẞ') {
+            out.push_str("ss");
+        } else if let Some(base) = fold_latin_diacritic(c) {
+            out.push(base);
+        } else {
+            for lc in c.to_lowercase() {
+                if !is_combining_mark(lc) {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn query_tokens_with_fallback(q: &str, keep_colon: bool) -> (Vec<&str>, bool) {
     let raw: Vec<&str> = q
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && (!keep_colon || c != ':'))
+        .split(|c: char| !is_token_char(c, keep_colon))
         .filter(|s| !s.is_empty())
         .collect();
     if !q.contains(' ') {
@@ -277,7 +355,7 @@ fn query_tokens_with_fallback(q: &str, keep_colon: bool) -> (Vec<&str>, bool) {
         .copied()
         .filter(|s| {
             !matches!(
-                s.to_lowercase().as_str(),
+                normalize_prose(s).as_str(),
                 "find" | "show" | "me" | "the" | "please" | "function" | "where" | "is"
             )
         })
@@ -295,10 +373,11 @@ fn fts_terms(tokens: &[&str], prefix: bool, op: &str) -> String {
     tokens
         .iter()
         .map(|s| {
+            let clean = strip_combining_marks(s);
             if prefix {
-                format!("\"{s}\"*")
+                format!("\"{clean}\"*")
             } else {
-                format!("\"{s}\"")
+                format!("\"{clean}\"")
             }
         })
         .collect::<Vec<_>>()
@@ -384,12 +463,12 @@ fn is_stopword(w: &str) -> bool {
 fn relaxed_tokens(q: &str) -> Vec<&str> {
     let mut seen = HashSet::new();
     let mut out = vec![];
-    for tok in q.split(|c: char| !c.is_alphanumeric() && c != '_') {
+    for tok in split_lexical_tokens(q) {
         if tok.len() < 3 {
             continue;
         }
-        let lower = tok.to_lowercase();
-        if is_stopword(&lower) || !seen.insert(lower) {
+        let norm = normalize_prose(tok);
+        if is_stopword(&norm) || !seen.insert(norm) {
             continue;
         }
         out.push(tok);
@@ -401,8 +480,9 @@ fn relaxed_pool(limit: u64) -> u64 {
     limit.saturating_mul(4).clamp(20, 200)
 }
 
-/// A code-shaped query token (`snake_case`, `CamelCase`, digits inside a word) names one
-/// identifier rather than an English word, so finding it verbatim is evidence on its own.
+/// A code-shaped query token (`snake_case`, `CamelCase`, `HTTPResponse`, digits inside a word)
+/// names one identifier rather than an English word, so finding it verbatim as a standalone
+/// identifier in executable code or the symbol name is evidence on its own.
 fn is_code_shaped(tok: &str) -> bool {
     let b = tok.as_bytes();
     tok.trim_matches('_').contains('_')
@@ -410,50 +490,104 @@ fn is_code_shaped(tok: &str) -> bool {
             (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
                 || (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
         })
+        || b.windows(3).any(|w| {
+            w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+        })
 }
 
-/// Drop a short plural or verb suffix so `obstructions` meets `obstruction`, `parsed` meets `parse`.
-fn light_stem(w: &str) -> &str {
-    for suf in ["ing", "es", "ed", "s"] {
+/// Canonical stem grouping English inflectional variants of one concept without breaking
+/// final-`e` words: `parse`/`parses`/`parsed`/`parsing` -> `pars`, `file`/`files` -> `fil`,
+/// `save`/`saves`/`saved`/`saving` -> `sav`, `query`/`queries`/`queried` -> `query`,
+/// `render`/`renders`/`rendering` -> `render`, `pass`/`passes` -> `pass`.
+fn canonical_stem(w: &str) -> String {
+    if let Some(base) = w.strip_suffix("ies").or_else(|| w.strip_suffix("ied"))
+        && base.chars().count() >= 3
+    {
+        return format!("{base}y");
+    }
+    for suf in ["ing", "ed", "es", "s"] {
         if let Some(stem) = w.strip_suffix(suf)
-            && stem.len() >= 3
+            && stem.chars().count() >= 3
         {
-            return stem;
+            if suf == "s" && (stem.ends_with('s') || stem.ends_with('u')) {
+                continue;
+            }
+            if let Some(no_e) = stem.strip_suffix('e')
+                && no_e.chars().count() >= 3
+            {
+                return no_e.to_owned();
+            }
+            return stem.to_owned();
         }
     }
-    w
+    if let Some(no_e) = w.strip_suffix('e')
+        && no_e.chars().count() >= 3
+    {
+        return no_e.to_owned();
+    }
+    w.to_owned()
 }
 
-/// The lowercase words of `text`, with identifiers also split at `_` and camel-case humps.
-fn text_words(text: &str, out: &mut HashSet<String>) {
-    for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if tok.is_empty() {
+/// Split one identifier token (`snake_case`, `CamelCase`, `parseHTTPResponse`, `sha256`)
+/// into prose-normalized pieces at `_`, camel humps, acronym ends, and letter/digit boundaries.
+fn ident_pieces(tok: &str) -> Vec<String> {
+    let chars: Vec<char> = tok.chars().filter(|&c| !is_combining_mark(c)).collect();
+    let mut pieces = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            if !cur.is_empty() {
+                pieces.push(normalize_prose(&std::mem::take(&mut cur)));
+            }
             continue;
         }
-        out.insert(tok.to_lowercase());
-        let mut word = String::new();
-        let mut prev: Option<char> = None;
-        for c in tok.chars() {
-            let hump = prev.is_some_and(|p| p.is_lowercase() && c.is_uppercase());
-            if c == '_' || hump {
-                if !word.is_empty() {
-                    out.insert(light_stem(&word).to_owned());
-                }
-                word.clear();
-            }
-            if c != '_' {
-                word.extend(c.to_lowercase());
-            }
-            prev = Some(c);
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1).copied();
+        let boundary = prev.is_some_and(|p| {
+            p != '_'
+                && ((p.is_lowercase() && c.is_uppercase())
+                    || (p.is_uppercase()
+                        && c.is_uppercase()
+                        && next.is_some_and(char::is_lowercase))
+                    || (p.is_alphabetic() && c.is_ascii_digit())
+                    || (p.is_ascii_digit() && c.is_alphabetic()))
+        });
+        if boundary && !cur.is_empty() {
+            pieces.push(normalize_prose(&std::mem::take(&mut cur)));
         }
-        if !word.is_empty() {
-            out.insert(light_stem(&word).to_owned());
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        pieces.push(normalize_prose(&cur));
+    }
+    pieces
+}
+
+/// Insert normalized canonical concepts for every lexical token in `text`, keeping the
+/// unsplit token, `_`-delimited segments, and camel/acronym/digit pieces.
+fn concept_words(text: &str, out: &mut HashSet<String>) {
+    for tok in split_lexical_tokens(text) {
+        let norm = normalize_prose(tok);
+        if !norm.is_empty() {
+            out.insert(canonical_stem(&norm));
+        }
+        for seg in tok.split('_') {
+            if !seg.is_empty() {
+                let seg_norm = normalize_prose(seg);
+                if !seg_norm.is_empty() {
+                    out.insert(canonical_stem(&seg_norm));
+                }
+            }
+        }
+        for piece in ident_pieces(tok) {
+            if !piece.is_empty() {
+                out.insert(canonical_stem(&piece));
+            }
         }
     }
 }
 
-/// Words that say what kind of code is wanted (`the function that …`, `helper class for …`)
-/// rather than what it does. They are not evidence for or against a candidate.
+/// Language-construct nouns that name what kind of symbol is wanted rather than what it does.
 fn is_code_meta_word(w: &str) -> bool {
     matches!(
         w,
@@ -470,64 +604,213 @@ fn is_code_meta_word(w: &str) -> bool {
             | "enum"
             | "type"
             | "types"
+            | "interface"
             | "module"
             | "symbol"
             | "code"
             | "helper"
             | "helpers"
             | "routine"
-            | "implementation"
-            | "implements"
-            | "defined"
-            | "definition"
-            | "named"
-            | "called"
-            | "responsible"
     )
+}
+
+/// True when a matched symbol-name concept names an arithmetic operation whose operator
+/// appears in the symbol's executable body code (e.g. `add` backed by `+`).
+fn has_matching_op(matched_name: &HashSet<&str>, body_code: &str) -> bool {
+    let bytes = body_code.as_bytes();
+    let has_op = |op: u8| -> bool {
+        bytes.iter().enumerate().any(|(i, &b)| {
+            if b != op {
+                return false;
+            }
+            let prev = i.checked_sub(1).map(|j| bytes[j]);
+            let next = bytes.get(i + 1).copied();
+            match op {
+                b'-' => next != Some(b'>') && prev != Some(b'-') && next != Some(b'-'),
+                b'+' => prev != Some(b'+') && next != Some(b'+'),
+                _ => true,
+            }
+        })
+    };
+    (matched_name
+        .iter()
+        .any(|w| matches!(*w, "add" | "sum" | "plus"))
+        && has_op(b'+'))
+        || (matched_name
+            .iter()
+            .any(|w| matches!(*w, "sub" | "subtract" | "minus"))
+            && has_op(b'-'))
+        || (matched_name
+            .iter()
+            .any(|w| matches!(*w, "mul" | "multiply" | "product"))
+            && has_op(b'*'))
+        || (matched_name
+            .iter()
+            .any(|w| matches!(*w, "div" | "divid" | "quotient"))
+            && has_op(b'/'))
+        || (matched_name
+            .iter()
+            .any(|w| matches!(*w, "mod" | "modulo" | "remainder"))
+            && has_op(b'%'))
 }
 
 /// Whether a relaxed (any-word) candidate is a confident answer to the prose query.
 ///
-/// The OR fallback matches a candidate on any single word, so a description of something the
-/// repository does not contain still returns its most common word's owners. A candidate is
-/// kept only when its ID, signature and body cover a strict majority of the query's content
-/// words, or contain one of its code-shaped tokens verbatim. Otherwise `find` abstains.
+/// Evidence is separated by source:
+/// - **Verbatim code-token escape**: a code-shaped query token (`snake_case`, `CamelCase`,
+///   embedded-digit identifier) must appear verbatim (case-preserving, standalone) in the
+///   symbol's name, owner scope, or executable code — never as a fragment of another identifier,
+///   never in a comment/docstring/string literal, and never only in the filename.
+/// - **Prose concept evidence**: query tokens are normalized (shared with FTS5 diacritic
+///   handling), stemmed with final-`e` preservation, and deduplicated after stemming so
+///   inflectional variants count once. Candidate evidence excludes the filename and requires at
+///   least one concept matched in the symbol's name, owner scope, or executable code (so
+///   comment-, docstring-, or string-only matches abstain). A candidate passes on a strict
+///   majority, or at >= 50% when backed by a multiword name match (`name_cov >= 2`) or a name
+///   match plus an executable body operation, or when a matched arithmetic name is backed by its
+///   operator in executable code.
 fn relaxed_hit_is_confident(db: &Connection, id: &str, tokens: &[&str]) -> Result<bool> {
     if tokens.is_empty() {
         return Ok(false);
     }
-    let Some((sig, body)) = db
+    let Some((name, path, sig, body)) = db
         .prepare_cached(
-            "SELECT coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?",
+            "SELECT n.name,n.file_path,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?",
         )?
-        .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
         .optional()?
     else {
         return Ok(false);
     };
-    let mut words = HashSet::new();
-    for text in [id, sig.as_str(), body.as_str()] {
-        text_words(text, &mut words);
-    }
-    let content: Vec<&str> = tokens
-        .iter()
-        .copied()
-        .filter(|t| !is_code_meta_word(&t.to_lowercase()))
-        .collect();
-    let tokens = if content.is_empty() { tokens } else { &content };
-    let mut covered = 0;
-    for tok in tokens {
-        let lower = tok.to_lowercase();
-        if words.contains(&lower) {
-            if is_code_shaped(tok) {
-                return Ok(true);
-            }
-            covered += 1;
-        } else if words.contains(light_stem(&lower)) {
-            covered += 1;
+    let is_python = path.ends_with(".py");
+    let owner_scope = id
+        .split_once(':')
+        .and_then(|(_, scope)| scope.rsplit_once("::").map(|(owner, _)| owner))
+        .unwrap_or("");
+    let sig_stripped = crate::marain::strip_docstrings_from_signature(&sig);
+    let sig_code = if is_python {
+        crate::foil::mask_non_code_per_line(&[sig_stripped.as_str()], true).join("\n")
+    } else {
+        sig_stripped
+    };
+    let body_lines: Vec<&str> = body.lines().collect();
+    let body_code = crate::foil::mask_non_code_per_line(&body_lines, is_python).join("\n");
+
+    // 1. Standalone, case-preserving verbatim code-token escape (executable code + name only).
+    let mut exact_code_idents: HashSet<&str> = HashSet::new();
+    for text in [
+        name.as_str(),
+        owner_scope,
+        sig_code.as_str(),
+        body_code.as_str(),
+    ] {
+        for tok in split_lexical_tokens(text) {
+            exact_code_idents.insert(tok);
         }
     }
-    Ok(covered * 2 > tokens.len())
+    for &tok in tokens {
+        if is_code_shaped(tok) && exact_code_idents.contains(tok) {
+            return Ok(true);
+        }
+    }
+
+    // 2. Deduplicated canonical prose concepts (meta-words dropped unless all are meta).
+    let non_meta: Vec<String> = tokens
+        .iter()
+        .map(|t| normalize_prose(t))
+        .filter(|n| !n.is_empty() && !is_code_meta_word(n))
+        .collect();
+    let base_norms: Vec<String> = if non_meta.is_empty() {
+        tokens
+            .iter()
+            .map(|t| normalize_prose(t))
+            .filter(|n| !n.is_empty())
+            .collect()
+    } else {
+        non_meta
+    };
+    let mut concepts: Vec<String> = Vec::new();
+    for norm in base_norms {
+        let c = canonical_stem(&norm);
+        if !concepts.contains(&c) {
+            concepts.push(c);
+        }
+    }
+    if concepts.is_empty() {
+        return Ok(false);
+    }
+
+    // 3. Candidate evidence channels (filename excluded; comments/strings separated from code).
+    let mut name_concepts = HashSet::new();
+    concept_words(&name, &mut name_concepts);
+    let name_piece_count = ident_pieces(&name)
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| canonical_stem(&p))
+        .collect::<HashSet<_>>()
+        .len();
+
+    let mut sig_and_owner_concepts = name_concepts.clone();
+    concept_words(owner_scope, &mut sig_and_owner_concepts);
+    concept_words(&sig_code, &mut sig_and_owner_concepts);
+
+    let mut body_code_concepts = HashSet::new();
+    concept_words(&body_code, &mut body_code_concepts);
+
+    let mut all_concepts = sig_and_owner_concepts.clone();
+    all_concepts.extend(body_code_concepts.iter().cloned());
+    concept_words(&sig, &mut all_concepts);
+    concept_words(&body, &mut all_concepts);
+
+    let mut matched_name: HashSet<&str> = HashSet::new();
+    let mut code_cov = 0usize;
+    let mut body_only_cov = 0usize;
+    let mut total_cov = 0usize;
+    for c in &concepts {
+        let in_name = name_concepts.contains(c);
+        let in_sig_or_owner = sig_and_owner_concepts.contains(c);
+        let in_body_code = body_code_concepts.contains(c);
+        if in_name {
+            matched_name.insert(c.as_str());
+        }
+        if in_sig_or_owner || in_body_code {
+            code_cov += 1;
+        }
+        if in_body_code && !in_sig_or_owner {
+            body_only_cov += 1;
+        }
+        if all_concepts.contains(c) {
+            total_cov += 1;
+        }
+    }
+    if code_cov == 0 {
+        return Ok(false);
+    }
+    let n = concepts.len();
+    let name_cov = matched_name.len();
+    let strong_name = name_piece_count > 0 && name_cov * 2 > name_piece_count;
+    if total_cov * 2 > n {
+        return Ok(true);
+    }
+    if strong_name && total_cov * 2 >= n && (name_cov >= 2 || (name_cov >= 1 && body_only_cov >= 1))
+    {
+        return Ok(true);
+    }
+    if strong_name
+        && name_cov >= 1
+        && has_matching_op(&matched_name, &body_code)
+        && (total_cov + 1) * 2 > n
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
