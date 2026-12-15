@@ -74,7 +74,7 @@ pub fn compact_wal_segments(segments: &[u64]) -> usize {
     segments.len()
 }
 
-pub fn flush(buffer: &mut Vec<u8>) {
+pub fn stash(buffer: &mut Vec<u8>) {
     buffer.clear();
 }
 """,
@@ -88,7 +88,7 @@ def inspect_digest(record):
 def bytebuffer():
     return bytearray()
 
-def close(handle):
+def prune(handle):
     return handle.shutdown()
 
 def disabled_export():
@@ -126,8 +126,8 @@ CASES: list[tuple[str, str, str | None]] = [
     ("define", "resolve_route", "src/router.rs:RouteTable::resolve_route"),
     ("define", "compact_wal_segments", "src/storage.rs:compact_wal_segments"),
     ("define", "aggregate", "pkg/metrics.py:aggregate"),
-    ("define", "close", "pkg/metrics.py:close"),
-    ("define", "flush", "src/storage.rs:flush"),
+    ("define", "prune", "pkg/metrics.py:prune"),
+    ("define", "stash", "src/storage.rs:stash"),
     ("define", "subtract", "src/scheduler.rs:subtract"),
     # --- 15 positive prose / inflection / acronym / code-token / name-weight ---
     ("positive", "pick the next runnable job from queue", "src/scheduler.rs:pick_next_job"),
@@ -136,15 +136,15 @@ CASES: list[tuple[str, str, str | None]] = [
     ("positive", "match a path against registered route prefixes", "src/router.rs:RouteTable::resolve_route"),
     ("positive", "parse JSON payload raw", "src/codec.rs:parseJSONPayload"),
     ("positive", "JSON payload trim", "src/codec.rs:parseJSONPayload"),
-    ("positive", "closes the handle cleanly", "pkg/metrics.py:close"),
-    ("positive", "closing handle shutdown", "pkg/metrics.py:close"),
-    ("positive", "flushing the buffer clears it", "src/storage.rs:flush"),
+    ("positive", "prunes the handle cleanly", "pkg/metrics.py:prune"),
+    ("positive", "pruning handle shutdown", "pkg/metrics.py:prune"),
+    ("positive", "stashing the buffer clears it", "src/storage.rs:stash"),
     ("positive", "aggregate the sum of a stream of values", "pkg/metrics.py:aggregate"),
     ("positive", "subtract two numbers", "src/scheduler.rs:subtract"),
     ("positive", "compute retry backoff for a failure", "src/scheduler.rs:schedule_retry_backoff"),
     ("positive", "blake3_digest fails on empty byte slices", "src/codec.rs:blake3_digest"),
     ("positive", "inspect_digest returns crc32_checksum for corrupted archive", "pkg/metrics.py:inspect_digest"),
-    ("positive", "helper function for flush buffer", "src/storage.rs:flush"),
+    ("positive", "helper function for stash buffer", "src/storage.rs:stash"),
     # --- 5 Unicode / i18n spelling probes ---
     ("unicode", "résumé entries list", "pkg/i18n.py:résumé"),
     ("unicode", "re\u0301sume\u0301 entries list", "pkg/i18n.py:résumé"),
@@ -155,12 +155,12 @@ CASES: list[tuple[str, str, str | None]] = [
     ("negative", "schedule airline crew rotations across international hubs", None),
     ("negative", "encode a h265 video keyframe with chroma subsampling", None),
     ("negative", "compact clay soil beneath a concrete bridge abutment", None),
-    ("negative", "flush copper heating radiators before winter frost", None),
-    ("negative", "close mortgage escrow title insurance documents", None),
+    ("negative", "stash copper heating radiators before winter frost", None),
+    ("negative", "prune mortgage escrow title insurance documents", None),
     ("negative", "aggregate quarterly agricultural soybean harvest yields", None),
     ("negative", "aggregate invoice", None),
-    ("negative", "flush flush ledger", None),
-    ("negative", "flushing flushes ledger", None),
+    ("negative", "stash stash ledger", None),
+    ("negative", "stashing stashes ledger", None),
     ("negative", "dispatch warehouse inventory billing ledger", None),
     ("negative", "inspect crc32 verify remote firmware attestation", None),
     ("negative", "byteBuffer manages zero copy dma rings", None),
@@ -173,6 +173,10 @@ CASES: list[tuple[str, str, str | None]] = [
     ("negative", "subtract greenhouse carbon offset credits annually", None),
     ("negative", "route transoceanic submarine fiber optic cables", None),
 ]
+
+
+# Frozen SHA-256 over canonical JSON of {"files": FILES, "cases": CASES}.
+GOLD_DIGEST = "ad9855526f738c070e1f9ff29fb139d4b3d0ed279bb643305dd0b181ce0d6f2d"
 
 
 def run_cli(binary: str, root: Path, db: Path, *args: str) -> dict:
@@ -195,7 +199,11 @@ def main() -> int:
     ap.add_argument("--binary", required=True)
     args = ap.parse_args()
     binary = str(Path(args.binary).resolve())
-    digest = hashlib.sha256(json.dumps(CASES, sort_keys=True).encode()).hexdigest()[:16]
+    full_digest = hashlib.sha256(
+        json.dumps({"files": FILES, "cases": CASES}, sort_keys=True).encode()
+    ).hexdigest()
+    assert full_digest == GOLD_DIGEST, f"probe drift: {full_digest} != {GOLD_DIGEST}"
+    digest = full_digest[:16]
     with tempfile.TemporaryDirectory() as td:
         root = Path(td) / "repo"
         db = Path(td) / "db.sqlite"
