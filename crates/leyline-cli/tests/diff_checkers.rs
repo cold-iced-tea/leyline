@@ -127,8 +127,9 @@ fn usage_errors_exit_2_with_nothing_on_stdout() {
     assert!(!root.path().join("scratch").exists());
 }
 
-/// The ten synthetic smoke diffs (5 Python, 5 Rust) under `tests/fixtures/checkers`: every one
-/// gets a verdict other than `unknown`, and each checker flags at least one.
+/// The ten synthetic smoke diffs (5 Python, 5 Rust) under `tests/fixtures/checkers`: each checker
+/// flags on both languages; `rs-3-new-sink-path` adds an uncalled `dump` sink so `flow` abstains
+/// with `sink_unreached` rather than clearing.
 #[test]
 fn smoke_fixtures_get_a_verdict_on_both_languages() {
     let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/checkers");
@@ -141,7 +142,7 @@ fn smoke_fixtures_get_a_verdict_on_both_languages() {
         ("py-5-new-helper", "clear", "clear"),
         ("rs-1-guard-removed", "flag", "flag"),
         ("rs-2-clean-refactor", "clear", "clear"),
-        ("rs-3-new-sink-path", "flag", "clear"),
+        ("rs-3-new-sink-path", "flag", "unknown"),
         ("rs-4-syntax-break", "flag", "flag"),
         ("rs-5-new-helper", "clear", "clear"),
     ];

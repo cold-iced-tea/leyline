@@ -2,7 +2,7 @@
 //! the index's): Rust test regions and code includes, and Python source the interpreter would
 //! read differently from the index.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
 /// A Rust item that is test code because `test` is required to compile it.
@@ -787,6 +787,155 @@ pub fn python_problem(text: &str) -> Option<(&'static str, usize)> {
     None
 }
 
+/// A Python process-execution sink call found in one Python image (`os.system`, `os.popen`,
+/// `os.exec*`, `os.spawn*`, `subprocess.*`, `pty.spawn`, `commands.*`), including module aliases
+/// and `from <mod> import <name>` forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyProcessSink {
+    pub line: usize,
+    pub leaf: String,
+    pub word: &'static str,
+}
+
+fn py_process_sink_word(module: &str, attr: &str) -> Option<&'static str> {
+    match module {
+        "os" => {
+            if attr == "system" {
+                Some("os.system")
+            } else if attr == "popen" {
+                Some("os.popen")
+            } else if attr.starts_with("exec") {
+                Some("os.exec")
+            } else if attr.starts_with("spawn") {
+                Some("os.spawn")
+            } else {
+                None
+            }
+        }
+        "subprocess" if !attr.is_empty() => Some("subprocess"),
+        "pty" if attr == "spawn" => Some("pty.spawn"),
+        "commands" if !attr.is_empty() => Some("commands"),
+        _ => None,
+    }
+}
+
+/// Extract Python process-execution sink calls from one Python source image. Uses tree-sitter so
+/// calls inside f-string and t-string replacement fields are read too, and `subprocess.run` /
+/// `subprocess.check_call` are matched without false-positiving on unrelated `.run()` calls or
+/// letting `check_call` / `check_output` act as a guard.
+pub fn python_process_sinks(text: &str) -> Vec<PyProcessSink> {
+    let Some(tree) = parser(false).and_then(|mut p| p.parse(text, None)) else {
+        return Vec::new();
+    };
+    let mut mod_aliases: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut sym_imports: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "import_statement" => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    if ch.kind() == "aliased_import"
+                        && let (Some(name), Some(alias)) = (
+                            ch.child_by_field_name("name"),
+                            ch.child_by_field_name("alias"),
+                        )
+                    {
+                        let mod_name = &text[name.byte_range()];
+                        if matches!(mod_name, "os" | "subprocess" | "pty" | "commands") {
+                            mod_aliases.insert(&text[alias.byte_range()], mod_name);
+                        }
+                    }
+                }
+            }
+            "import_from_statement" => {
+                if let Some(m) = n.child_by_field_name("module_name") {
+                    let mod_name = &text[m.byte_range()];
+                    if matches!(mod_name, "os" | "subprocess" | "pty" | "commands") {
+                        let mut c = n.walk();
+                        for ch in n.named_children(&mut c) {
+                            if ch.id() == m.id() {
+                                continue;
+                            }
+                            match ch.kind() {
+                                "dotted_name" | "identifier" => {
+                                    let sym = &text[ch.byte_range()];
+                                    if let Some(w) = py_process_sink_word(mod_name, sym) {
+                                        sym_imports.insert(sym, w);
+                                    }
+                                }
+                                "aliased_import" => {
+                                    if let (Some(orig), Some(alias)) = (
+                                        ch.child_by_field_name("name"),
+                                        ch.child_by_field_name("alias"),
+                                    ) {
+                                        let orig_s = &text[orig.byte_range()];
+                                        if let Some(w) = py_process_sink_word(mod_name, orig_s) {
+                                            sym_imports.insert(&text[alias.byte_range()], w);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "call"
+            && let Some(func) = n.child_by_field_name("function")
+        {
+            let line = n.start_position().row + 1;
+            match func.kind() {
+                "attribute" => {
+                    if let (Some(obj), Some(attr)) = (
+                        func.child_by_field_name("object"),
+                        func.child_by_field_name("attribute"),
+                    ) && obj.kind() == "identifier"
+                    {
+                        let obj_s = &text[obj.byte_range()];
+                        let attr_s = &text[attr.byte_range()];
+                        let resolved = mod_aliases.get(obj_s).copied().unwrap_or(obj_s);
+                        if let Some(word) = py_process_sink_word(resolved, attr_s) {
+                            out.push(PyProcessSink {
+                                line,
+                                leaf: attr_s.to_owned(),
+                                word,
+                            });
+                        }
+                    }
+                }
+                "identifier" => {
+                    let ident = &text[func.byte_range()];
+                    if let Some(&word) = sym_imports.get(ident) {
+                        out.push(PyProcessSink {
+                            line,
+                            leaf: ident.to_owned(),
+                            word,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
 /// Region keys of an image, for comparing a child region with the parent's.
 pub fn region_keys(f: &RustFacts) -> BTreeSet<String> {
     f.regions.iter().map(|r| r.key.clone()).collect()
@@ -928,6 +1077,45 @@ mod tests {
         assert_eq!(
             python_problem("\u{feff}# coding: utf-7\nx = 1\n"),
             Some(("python_source_encoding", 1))
+        );
+    }
+
+    #[test]
+    fn python_process_sinks_cover_direct_aliased_and_tstring_calls() {
+        let src = "\
+import os as o
+from subprocess import check_call, Popen as P
+import pty
+import commands
+x = t\"{os.system('id')}\"
+o.popen('ls')
+os.execvp('sh', ['sh'])
+os.spawnlp(0, 'sh', 'sh')
+check_call(['ls'])
+P(['ls'])
+pty.spawn('/bin/sh')
+commands.getoutput('id')
+other.run('safe')
+";
+        let got: Vec<(usize, &str, &str)> = {
+            let mut v = python_process_sinks(src);
+            v.sort_by_key(|s| (s.line, s.leaf.clone()));
+            v.into_iter()
+                .map(|s| (s.line, s.word, Box::leak(s.leaf.into_boxed_str()) as &str))
+                .collect()
+        };
+        assert_eq!(
+            got,
+            [
+                (5, "os.system", "system"),
+                (6, "os.popen", "popen"),
+                (7, "os.exec", "execvp"),
+                (8, "os.spawn", "spawnlp"),
+                (9, "subprocess", "check_call"),
+                (10, "subprocess", "P"),
+                (11, "pty.spawn", "spawn"),
+                (12, "commands", "getoutput"),
+            ]
         );
     }
 }

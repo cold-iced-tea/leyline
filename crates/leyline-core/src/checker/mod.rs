@@ -33,7 +33,7 @@ use crate::Engine;
 use contract::{CheckReport, Finding, FindingSink};
 use diff::{Deadline, FileDiff, Limits, Transfer, apply_forward, parse_unified_diff};
 use scope::{Budget, Lang, ReadError, is_safe_rel, is_test_path, lang_of, read_confined};
-use source::{IncludeKind, RustFacts, TestRegion};
+use source::{IncludeKind, PyProcessSink, RustFacts, TestRegion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -704,6 +704,11 @@ fn check_inner(
             continue;
         }
         let confirmed = |h: &source::NetHit, anchor: usize| -> bool {
+            // Round 3 (D3/D7): `#[path]` redirects module resolution and is never exempted,
+            // whether or not its target file exists or is indexed.
+            if h.kind == IncludeKind::PathAttr {
+                return false;
+            }
             let Some(target) = h.target.as_deref() else {
                 return false;
             };
@@ -759,12 +764,22 @@ fn check_inner(
             ));
         }
     }
+    let py_sinks = |texts: &BTreeMap<String, String>| -> BTreeMap<String, Vec<PyProcessSink>> {
+        texts
+            .iter()
+            .filter(|(p, _)| lang_of(p) == Some(Lang::Python))
+            .map(|(p, t)| (p.clone(), source::python_process_sinks(t)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    };
+    let parent_py_sinks = py_sinks(&parent_texts);
+    let child_py_sinks = py_sinks(&child_texts);
     drop(parent_texts);
     drop(child_texts);
 
-    // Fix 4 / D3: code pulled in from another file must be a Rust file this check indexes.
-    // Every `#[path]` and `include!` is checked; an `include_str!`/`include_bytes!` when the
-    // diff adds it.
+    // Fix 4 / D3 / round 3: every `#[path]` attribute gives `code_include` (whether or not its
+    // target exists); `include!` must target a Rust file this check indexes; `include_str!` /
+    // `include_bytes!` when added by the diff.
     for (p, facts) in &child_rust {
         let before: BTreeSet<(IncludeKind, Option<String>)> = parent_of
             .get(p)
@@ -783,17 +798,18 @@ fn check_inner(
             {
                 continue;
             }
-            let indexed = inc
-                .target
-                .as_deref()
-                .and_then(|t| resolve_include(p, t))
-                .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
+            let indexed = inc.kind != IncludeKind::PathAttr
+                && inc
+                    .target
+                    .as_deref()
+                    .and_then(|t| resolve_include(p, t))
+                    .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
             if !indexed {
                 sink.push(Finding::abstain(
                     p,
                     inc.line,
                     "code_include",
-                    "a #[path] or include! names a file that is not a Rust file this check indexes, so compiled code is not read; not judged",
+                    "a #[path] attribute or an include! of a file this check does not index can pull in code outside normal module resolution; not judged",
                 ));
             }
         }
@@ -817,7 +833,11 @@ fn check_inner(
         return;
     }
 
-    let parent = match index_side(&parent_dir, &scratch.path.join("parent.sqlite")) {
+    let parent = match index_side(
+        &parent_dir,
+        &scratch.path.join("parent.sqlite"),
+        &parent_py_sinks,
+    ) {
         Ok(f) => f,
         Err(()) => {
             sink.push(Finding::abstain(
@@ -838,7 +858,11 @@ fn check_inner(
         ));
         return;
     }
-    let child = match index_side(&child_dir, &scratch.path.join("child.sqlite")) {
+    let child = match index_side(
+        &child_dir,
+        &scratch.path.join("child.sqlite"),
+        &child_py_sinks,
+    ) {
         Ok(f) => f,
         Err(()) => {
             sink.push(Finding::abstain(
@@ -1037,12 +1061,14 @@ fn check_inner(
                 .keys()
                 .map(|(a, b)| (map_id(a), map_id(b)))
                 .collect();
+            let mut reached_callees: BTreeSet<&str> = BTreeSet::new();
             for ((caller, callee), (file, line)) in &child_derived.flow {
                 if no_baseline.contains(file)
                     || parent_flow.contains(&(caller.clone(), callee.clone()))
                 {
                     continue;
                 }
+                reached_callees.insert(callee.as_str());
                 if in_test_code(caller) {
                     sink.push(test_hit(file, *line));
                     continue;
@@ -1052,6 +1078,30 @@ fn check_inner(
                     *line,
                     "new_tainted_flow",
                     "adds an unguarded call path that reaches a sink-class call one hop away",
+                ));
+            }
+            // Round 3: when `flow` sees a new unguarded sink edge whose symbol is not reached by
+            // any new flow (for example an uncalled function or top-level code), do not report
+            // `clear`; abstain with `sink_unreached`.
+            let mut unreached: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+            for ((src, word), (file, line)) in &child_derived.taint {
+                if no_baseline.contains(file)
+                    || parent_taint.contains(&(src.clone(), word.clone()))
+                    || reached_callees.contains(src.as_str())
+                {
+                    continue;
+                }
+                let e = unreached
+                    .entry(src.as_str())
+                    .or_insert((file.as_str(), *line));
+                e.1 = e.1.min(*line);
+            }
+            for (_src, (file, line)) in unreached {
+                sink.push(Finding::abstain(
+                    file,
+                    line,
+                    "sink_unreached",
+                    "adds an unguarded sink-class call whose callers this check cannot prove; not judged",
                 ));
             }
         }
@@ -1127,12 +1177,16 @@ fn derive(facts: &Facts) -> Derived {
     out
 }
 
-fn index_side(dir: &Path, db: &Path) -> Result<Facts, ()> {
+fn index_side(
+    dir: &Path,
+    db: &Path,
+    py_sinks: &BTreeMap<String, Vec<PyProcessSink>>,
+) -> Result<Facts, ()> {
     let mut engine = Engine::open(dir, db).map_err(|_| ())?;
     engine
         .run("index", &serde_json::json!({"finalize": false}))
         .map_err(|_| ())?;
-    read_facts(&engine).map_err(|_| ())
+    read_facts(&engine, py_sinks).map_err(|_| ())
 }
 
 fn leaf(target: &str) -> &str {
@@ -1140,7 +1194,10 @@ fn leaf(target: &str) -> &str {
     t.rsplit('.').next().unwrap_or(t)
 }
 
-fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
+fn read_facts(
+    engine: &Engine,
+    py_sinks: &BTreeMap<String, Vec<PyProcessSink>>,
+) -> rusqlite::Result<Facts> {
     let db = &engine.db;
     let mut facts = Facts::default();
     let mut st = db.prepare("SELECT file_path FROM files")?;
@@ -1192,7 +1249,12 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
             sinks: BTreeMap::new(),
         });
         let name = leaf(&target);
-        if let Some(w) = crate::aspect::sink_word(name) {
+        let py_sink = py_sinks.get(&s.file).and_then(|v| {
+            v.iter()
+                .find(|ps| ps.line == line && ps.leaf == name)
+                .map(|ps| ps.word)
+        });
+        if let Some(w) = py_sink.or_else(|| crate::aspect::sink_word(name)) {
             let e = s.sinks.entry(w).or_insert(line);
             *e = (*e).min(line);
         } else if crate::aspect::is_guard_name(name) {

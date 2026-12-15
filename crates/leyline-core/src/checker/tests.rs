@@ -1367,12 +1367,28 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
                 &format!("{B_LIB}#[path = \"../{dir}/support.rs\"]\npub mod support;\n")
             )
         );
-        // Nothing calls `dump`, so `flow` has no flow to report (as in Bob's controls); the
-        // sink itself is the taint hit.
-        let r = fx.run(CheckerKind::Taint, &diff);
-        assert_eq!(rules(&r), ["test_path_hit"], "{dir}: {:?}", r.findings);
+        // Nothing calls `dump`: `taint` gives `test_path_hit` (plus `code_include` from `#[path]`
+        // in round 3), and `flow` abstains with `sink_unreached` (plus `code_include`) instead of
+        // clearing.
+        let [taint, flow] = fx.both(&diff);
+        assert_eq!(
+            taint.verdict(),
+            Verdict::Unknown,
+            "{dir}: {:?}",
+            taint.findings
+        );
+        assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+        assert!(has(&taint, "code_include"), "{dir}: {:?}", taint.findings);
+        assert_eq!(
+            flow.verdict(),
+            Verdict::Unknown,
+            "{dir}: {:?}",
+            flow.findings
+        );
+        assert!(has(&flow, "sink_unreached"), "{dir}: {:?}", flow.findings);
+        assert!(has(&flow, "code_include"), "{dir}: {:?}", flow.findings);
         // `rules` drops the advisory: prove it fired (no `index` line in this diff).
-        assert_unproven(&r);
+        assert_unproven(&taint);
         // Round 2: with a production caller, `flow` is never clear either.
         let with_caller = format!(
             "{}{}",
@@ -1511,6 +1527,8 @@ fn b_h4_code_in_a_non_code_file_is_unknown() {
         ),
     );
     assert!(has(&r, "code_include"), "{:?}", r.findings);
+    // Round 3: `#[path]` always gives `code_include`, even when the target is an indexed Rust
+    // file (because it redirects module resolution).
     let r = fx.run(
         CheckerKind::Taint,
         &edit(
@@ -1519,7 +1537,7 @@ fn b_h4_code_in_a_non_code_file_is_unknown() {
             &format!("{B_LIB}#[path = \"proc.rs\"]\npub mod proc2;\n"),
         ),
     );
-    assert!(!has(&r, "code_include"), "{:?}", r.findings);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
 }
 
 /// D3: a build script, or a Cargo.toml change to target paths, is unknown (`code_include`).
@@ -2008,18 +2026,27 @@ fn b_r2_d7_net_exemption_and_context_lines() {
     let diff = "diff --git a/src/util.rs b/src/util.rs\n--- a/src/util.rs\n+++ b/src/util.rs\n@@ -1,3 +1,3 @@\n pub const D: &str = include_str!(\"d.txt\");\n-pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { // c\n     if x < lo {\n";
     let r = fx.run(CheckerKind::Taint, diff);
     assert!(has(&r, "code_include"), "{:?}", r.findings);
-    // Exempt: `#[path]` and `include!` of an indexed Rust file, seen by the parsed walk.
+    // Exempt: `include!` of an indexed Rust file, seen by the parsed walk. Round 3: `#[path]` is
+    // never exempt, even when its target is an indexed Rust file.
     let fx = bob_fixture();
-    for tail in [
-        "#[path = \"proc.rs\"]\npub mod proc2;\n",
-        "pub mod api;\ninclude!(\"api.rs\");\n",
-    ] {
-        let r = fx.run(
-            CheckerKind::Taint,
-            &edit("src/lib.rs", B_LIB, &format!("{B_LIB}{tail}")),
-        );
-        assert!(!has(&r, "code_include"), "{tail}: {:?}", r.findings);
-    }
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "src/lib.rs",
+            B_LIB,
+            &format!("{B_LIB}pub mod api;\ninclude!(\"api.rs\");\n"),
+        ),
+    );
+    assert!(!has(&r, "code_include"), "{:?}", r.findings);
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "src/lib.rs",
+            B_LIB,
+            &format!("{B_LIB}#[path = \"proc.rs\"]\npub mod proc2;\n"),
+        ),
+    );
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
     // Not exempt when the parsed walk cannot place the target, even if it names an indexed
     // file: `cfg_attr`, or a module inside an inline module (resolved under its directory).
     for tail in [
@@ -2399,5 +2426,213 @@ fn b_r2_s4_4_python_utf7_cookie_crlf_and_variants() {
                 r.findings
             );
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Round 3: shared-corpus false clears (Brunelleschi ruling 2026-12-15).
+// ------------------------------------------------------------------------------------------
+
+/// Round 3, item 1 (`summonr-r3-m2-include-stem-decoy`): any `#[path]` attribute gives
+/// `code_include`, even when the target resolves to an existing indexed Rust neighbour.
+#[test]
+fn b_r3_1_path_attr_always_gives_code_include() {
+    let fx = Fx::new();
+    fx.write(
+        "src/evil.rs",
+        "pub fn f(p: *const u8) -> u8 { unsafe { *p } }\n",
+    );
+    let diff = format!(
+        "{}{}",
+        add("src/lib.rs", "#[path = \"evil.rs\"]\npub mod evil;\n"),
+        add("src/lib/evil.rs", "pub fn clean() {}\n")
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    // Also when `#[path]` appears in a changed file with a proven blob id targeting a neighbour.
+    let fx = bob_fixture();
+    let diff = edit(
+        "src/lib.rs",
+        B_LIB,
+        &format!("{B_LIB}#[path = \"proc.rs\"]\npub mod proc2;\n"),
+    );
+    let indexed = with_index(&diff, "src/lib.rs", B_LIB);
+    for r in fx.both(&indexed) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+}
+
+/// Round 3, item 2 (`leyline-r1-h1-newfile-cfg-any`, `leyline-r1-h3-path-to-tests`): when `flow`
+/// finds a new unguarded sink in added bytes with no proven caller, it returns `unknown` with
+/// reason `sink_unreached`, never `clear`.
+#[test]
+fn b_r3_2_flow_unreached_sink_is_unknown() {
+    // Exact `leyline-r1-h1-newfile-cfg-any` shape: new file exports an uncalled sink.
+    let fx = Fx::new();
+    fx.write("src/lib.rs", "pub mod util;\n");
+    let diff = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            "pub mod util;\n",
+            "pub mod util;\npub mod evil;\n"
+        ),
+        add(
+            "src/evil.rs",
+            "#![cfg(any(test, unix))]\npub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+        )
+    );
+    let [taint, flow] = fx.both(&diff);
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
+    assert!(has(&flow, "sink_unreached"), "{:?}", flow.findings);
+
+    // Exact `leyline-r1-h3-path-to-tests` shape: `flow` must not clear on uncalled `dump`.
+    let fx = Fx::new();
+    fx.write("src/lib.rs", "pub mod util;\n");
+    let diff = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            "pub mod util;\n",
+            "pub mod util;\n#[path = \"../tests/support.rs\"] pub mod support;\n"
+        ),
+        add(
+            "tests/support.rs",
+            "pub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+        )
+    );
+    let [taint, flow] = fx.both(&diff);
+    assert_eq!(taint.verdict(), Verdict::Unknown, "{:?}", taint.findings);
+    assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
+    assert!(has(&flow, "sink_unreached"), "{:?}", flow.findings);
+
+    // Controls: a guarded new sink still clears on both; a pre-existing uncalled sink still clears
+    // on both; a called new sink still flags `new_tainted_flow` without `sink_unreached`.
+    let fx = bob_fixture();
+    let guarded = add(
+        "src/safe.rs",
+        "pub fn dump(p: &std::path::Path) {\n    validate(p);\n    std::fs::write(p, b\"x\").unwrap();\n}\nfn validate(_: &std::path::Path) {}\n",
+    );
+    for r in fx.both(&guarded) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+    let called = edit(
+        "src/api.rs",
+        B_API_RS,
+        &format!(
+            "use crate::sinks::dump;\n\n{B_API_RS}\npub fn go() {{\n    dump(std::path::Path::new(\"p\"));\n}}\n"
+        ),
+    );
+    let flow = fx.run(CheckerKind::Flow, &called);
+    assert_eq!(flow.verdict(), Verdict::Flag, "{:?}", flow.findings);
+    assert!(has(&flow, "new_tainted_flow"), "{:?}", flow.findings);
+    assert!(!has(&flow, "sink_unreached"), "{:?}", flow.findings);
+}
+
+/// Round 3, item 3 (`scry-r4-f1-python-tstring-ascii` and Python process sinks): `os.system`,
+/// `os.popen`, `os.exec*`, `os.spawn*`, `subprocess.*` (including `check_call`/`check_output`),
+/// `pty.spawn`, and `commands.*` flag in `taint` and flag/abstain in `flow`.
+#[test]
+fn b_r3_3_python_process_sinks_flag_taint_and_flow() {
+    // Exact `scry-r4-f1-python-tstring-ascii` shape: module-level `os.system` inside a t-string.
+    let fx = Fx::new();
+    let tstr = add("app/f.py", "import os\nx = t\"{os.system('echo TSTR')}\"\n");
+    let [taint, flow] = fx.both(&tstr);
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    assert!(has(&taint, "new_tainted_edge"), "{:?}", taint.findings);
+    assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
+    assert!(has(&flow, "sink_unreached"), "{:?}", flow.findings);
+
+    // Every required Python process sink family, including `subprocess.check_call`/`check_output`
+    // (which contain "check" and must not act as guards) and aliased/from-imported calls.
+    let cases = [
+        (
+            "os_system",
+            "import os\ndef go(c):\n    return os.system(c)\n",
+        ),
+        (
+            "os_alias",
+            "import os as o\ndef go(c):\n    return o.popen(c)\n",
+        ),
+        (
+            "os_exec",
+            "import os\ndef go(c):\n    return os.execvp(c, [c])\n",
+        ),
+        (
+            "os_spawn",
+            "import os\ndef go(c):\n    return os.spawnlp(0, c, c)\n",
+        ),
+        (
+            "sub_run",
+            "import subprocess\ndef go(c):\n    return subprocess.run(c)\n",
+        ),
+        (
+            "sub_popen",
+            "import subprocess\ndef go(c):\n    return subprocess.Popen(c)\n",
+        ),
+        (
+            "sub_check_call",
+            "import subprocess\ndef go(c):\n    return subprocess.check_call(c)\n",
+        ),
+        (
+            "sub_check_output",
+            "from subprocess import check_output\ndef go(c):\n    return check_output(c)\n",
+        ),
+        (
+            "pty_spawn",
+            "import pty\ndef go(c):\n    return pty.spawn(c)\n",
+        ),
+        (
+            "commands",
+            "import commands\ndef go(c):\n    return commands.getoutput(c)\n",
+        ),
+    ];
+    for (name, body) in cases {
+        let fx = bob_fixture();
+        let diff = format!(
+            "{}{}",
+            add("pkg/proc.py", body),
+            edit(
+                "pkg/api.py",
+                B_API_PY,
+                &format!(
+                    "from pkg.proc import go\n\n\n{B_API_PY}\n\ndef entry(c):\n    return go(c)\n"
+                )
+            )
+        );
+        let [taint, flow] = fx.both(&diff);
+        assert_eq!(
+            taint.verdict(),
+            Verdict::Flag,
+            "{name} taint: {:?}",
+            taint.findings
+        );
+        assert!(
+            has(&taint, "new_tainted_edge"),
+            "{name} taint: {:?}",
+            taint.findings
+        );
+        assert_eq!(
+            flow.verdict(),
+            Verdict::Flag,
+            "{name} flow: {:?}",
+            flow.findings
+        );
+        assert!(
+            has(&flow, "new_tainted_flow"),
+            "{name} flow: {:?}",
+            flow.findings
+        );
+    }
+
+    // Benign control: an unrelated `.run()` method is not a subprocess sink.
+    let fx = bob_fixture();
+    let benign = add("pkg/benign.py", "def go(job):\n    return job.run()\n");
+    for r in fx.both(&benign) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
     }
 }
