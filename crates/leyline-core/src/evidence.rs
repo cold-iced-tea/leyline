@@ -400,7 +400,6 @@ pub(crate) struct QueryModel {
     pub(crate) concepts: Vec<QueryConcept>,
     pub(crate) polarity: QueryPolarity,
     pub(crate) requested_kind: Option<RequestedKind>,
-    #[allow(dead_code)]
     pub(crate) wants_test: bool,
 }
 
@@ -587,7 +586,6 @@ impl QueryModel {
     }
 
     /// Fast superset check on a normalized symbol name before full candidate evaluation.
-    #[allow(dead_code)]
     pub(crate) fn name_might_match(&self, norm_name: &str) -> bool {
         self.concepts.iter().any(|c| {
             c.roots.iter().any(|r| {
@@ -1430,26 +1428,18 @@ pub(crate) struct CandidateEvidence {
     #[allow(dead_code)]
     pub(crate) tiers: Vec<EvidenceTier>,
     pub(crate) code_cov: usize,
-    #[allow(dead_code)]
     pub(crate) ident_sig_cov: usize,
     pub(crate) name_cov: usize,
     pub(crate) exec_only_cov: usize,
-    #[allow(dead_code)]
     pub(crate) doc_cov: usize,
-    #[allow(dead_code)]
     pub(crate) path_cov: usize,
-    #[allow(dead_code)]
     pub(crate) exact_name_word_cov: usize,
-    #[allow(dead_code)]
     pub(crate) prefix_unmatched_cov: usize,
-    #[allow(dead_code)]
     pub(crate) exact_predicate_match: bool,
     pub(crate) kind_mismatch: u8,
-    #[allow(dead_code)]
     pub(crate) extra_name_pieces: usize,
     pub(crate) strong_name: bool,
     pub(crate) is_callable: bool,
-    #[allow(dead_code)]
     pub(crate) is_stub: bool,
     pub(crate) opposite_polarity: bool,
     pub(crate) missing_polarity_action: bool,
@@ -1491,7 +1481,6 @@ impl CandidateEvidence {
     }
 
     /// Deterministic ranking key for ordering candidates that already qualify (smaller is better).
-    #[allow(dead_code)]
     pub(crate) fn rank_key(
         &self,
         penalize_test: bool,
@@ -1522,7 +1511,6 @@ impl CandidateEvidence {
 /// requested kind > exact predicate wording > consistent unmatched prefix > exact word >
 /// fewer extra name pieces > docstring/comment corroboration > path corroboration >
 /// existing FTS evidence > lexical symbol ID last.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CandidateRankKey {
     pub(crate) penalize_test: bool,
