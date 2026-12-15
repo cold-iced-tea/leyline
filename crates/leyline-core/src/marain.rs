@@ -345,23 +345,55 @@ fn find_rust_decl_start(s: &str) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    Legacy,
+    V03,
+    V1,
+}
+
+impl WireFormat {
+    fn is_explicit(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    fn header_version(self) -> Option<String> {
+        match self {
+            Self::Legacy => None,
+            Self::V03 => Some(::marain::PROTOCOL_VERSION.to_owned()),
+            Self::V1 => Some(::marain::MARAIN1_VERSION.to_owned()),
+        }
+    }
+}
+
 impl Engine {
     pub fn run_marain(&mut self, tool: &str, args: &V) -> Result<(V, String)> {
-        self.run_marain_inner(tool, args, false)
+        self.run_marain_inner(tool, args, WireFormat::Legacy)
     }
 
     /// Run a read query and project it into full Marain v0.3 explicit framing
     /// (`@ok/0.3`, illocutionary `ASSERT`/`PETITION` tags, durability/confidence
     /// metadata, CPG roles, and `@ego` neighborhood view with `current-attention` cues).
     pub fn run_marain_v03(&mut self, tool: &str, args: &V) -> Result<(V, String)> {
-        self.run_marain_inner(tool, args, true)
+        self.run_marain_inner(tool, args, WireFormat::V03)
     }
 
-    fn run_marain_inner(&mut self, tool: &str, args: &V, v03: bool) -> Result<(V, String)> {
+    /// Run a read query and project it into opt-in Marain-1 (`@1.0`, A6 "sigil rings")
+    /// surface notation carrying the identical semantic frame as [`Self::run_marain_v03`].
+    pub fn run_marain_v1(&mut self, tool: &str, args: &V) -> Result<(V, String)> {
+        self.run_marain_inner(tool, args, WireFormat::V1)
+    }
+
+    fn run_marain_inner(&mut self, tool: &str, args: &V, fmt: WireFormat) -> Result<(V, String)> {
         ensure!(
             matches!(tool, "find" | "read" | "deps" | "graph-check"),
             "Marain requires a read tool"
         );
+        if fmt == WireFormat::V1 && tool == "graph-check" {
+            anyhow::bail!(
+                "graph-check does not emit canonical Marain-1 frames and cannot run with format marain-1"
+            );
+        }
         // A JSON fold drops kind and hashes. Fetch them in the same query, then
         // restore the normal folded shape for structuredContent.
         let fold = tool == "find" && args["detail"] == "fold";
@@ -372,10 +404,10 @@ impl Engine {
         } else {
             self.run(tool, args)?
         };
-        let text = if v03 {
-            render_v03(tool, args, &result)?
-        } else {
-            render(tool, args, &result)?
+        let text = match fmt {
+            WireFormat::V1 => render_v1(tool, args, &result)?,
+            WireFormat::V03 => render_v03(tool, args, &result)?,
+            WireFormat::Legacy => render(tool, args, &result)?,
         };
         if fold && let Some(rows) = result["matches"].as_array_mut() {
             for row in rows {
@@ -460,7 +492,7 @@ pub(crate) fn cpg_role_for_edge(kind: &str, dir: Direction) -> Option<CpgRole> {
     }
 }
 
-fn build_header(result: &V, v03: bool) -> Header {
+fn build_header(result: &V, fmt: WireFormat) -> Header {
     let meta = &result["_meta"];
     let signal = &meta["loop_signal"];
     let quarantined_count = meta["quarantined_symbols"].as_array().map_or(0, Vec::len) as u64;
@@ -472,9 +504,10 @@ fn build_header(result: &V, v03: bool) -> Header {
         .map(str::to_owned)
         .collect();
     let is_petition = result["status"] == "quarantined" || quarantined_count > 0 || !inv.is_empty();
+    let explicit = fmt.is_explicit();
 
     Header {
-        version: v03.then(|| ::marain::PROTOCOL_VERSION.to_owned()),
+        version: fmt.header_version(),
         task: meta["task_id"].as_str().unwrap_or("cli").to_owned(),
         updated: meta["indexed_files_updated"].as_u64().unwrap_or(0),
         inv,
@@ -483,13 +516,13 @@ fn build_header(result: &V, v03: bool) -> Header {
             signal["action"].as_str().unwrap_or("ok"),
             signal["hit_count"].as_u64().unwrap_or(0),
         ),
-        illocution: v03.then_some(if is_petition {
+        illocution: explicit.then_some(if is_petition {
             Illocution::Petition
         } else {
             Illocution::Assert
         }),
         // Exp 18b: omit default `dur=durable`; emit `dur=` only when non-default.
-        durability: (v03 && is_petition).then_some(Durability::Volatile),
+        durability: (explicit && is_petition).then_some(Durability::Volatile),
         wager: None,
     }
 }
@@ -900,8 +933,9 @@ fn build_ego(id: &V, args: &V, result: &V) -> EgoMap {
     }
 }
 
-fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
-    let header = build_header(result, v03);
+fn build_frame(tool: &str, args: &V, result: &V, fmt: WireFormat) -> Frame {
+    let header = build_header(result, fmt);
+    let v03 = fmt.is_explicit();
     let id = &args["symbol_id"];
     let mut markers = Vec::new();
 
@@ -1004,9 +1038,8 @@ fn build_frame(tool: &str, args: &V, result: &V, v03: bool) -> Frame {
     frame
 }
 
-/// Render a bounded `@ego` neighborhood view with explicit `current-attention` next-hop cues.
-pub fn render_ego_v03(id: &V, args: &V, result: &V) -> Result<String> {
-    let mut frame = build_frame("deps", args, result, true);
+fn render_ego_with_format(id: &V, args: &V, result: &V, fmt: WireFormat) -> Result<String> {
+    let mut frame = build_frame("deps", args, result, fmt);
     let preserve_non_ego = result["status"] == "not_found"
         || is_quarantined(result)
         || matches!(frame.body, FrameBody::NotFound { .. } | FrameBody::Error(_))
@@ -1018,11 +1051,21 @@ pub fn render_ego_v03(id: &V, args: &V, result: &V) -> Result<String> {
     ::marain::try_encode(&frame).map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
 }
 
+/// Render a bounded `@ego` neighborhood view in Marain v0.3 with explicit `current-attention` cues.
+pub fn render_ego_v03(id: &V, args: &V, result: &V) -> Result<String> {
+    render_ego_with_format(id, args, result, WireFormat::V03)
+}
+
+/// Render a bounded `@ego` neighborhood view in opt-in Marain-1 (`@1.0`, A6 "sigil rings").
+pub fn render_ego_v1(id: &V, args: &V, result: &V) -> Result<String> {
+    render_ego_with_format(id, args, result, WireFormat::V1)
+}
+
 fn render(tool: &str, args: &V, result: &V) -> Result<String> {
     if tool == "graph-check" {
-        return render_graph_check(result, false);
+        return render_graph_check(result, WireFormat::Legacy);
     }
-    ::marain::try_encode(&build_frame(tool, args, result, false))
+    ::marain::try_encode(&build_frame(tool, args, result, WireFormat::Legacy))
         .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
 }
 
@@ -1044,9 +1087,9 @@ fn atom(v: &V) -> String {
 /// Project a `graph-check` result as the canonical Marain header followed by a
 /// `@graph_check` gate summary. The header comes from the shared `marain` codec;
 /// the gate lines are a Leyline extension that the codec has no frame body for.
-fn render_graph_check(result: &V, v03: bool) -> Result<String> {
+fn render_graph_check(result: &V, fmt: WireFormat) -> Result<String> {
     let header = ::marain::try_encode(&Frame {
-        header: build_header(result, v03),
+        header: build_header(result, fmt),
         body: FrameBody::Empty,
         markers: Vec::new(),
     })
@@ -1096,9 +1139,22 @@ fn render_graph_check(result: &V, v03: bool) -> Result<String> {
 /// Exp 18 explicit-framing emission, CPG roles, and optional `@ego` projection).
 pub fn render_v03(tool: &str, args: &V, result: &V) -> Result<String> {
     if tool == "graph-check" {
-        return render_graph_check(result, true);
+        return render_graph_check(result, WireFormat::V03);
     }
-    ::marain::try_encode(&build_frame(tool, args, result, true))
+    ::marain::try_encode(&build_frame(tool, args, result, WireFormat::V03))
+        .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
+}
+
+/// Opt-in Marain-1 (`@1.0`, A6 "sigil rings") serializer carrying the same
+/// semantic frame as [`render_v03`]. Refuses `graph-check`, which is a Leyline
+/// extension without a canonical Marain-1 frame body.
+pub fn render_v1(tool: &str, args: &V, result: &V) -> Result<String> {
+    if tool == "graph-check" {
+        anyhow::bail!(
+            "graph-check does not emit canonical Marain-1 frames and cannot run with format marain-1"
+        );
+    }
+    ::marain::try_encode(&build_frame(tool, args, result, WireFormat::V1))
         .map_err(|e| anyhow::anyhow!("marain encode failed: {e}"))
 }
 
@@ -1114,6 +1170,21 @@ pub fn parse_v03_illocution(wire: &str) -> Result<&'static str> {
         .header
         .illocution
         .context("missing act= illocutionary tag in @ok/0.3 header")?;
+    Ok(act.as_str())
+}
+
+/// Canonical Marain-1 (`@1.0`) consumer helper backed by `marain::decode`:
+/// decodes the frame and extracts its `!`/`?` (`ASSERT`/`PETITION`) illocutionary tag.
+pub fn parse_v1_illocution(wire: &str) -> Result<&'static str> {
+    let frame = ::marain::decode(wire).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        frame.header.version.as_deref() == Some(::marain::MARAIN1_VERSION),
+        "expected @1.0 header"
+    );
+    let act = frame
+        .header
+        .illocution
+        .context("missing stance sigil in @1.0 header")?;
     Ok(act.as_str())
 }
 

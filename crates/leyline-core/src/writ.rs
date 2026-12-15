@@ -193,12 +193,20 @@ impl WritMatchReport {
     /// Project the `writ-match` report into a strictly bijective Marain v0.3 frame
     /// (`@ok/0.3` + `@aspect` body + hash-pinned `@tally` markers for each matched writ).
     pub fn to_marain_v03(&self, task_id: &str) -> Result<String> {
+        self.to_marain_with_header(Header::new(task_id))
+    }
+
+    /// Project the `writ-match` report into an opt-in Marain-1 (`@1.0`, A6 "sigil rings") frame.
+    pub fn to_marain_v1(&self, task_id: &str) -> Result<String> {
+        self.to_marain_with_header(Header::v1(task_id))
+    }
+
+    fn to_marain_with_header(&self, mut header: Header) -> Result<String> {
         let has_blocking = self
             .matches
             .iter()
             .any(|m| matches!(m.writ.ruling, WritRuling::Deny | WritRuling::Emend));
         let has_quarantined = !self.aspect.quarantined_symbols.is_empty();
-        let mut header = Header::new(task_id);
         let total_q = self.aspect.quarantined_symbols.len() as u64;
         header.quarantined = match self.aspect.quarantined_count {
             Some(n) if has_quarantined && n < total_q => Some(total_q),
@@ -263,7 +271,7 @@ impl WritMatchReport {
             body: FrameBody::Aspect(self.aspect.digest.clone()),
             markers,
         };
-        try_encode(&frame).map_err(|e| anyhow::anyhow!("marain v0.3 writ-match encode failed: {e}"))
+        try_encode(&frame).map_err(|e| anyhow::anyhow!("marain writ-match encode failed: {e}"))
     }
 }
 

@@ -38,6 +38,8 @@ enum Format {
     Marain,
     #[value(name = "marain-v03")]
     MarainV03,
+    #[value(name = "marain-1")]
+    Marain1,
 }
 
 fn execute(
@@ -49,6 +51,7 @@ fn execute(
     match format {
         Format::Marain => engine.run_marain(tool, args),
         Format::MarainV03 => engine.run_marain_v03(tool, args),
+        Format::Marain1 => engine.run_marain_v1(tool, args),
         Format::Json => {
             let value = engine.run(tool, args)?;
             let text = value.to_string();
@@ -89,7 +92,7 @@ enum Command {
     },
     /// Search symbols, signatures, files, and bodies by query string.
     Find {
-        /// Output format (json, marain, or marain-v03; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Search query (symbol name, path fragment, or keywords).
@@ -103,13 +106,13 @@ enum Command {
         /// Maximum number of matches to return (capped at 3 for full detail).
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        /// Include full docstrings in compact marain-v03 signature previews.
+        /// Include full docstrings in compact marain-v03 / marain-1 signature previews.
         #[arg(long)]
         with_docs: bool,
     },
     /// Read a symbol's full source code and interface/body/doc hashes.
     Read {
-        /// Output format (json, marain, or marain-v03; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Exact symbol ID (path:scope::name) or repository-relative file path.
@@ -120,7 +123,7 @@ enum Command {
     },
     /// Inspect one-hop dependency edges for an indexed symbol or file.
     Deps {
-        /// Output format (json, marain, or marain-v03; defaults to marain-v03 when --orth is set).
+        /// Output format (json, marain, marain-v03, or marain-1; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Exact symbol ID (path:scope::name) or repository-relative file path.
@@ -134,16 +137,16 @@ enum Command {
         /// Traversal depth (currently fixed at 1 hop).
         #[arg(long, default_value_t = 1)]
         hops: u8,
-        /// Emit a bounded @ego neighborhood view (with --format marain-v03).
+        /// Emit a bounded @ego neighborhood view (with --format marain-v03 or marain-1).
         #[arg(long)]
         ego: bool,
-        /// Maximum displayed peers per edge group or @ego view (defaults to 8 in marain-v03).
+        /// Maximum displayed peers per edge group or @ego view (defaults to 8 in marain-v03 / marain-1).
         #[arg(long, alias = "limit")]
         max_peers: Option<usize>,
     },
     /// Emit a compact surface digest (50-150 B Marain v0.3 @aspect) for a diff or file paths.
     Aspect {
-        /// Output format (marain for compact <=150 B @aspect, marain-v03 for full frame, or json; defaults to marain-v03 when --orth is set).
+        /// Output format (marain for compact <=150 B @aspect, marain-v03 or marain-1 for full frame, or json; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Repository-relative file paths, unified diff files, or '-' to read a diff from stdin.
@@ -153,7 +156,7 @@ enum Command {
     /// Match a diff's compact surface digest against indexed prior owner rulings (writs).
     #[command(name = "writ-match")]
     WritMatch {
-        /// Output format (json for leyline-writ-match/1, marain-v03, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-writ-match/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Path to the JSON writ (indexed prior owner ruling) store (defaults to ~/.cache/leyline/writs/<hash>.json).
@@ -171,7 +174,7 @@ enum Command {
     },
     /// Compute rolling precursor stress score (strain = rolling precursor stress score from near-miss tremor tags on passing runs).
     Strain {
-        /// Output format (json for leyline-strain/1, marain-v03, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-strain/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Path to the JSON tremor (near-miss precursor tag on a passing run) sidecar store (defaults to ~/.cache/leyline/tremors/<hash>.json).
@@ -185,7 +188,7 @@ enum Command {
     },
     /// Synthesize bounded AST-guided defect mutants (foil = AST-forged synthetic defect mutant carrying unforgeable @foil sim=true marker).
     Foil {
-        /// Output format (json for leyline-foil/1, marain-v03, or marain; defaults to marain-v03 when --orth is set).
+        /// Output format (json for leyline-foil/1, marain-v03, marain-1, or marain; defaults to marain-v03 when --orth is set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Maximum number of synthetic foil mutants to emit (capped at 16).
@@ -194,10 +197,10 @@ enum Command {
         /// Repository-relative file path or exact symbol identifier.
         target: String,
     },
-    /// Validate a Marain wire payload against the strict bijective cloister boundary (orth = strict bijective wire boundary; exits 1 with E_ORTH_VIOLATION on violation).
+    /// Validate a Marain wire payload against the strict bijective cloister boundary (orth = strict bijective wire boundary; strips a single trailing LF so CLI stdout pipes cleanly into `orth-check -`; exits 1 with E_ORTH_VIOLATION on violation).
     #[command(name = "orth-check")]
     OrthCheck {
-        /// Wire payload file path, or '-' to read from stdin.
+        /// Wire payload file path, or '-' to read from stdin (a single trailing LF is stripped).
         target: String,
     },
     /// Anchor or verify hash-pinned claims against live indexed symbols.
@@ -214,7 +217,7 @@ enum Command {
     },
     /// Check the IMPORTS graph for cycles; exits 1 on cycles, quarantined files, or errors.
     GraphCheck {
-        /// Output format.
+        /// Output format (json, marain, or marain-v03; marain-1 is not supported).
         #[arg(long, value_enum, default_value = "json")]
         format: Format,
         /// Check for import cycles (the default and only check).
@@ -244,7 +247,8 @@ fn main() -> Result<ExitCode> {
     };
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
-        return match leyline_core::marain_codec::decode_orth(&payload) {
+        let trimmed = payload.strip_suffix('\n').unwrap_or(&payload);
+        return match leyline_core::marain_codec::decode_orth(trimmed) {
             Ok(_) => {
                 write_stdout_line(
                     &json!({"format": "leyline-orth-check/1", "status": "ok", "orth": true})
@@ -257,6 +261,18 @@ fn main() -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         };
+    }
+    if matches!(
+        cli.command,
+        Command::GraphCheck {
+            format: Format::Marain1,
+            ..
+        }
+    ) {
+        eprintln!(
+            "graph-check does not emit canonical Marain-1 frames and cannot run with format marain-1"
+        );
+        return Ok(ExitCode::from(1));
     }
     if cli.orth {
         if leyline_core::marain_codec::atom::is_blank_or_invisible(&cli.task_id) {
@@ -282,10 +298,10 @@ fn main() -> Result<ExitCode> {
             | Command::Strain { format, .. }
             | Command::Foil { format, .. } => match format {
                 Some(Format::Json) => Some("format json is forbidden under --orth"),
-                Some(Format::Marain) => {
-                    Some("format marain (non-v0.3) is forbidden under --orth; use marain-v03")
-                }
-                None | Some(Format::MarainV03) => None,
+                Some(Format::Marain) => Some(
+                    "format marain (non-v0.3) is forbidden under --orth; use marain-v03 or marain-1",
+                ),
+                None | Some(Format::MarainV03 | Format::Marain1) => None,
             },
             Command::Mcp { .. } | Command::OrthCheck { .. } => None,
         };
@@ -382,6 +398,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Marain => report.compact_wire,
                 Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
                 Format::Json => report.to_json().to_string(),
             };
             return emit_with_orth(&text, cli.orth);
@@ -413,6 +430,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -435,6 +453,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json()?.to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -448,6 +467,7 @@ fn main() -> Result<ExitCode> {
             let text = match effective_format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
+                Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
             };
             return emit_with_orth(&text, cli.orth);
         }
@@ -686,9 +706,9 @@ fn tools(verify_only: bool, orth: bool) -> Value {
         props["task_id"] = string.clone();
         if name != "claim_check" {
             props["format"] = if orth {
-                json!({"type":"string","enum":["marain-v03"],"default":"marain-v03"})
+                json!({"type":"string","enum":["marain-v03","marain-1"],"default":"marain-v03"})
             } else {
-                json!({"type":"string","enum":["marain","marain-v03","json"],"default":"marain"})
+                json!({"type":"string","enum":["marain","marain-v03","marain-1","json"],"default":"marain"})
             };
         }
         required.push("task_id");
@@ -779,10 +799,13 @@ fn call(engine: &mut Engine, p: &Value, verify_only: bool, orth: bool) -> Result
         Some(v) if v == "json" => Format::Json,
         Some(v) if v == "marain" => Format::Marain,
         Some(v) if v == "marain-v03" => Format::MarainV03,
-        _ => anyhow::bail!("format must be marain, marain-v03, or json"),
+        Some(v) if v == "marain-1" => Format::Marain1,
+        _ => anyhow::bail!("format must be marain, marain-v03, marain-1, or json"),
     };
-    if orth && !matches!(format, Format::MarainV03) {
-        anyhow::bail!("E_ORTH_VIOLATION: MCP tool calls under --orth require format marain-v03");
+    if orth && !matches!(format, Format::MarainV03 | Format::Marain1) {
+        anyhow::bail!(
+            "E_ORTH_VIOLATION: MCP tool calls under --orth require format marain-v03 or marain-1"
+        );
     }
     let (value, text) = execute(engine, &name[8..].replace('_', "-"), &args, format)?;
     if orth {

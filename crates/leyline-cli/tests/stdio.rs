@@ -2122,7 +2122,7 @@ fn r14_orth_uniformity_mcp_tools_list_and_whitespace_task_id() {
     );
     for t in tools {
         let fmt = &t["inputSchema"]["properties"]["format"];
-        assert_eq!(fmt["enum"], json!(["marain-v03"]), "tool {t}");
+        assert_eq!(fmt["enum"], json!(["marain-v03", "marain-1"]), "tool {t}");
         assert_eq!(fmt["default"], json!("marain-v03"), "tool {t}");
     }
     assert_eq!(replies[1]["result"]["isError"], true);
@@ -2409,7 +2409,8 @@ fn regression_bb_r21_0013_orth_mcp_no_json_leak_trailing_lf_cache_key_and_symlin
     let orth_text = result["content"][0]["text"].as_str().unwrap();
     leyline_core::marain_codec::decode_orth(orth_text).expect("must be valid orth");
 
-    // 2. `orth-check` must reject trailing LF consistently with `marain::decode_orth`.
+    // 2. `orth-check` strips exactly one trailing LF (so CLI stdout pipes cleanly into `orth-check -`),
+    //    while rejecting two trailing LFs (`\n\n`).
     let valid_frame = "@ok/0.3 task=t updated=0 inv=[] quarantined=0 loop=ok(0)";
     let mut ok_child = Command::new(env!("CARGO_BIN_EXE_leyline"))
         .args(["orth-check", "-"])
@@ -2447,8 +2448,28 @@ fn regression_bb_r21_0013_orth_mcp_no_json_leak_trailing_lf_cache_key_and_symlin
     drop(lf_child.stdin.take());
     let lf_out = lf_child.wait_with_output().unwrap();
     assert!(
-        !lf_out.status.success(),
-        "orth-check - must reject trailing LF"
+        lf_out.status.success(),
+        "orth-check - must strip a single trailing LF so CLI stdout pipes cleanly"
+    );
+
+    let mut lf2_child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .args(["orth-check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lf2_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{valid_frame}\n\n").as_bytes())
+        .unwrap();
+    drop(lf2_child.stdin.take());
+    let lf2_out = lf2_child.wait_with_output().unwrap();
+    assert!(
+        !lf2_out.status.success(),
+        "orth-check - must reject double trailing LF"
     );
 
     // 3. Deterministic cache key (32 lowercase hex chars, stable across calls).
@@ -2830,4 +2851,307 @@ fn regression_tycho_exp53_0001_cli_deps_ego_orth_max_peers_caps_50_symbol_file()
         leyline_core::marain_codec::encode_orth(&decoded).unwrap(),
         trimmed
     );
+}
+
+#[test]
+fn marain1_cli_and_mcp_opt_in_parity() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(y: i32) -> i32 { y + 1 }\n",
+    )
+    .unwrap();
+    let db = dir.path().join("leyline.sqlite");
+    let tremors_path = dir.path().join("tremors.json");
+    let writs_path = dir.path().join("writs.json");
+    fs::write(&tremors_path, "[]").unwrap();
+    fs::write(&writs_path, "[]").unwrap();
+
+    let run_cli = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg("m1-cli")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
+    };
+
+    // 1. Default --orth format remains marain-v03 (rollout rule)
+    let default_orth = run_cli(&["--orth", "find", "alpha"]);
+    assert!(
+        default_orth.starts_with("@ok/0.3 "),
+        "default --orth must stay v0.3, got:\n{default_orth}"
+    );
+
+    // 2. Opt-in --format marain-1 across all CLI read tools and reports
+    let tremors_str = tremors_path.to_str().unwrap();
+    let writs_str = writs_path.to_str().unwrap();
+    let cli_cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "find",
+            vec!["--orth", "find", "--format", "marain-v03", "alpha"],
+            vec!["--orth", "find", "--format", "marain-1", "alpha"],
+        ),
+        (
+            "read",
+            vec!["--orth", "read", "--format", "marain-v03", "lib.rs:alpha"],
+            vec!["--orth", "read", "--format", "marain-1", "lib.rs:alpha"],
+        ),
+        (
+            "deps",
+            vec!["--orth", "deps", "--format", "marain-v03", "lib.rs:alpha"],
+            vec!["--orth", "deps", "--format", "marain-1", "lib.rs:alpha"],
+        ),
+        (
+            "deps --ego",
+            vec![
+                "--orth",
+                "deps",
+                "--ego",
+                "--format",
+                "marain-v03",
+                "lib.rs:alpha",
+            ],
+            vec![
+                "--orth",
+                "deps",
+                "--ego",
+                "--format",
+                "marain-1",
+                "lib.rs:alpha",
+            ],
+        ),
+        (
+            "aspect",
+            vec!["--orth", "aspect", "--format", "marain-v03", "lib.rs"],
+            vec!["--orth", "aspect", "--format", "marain-1", "lib.rs"],
+        ),
+        (
+            "writ-match",
+            vec![
+                "--orth",
+                "writ-match",
+                "--format",
+                "marain-v03",
+                "--writs",
+                writs_str,
+                "lib.rs",
+            ],
+            vec![
+                "--orth",
+                "writ-match",
+                "--format",
+                "marain-1",
+                "--writs",
+                writs_str,
+                "lib.rs",
+            ],
+        ),
+        (
+            "strain",
+            vec![
+                "--orth",
+                "strain",
+                "--format",
+                "marain-v03",
+                "--tremors",
+                tremors_str,
+                "lib.rs",
+            ],
+            vec![
+                "--orth",
+                "strain",
+                "--format",
+                "marain-1",
+                "--tremors",
+                tremors_str,
+                "lib.rs",
+            ],
+        ),
+        (
+            "foil",
+            vec!["--orth", "foil", "--format", "marain-v03", "lib.rs"],
+            vec!["--orth", "foil", "--format", "marain-1", "lib.rs"],
+        ),
+    ];
+
+    for (label, v03_args, v1_args) in cli_cases {
+        let w03 = run_cli(&v03_args);
+        let w1 = run_cli(&v1_args);
+        assert!(w03.starts_with("@ok/0.3 "), "{label}: expected @ok/0.3");
+        assert!(w1.starts_with("@1.0 "), "{label}: expected @1.0");
+        let f03 = leyline_core::marain_codec::decode_orth(&w03).unwrap();
+        let f1 = leyline_core::marain_codec::decode_orth(&w1).unwrap();
+        assert_eq!(
+            leyline_core::marain_codec::classify_frame_integrity(&f03).integrity,
+            leyline_core::marain_codec::classify_frame_integrity(&f1).integrity,
+            "{label}: integrity mismatch"
+        );
+    }
+
+    // 3. MCP --orth carrier framing: whole @1.0 frame in one JSON string; omitted format defaults to v0.3
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .args(["--orth", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut call_mcp = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let def_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "leyline_deps",
+            "arguments": {"task_id": "m1-mcp", "symbol_id": "lib.rs:alpha", "ego": true}
+        }
+    }));
+    let def_text = def_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(def_text.starts_with("@ok/0.3 "));
+
+    let v1_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "leyline_deps",
+            "arguments": {
+                "task_id": "m1-mcp",
+                "symbol_id": "lib.rs:alpha",
+                "ego": true,
+                "format": "marain-1"
+            }
+        }
+    }));
+    let v1_content = v1_resp["result"]["content"].as_array().unwrap();
+    assert_eq!(
+        v1_content.len(),
+        1,
+        "Marain-1 frame must travel as one complete carrier string"
+    );
+    let v1_text = v1_content[0]["text"].as_str().unwrap();
+    assert!(v1_text.starts_with("@1.0 "));
+    assert!(v1_text.contains("\n  %1 "));
+    leyline_core::marain_codec::decode_orth(v1_text).unwrap();
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 4. MEDIUM L1: graph-check --format marain-1 must be refused; v0.3 graph-check stays unchanged
+    let gc_v1 = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .args(["graph-check", "--format", "marain-1"])
+        .output()
+        .unwrap();
+    assert!(
+        !gc_v1.status.success(),
+        "graph-check --format marain-1 must be refused"
+    );
+    let gc_v1_err = String::from_utf8_lossy(&gc_v1.stderr);
+    assert!(
+        gc_v1_err.contains("graph-check does not emit canonical Marain-1 frames"),
+        "unexpected stderr: {gc_v1_err}"
+    );
+    let gc_v03 = run_cli(&["graph-check", "--format", "marain-v03"]);
+    assert!(gc_v03.starts_with("@ok/0.3 "));
+    assert!(gc_v03.contains("\n@graph_check "));
+
+    // 5. LOW L2: raw CLI stdout (with trailing LF) pipes directly into `leyline orth-check -`
+    for fmt in ["marain-1", "marain-v03"] {
+        let deps_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .arg("--root")
+            .arg(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .arg("--task-id")
+            .arg(format!("pipe-{fmt}"))
+            .args(["deps", "--format", fmt, "lib.rs:alpha"])
+            .output()
+            .unwrap();
+        assert!(deps_out.status.success());
+        assert!(
+            deps_out.stdout.ends_with(b"\n"),
+            "CLI stdout must retain trailing LF"
+        );
+        let mut oc = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args(["orth-check", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        oc.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&deps_out.stdout)
+            .unwrap();
+        drop(oc.stdin.take());
+        let oc_out = oc.wait_with_output().unwrap();
+        assert!(
+            oc_out.status.success(),
+            "piping `deps --format {fmt}` into `orth-check -` must succeed; stderr: {}",
+            String::from_utf8_lossy(&oc_out.stderr)
+        );
+    }
+
+    // 6. LOW L3: help text lists marain-1 on deps/aspect and does not restrict --ego to marain-v03 only
+    for sub in ["deps", "aspect", "orth-check"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args([sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        if sub == "orth-check" {
+            assert!(
+                text.contains("trailing LF"),
+                "orth-check --help must document trailing LF stripping: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("marain-1"),
+                "{sub} --help must list marain-1: {text}"
+            );
+        }
+        if sub == "deps" {
+            assert!(
+                text.contains("marain-v03 or marain-1"),
+                "deps --help --ego must mention marain-1: {text}"
+            );
+        }
+    }
 }

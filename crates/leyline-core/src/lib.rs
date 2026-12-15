@@ -17,8 +17,8 @@ pub use aspect::{AspectReport, MAX_ASPECT_SCAN_FILES, MAX_DIFF_BYTES};
 pub use db::{CURRENT_SCHEMA_VERSION, Engine};
 pub use foil::{FoilMutant, FoilReport, MAX_FOIL_COUNT, MAX_FOIL_FILE_BYTES};
 pub use marain::{
-    DEFAULT_V03_MAX_PEERS, parse_v03_illocution, render_ego_v03, render_v03,
-    strip_docstrings_from_signature,
+    DEFAULT_V03_MAX_PEERS, parse_v1_illocution, parse_v03_illocution, render_ego_v1,
+    render_ego_v03, render_v1, render_v03, strip_docstrings_from_signature,
 };
 pub use query::MAX_READ_FILE_BYTES;
 use rusqlite::{Connection, OptionalExtension, params};
