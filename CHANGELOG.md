@@ -18,6 +18,7 @@
 ### Added
 
 - `leyline taint --diff FILE --root CHECKOUT` and `leyline flow --diff FILE --root CHECKOUT` score a unified diff on the shared checker contract (one JSON verdict; exit 0 clear, 1 flag, 3 unknown, 2 usage error). They index only the touched Rust and Python files and their direct neighbours, at the parent and with the diff applied, in a private scratch tree outside the checkout (`LEYLINE_SCRATCH_DIR`, default `~/.cache/agent-targets`). See "Diff checkers" in the README.
+- The diff checkers parse with scry PR 7 round 2's grammar (rule A: strict between-section framing, `\ No newline` markers only at the end of their side, mode headers judged per name class), cross-check every diff against `git apply --numstat -z` in a cleared environment (rule B, `parse_disagrees_with_git`; `git_crosscheck_skipped` is advisory when git is missing), and report `git_version` in the JSON. Test exemptions follow crate-level Rust test targets and Python `tests/` or `test/` directories, and in-file test markers added by the diff are not trusted.
 - `LEYLINE_MARAIN_FORMAT` environment variable (`marain-1` | `marain-v03`) selecting the default Marain format. An explicit `--format` or MCP `"format"` overrides it. It is read only when a Marain default is needed (`--orth` without `--format`, or `mcp`), and any other value fails closed there. JSON-only commands, explicit formats and non-`--orth` `aspect` never read it, so a bad value cannot break them.
 
 ### Not changed (deliberate exception)

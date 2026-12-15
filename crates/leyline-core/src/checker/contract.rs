@@ -101,6 +101,8 @@ pub struct CheckReport {
     /// Findings past the per-kind cap that were counted but not collected.
     pub omitted: usize,
     pub timing_ms: u64,
+    /// Version of the `git` used for the cross-check (`None` when it did not run).
+    pub git_version: Option<String>,
 }
 
 impl CheckReport {
@@ -114,6 +116,7 @@ impl CheckReport {
             findings,
             omitted: 0,
             timing_ms: 0,
+            git_version: None,
         }
     }
 
@@ -161,6 +164,7 @@ impl CheckReport {
             "verdict": self.verdict().as_str(),
             "findings": findings,
             "timing_ms": self.timing_ms,
+            "git_version": self.git_version,
         })
     }
 
@@ -168,7 +172,7 @@ impl CheckReport {
         serde_json::to_string(&self.to_json()).unwrap_or_else(|_| {
             // Serialization of plain strings/numbers cannot fail; stay fail-closed anyway.
             format!(
-                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"findings\":[],\"timing_ms\":0}}",
+                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"findings\":[],\"timing_ms\":0,\"git_version\":null}}",
                 self.checker
             )
         })

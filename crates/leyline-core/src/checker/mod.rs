@@ -21,6 +21,7 @@
 
 pub mod contract;
 pub mod diff;
+pub mod git_check;
 pub mod scope;
 
 use crate::Engine;
@@ -74,13 +75,18 @@ impl CheckOptions {
 pub fn check_diff(kind: CheckerKind, diff: &str, root: &Path, opts: &CheckOptions) -> CheckReport {
     let started = Instant::now();
     let mut sink = FindingSink::new();
+    let mut git_version = None;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut inner = FindingSink::new();
-        check_inner(kind, diff, root, opts, &mut inner);
-        inner
+        let mut version = None;
+        check_inner(kind, diff, root, opts, &mut inner, &mut version);
+        (inner, version)
     }));
     match run {
-        Ok(inner) => sink = inner,
+        Ok((inner, version)) => {
+            sink = inner;
+            git_version = version;
+        }
         Err(_) => sink.push(Finding::abstain(
             "",
             0,
@@ -89,6 +95,7 @@ pub fn check_diff(kind: CheckerKind, diff: &str, root: &Path, opts: &CheckOption
         )),
     }
     let mut report = sink.into_report(kind.name());
+    report.git_version = git_version;
     report.timing_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
 }
@@ -126,6 +133,8 @@ struct Touched {
     transfer: Option<Transfer>,
     pre: Option<String>,
     post: Option<String>,
+    /// Every hunk of the section starts at new-side line 1 (a whole new file).
+    hunks_from_line_1: bool,
 }
 
 fn check_inner(
@@ -134,6 +143,7 @@ fn check_inner(
     root: &Path,
     opts: &CheckOptions,
     sink: &mut FindingSink,
+    git_version: &mut Option<String>,
 ) {
     let limits = &opts.limits;
     let budget = &opts.budget;
@@ -145,6 +155,11 @@ fn check_inner(
             return;
         }
     };
+    // Rule B: git must read the diff exactly as the parser did (read-only `git apply
+    // --numstat -z`). A refusal or disagreement is unknown; a missing git is only advisory.
+    sink.extend(git_check::cross_check(diff, &parsed, limits.git, &deadline));
+    *git_version = git_check::git_version(limits.git, &deadline);
+
     // Rule A: structure outside any section could hide a line.
     if let Some(a) = parsed.stray.first() {
         sink.push(Finding::abstain("", a.line(), a.rule(), a.message()));
@@ -152,9 +167,19 @@ fn check_inner(
 
     let mut sections: Vec<&FileDiff> = Vec::new();
     let mut non_code = 0usize;
+    let mut any_code = false;
     for f in &parsed.files {
         let names = f.all_names();
         let label = f.path();
+        // Every section is judged by the class of all its names, whatever its mode says.
+        let is_code = names.iter().any(|n| lang_of(n).is_some());
+        any_code |= is_code;
+        // Rule A / T6: a structural anomaly anywhere could hide an added line (this includes
+        // `invalid_path` for an empty, `.` or `..` name component).
+        if let Some(a) = f.anomalies.iter().find(|a| a.is_structural()) {
+            sink.push(Finding::abstain(label, a.line(), a.rule(), a.message()));
+            continue;
+        }
         // T3: every name in a section is data and must be a confined relative path.
         if names.iter().any(|n| !is_safe_rel(n)) {
             sink.push(Finding::abstain(
@@ -165,12 +190,6 @@ fn check_inner(
             ));
             continue;
         }
-        // Rule A / T6: a structural anomaly anywhere could hide an added line.
-        if let Some(a) = f.anomalies.iter().find(|a| a.is_structural()) {
-            sink.push(Finding::abstain(label, a.line(), a.rule(), a.message()));
-            continue;
-        }
-        let is_code = names.iter().any(|n| lang_of(n).is_some());
         if !is_code {
             non_code += 1;
             continue;
@@ -185,13 +204,21 @@ fn check_inner(
             ));
             continue;
         }
-        if f.symlink {
-            sink.push(Finding::abstain(
-                label,
-                0,
-                "symlink_entry",
-                "a Rust or Python name is a symlink in the diff; not followed or judged",
-            ));
+        // No mode is treated as inert: a code name that is not a regular file (a symlink, a
+        // submodule, any other type) cannot be indexed, so it is not judged.
+        if let Some(&t) = f.mode_types().iter().find(|&&t| t != REGULAR_FILE_TYPE) {
+            let (rule, message) = if t == SYMLINK_TYPE {
+                (
+                    "symlink_entry",
+                    "a Rust or Python name is a symlink in the diff; not followed or judged",
+                )
+            } else {
+                (
+                    "non_regular_entry",
+                    "a Rust or Python name is not a regular file in the diff; not judged",
+                )
+            };
+            sink.push(Finding::abstain(label, 0, rule, message));
             continue;
         }
         // T6: a bare CR inside a code line splits it for some readers (Python) and not others.
@@ -212,7 +239,8 @@ fn check_inner(
         sections.push(f);
     }
     if sections.is_empty() {
-        if sink.is_empty() {
+        // Advisories (such as a skipped git cross-check) never stand in for a verdict.
+        if !any_code {
             sink.push(Finding::abstain(
                 "",
                 0,
@@ -340,6 +368,7 @@ fn check_inner(
             transfer: f.transfer,
             pre,
             post,
+            hunks_from_line_1: f.hunks.iter().all(|h| h.new_start <= 1),
         });
     }
     if touched.is_empty() {
@@ -625,14 +654,42 @@ fn check_inner(
         }
     }
 
-    let parent_taint: BTreeSet<(String, String)> = parent
+    // Test exemptions (threat T6). By path: a crate-level Rust `tests/`, `benches/` or
+    // `examples/` directory, or a Python `test_*.py` / `*_test.py` under `tests/` or `test/`
+    // (never `conftest.py` or a `testing/` package; see `scope::is_test_path`). By in-file
+    // marker (`#[test]`, `#[cfg(test)]`, `def test_`): only when the parent already marked that
+    // symbol as test code, or when the file is new, so its one hunk starts at line 1. A marker
+    // this diff adds to an existing file never exempts code.
+    let path_test: BTreeMap<String, bool> = parent
+        .files
+        .iter()
+        .chain(child.files.iter())
+        .map(|f| (f.clone(), is_test_path(f, root)))
+        .collect();
+    let is_path_test = |file: &str| path_test.get(file).copied().unwrap_or(false);
+    let parent_test_ids: BTreeSet<String> = parent.test_ids.iter().map(|id| map_id(id)).collect();
+    let new_whole_files: BTreeSet<&str> = touched
+        .iter()
+        .filter(|t| t.old_path.is_none() && t.hunks_from_line_1)
+        .filter_map(|t| t.new_path.as_deref())
+        .collect();
+    let parent_derived = derive(&parent, &|id, s| {
+        is_path_test(&s.file) || parent.test_ids.contains(id)
+    });
+    let child_derived = derive(&child, &|id, s| {
+        is_path_test(&s.file)
+            || (child.test_ids.contains(id)
+                && (parent_test_ids.contains(id) || new_whole_files.contains(s.file.as_str())))
+    });
+
+    let parent_taint: BTreeSet<(String, String)> = parent_derived
         .taint
         .keys()
         .map(|(s, w)| (map_id(s), w.clone()))
         .collect();
     match kind {
         CheckerKind::Taint => {
-            for ((src, word), (file, line)) in &child.taint {
+            for ((src, word), (file, line)) in &child_derived.taint {
                 if no_baseline.contains(file) || parent_taint.contains(&(src.clone(), word.clone()))
                 {
                     continue;
@@ -648,12 +705,12 @@ fn check_inner(
             }
         }
         CheckerKind::Flow => {
-            let parent_flow: BTreeSet<(String, String)> = parent
+            let parent_flow: BTreeSet<(String, String)> = parent_derived
                 .flow
                 .keys()
                 .map(|(a, b)| (map_id(a), map_id(b)))
                 .collect();
-            for ((caller, callee), (file, line)) in &child.flow {
+            for ((caller, callee), (file, line)) in &child_derived.flow {
                 if no_baseline.contains(file)
                     || parent_flow.contains(&(caller.clone(), callee.clone()))
                 {
@@ -670,16 +727,71 @@ fn check_inner(
     }
 }
 
+/// `mode & 0o170000` of a regular file and of a symlink.
+const REGULAR_FILE_TYPE: u32 = 0o100000;
+const SYMLINK_TYPE: u32 = 0o120000;
+
 /// What one side's index says.
 #[derive(Debug, Default)]
 struct Facts {
     files: BTreeSet<String>,
     /// file -> first line of a quarantined symbol (1 when only the file node is quarantined).
     quarantined: BTreeMap<String, usize>,
+    /// Symbols with call refs: their file, test marker, guard calls and sink calls.
+    syms: BTreeMap<String, Sym>,
+    /// Every non-quarantined symbol the index marks as test code (`#[test]`, `def test_`, a
+    /// `#[cfg(test)]` module).
+    test_ids: BTreeSet<String>,
+    /// Resolved calls: (caller, callee, caller file, line).
+    calls: Vec<(String, String, String, usize)>,
+}
+
+#[derive(Debug)]
+struct Sym {
+    file: String,
+    guarded: bool,
+    sinks: BTreeMap<&'static str, usize>,
+}
+
+/// Tainted edges and flows of one side, given which symbols are exempt as test code.
+#[derive(Debug, Default)]
+struct Derived {
     /// (symbol, sink word) -> (file, first line).
     taint: BTreeMap<(String, String), (String, usize)>,
     /// (caller, tainted callee) -> (caller file, call line).
     flow: BTreeMap<(String, String), (String, usize)>,
+}
+
+fn derive(facts: &Facts, exempt: &dyn Fn(&str, &Sym) -> bool) -> Derived {
+    let mut out = Derived::default();
+    let mut tainted: BTreeSet<&str> = BTreeSet::new();
+    for (id, s) in &facts.syms {
+        if s.guarded || s.sinks.is_empty() || exempt(id, s) {
+            continue;
+        }
+        tainted.insert(id.as_str());
+        for (w, line) in &s.sinks {
+            out.taint
+                .insert((id.clone(), (*w).to_owned()), (s.file.clone(), *line));
+        }
+    }
+    for (src, dst, file, line) in &facts.calls {
+        if src == dst || !tainted.contains(dst.as_str()) {
+            continue;
+        }
+        let Some(s) = facts.syms.get(src) else {
+            continue;
+        };
+        if s.guarded || exempt(src, s) {
+            continue;
+        }
+        let e = out
+            .flow
+            .entry((src.clone(), dst.clone()))
+            .or_insert((file.clone(), *line));
+        e.1 = e.1.min(*line);
+    }
+    out
 }
 
 fn index_side(dir: &Path, db: &Path) -> Result<Facts, ()> {
@@ -717,35 +829,28 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
         let e = facts.quarantined.entry(f).or_insert(l);
         *e = (*e).min(l);
     }
-
-    // Per symbol: its file, whether it is test code, its sink calls and whether it guards.
-    struct Sym {
-        file: String,
-        test: bool,
-        guarded: bool,
-        sinks: BTreeMap<&'static str, usize>,
+    let mut st = db.prepare("SELECT id FROM nodes WHERE is_test != 0 AND quarantined = 0")?;
+    for id in st.query_map([], |r| r.get::<_, String>(0))? {
+        facts.test_ids.insert(id?);
     }
-    let mut syms: BTreeMap<String, Sym> = BTreeMap::new();
+
     let mut st = db.prepare(
-        "SELECT r.src, n.file_path, n.is_test, r.target, r.line FROM refs r \
+        "SELECT r.src, n.file_path, r.target, r.line FROM refs r \
          JOIN nodes n ON n.id = r.src WHERE r.kind = 'CALLS' AND n.quarantined = 0",
     )?;
     let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, bool>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     for row in rows {
-        let (src, file, is_test, target, line) = row?;
+        let (src, file, target, line) = row?;
         let line = usize::try_from(line.max(1)).unwrap_or(1);
-        let test = is_test || is_test_path(&file);
-        let s = syms.entry(src).or_insert_with(|| Sym {
+        let s = facts.syms.entry(src).or_insert_with(|| Sym {
             file,
-            test,
             guarded: false,
             sinks: BTreeMap::new(),
         });
@@ -755,18 +860,6 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
             *e = (*e).min(line);
         } else if crate::aspect::is_guard_name(name) {
             s.guarded = true;
-        }
-    }
-    let mut tainted: BTreeSet<&str> = BTreeSet::new();
-    for (id, s) in &syms {
-        if s.test || s.guarded || s.sinks.is_empty() {
-            continue;
-        }
-        tainted.insert(id.as_str());
-        for (w, line) in &s.sinks {
-            facts
-                .taint
-                .insert((id.clone(), (*w).to_owned()), (s.file.clone(), *line));
         }
     }
 
@@ -784,24 +877,13 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
     })?;
     for row in rows {
         let (src, dst, file, meta) = row?;
-        if src == dst || !tainted.contains(dst.as_str()) {
-            continue;
-        }
-        let Some(s) = syms.get(&src) else {
-            // A caller with no call refs of its own cannot exist (this edge is one); skip.
-            continue;
-        };
-        if s.test || s.guarded {
-            continue;
-        }
         let line = meta
             .as_deref()
             .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
             .and_then(|v| v["line"].as_u64())
             .and_then(|l| usize::try_from(l).ok())
             .unwrap_or(1);
-        let e = facts.flow.entry((src, dst)).or_insert((file, line));
-        e.1 = e.1.min(line);
+        facts.calls.push((src, dst, file, line));
     }
     Ok(facts)
 }

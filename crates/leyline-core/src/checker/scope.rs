@@ -89,24 +89,52 @@ pub fn lang_of(path: &str) -> Option<Lang> {
     }
 }
 
-/// Test status from the path alone (as in scry PR 7).
-pub fn is_test_path(path: &str) -> bool {
-    let segs: Vec<&str> = path.split('/').collect();
-    let Some((file, dirs)) = segs.split_last() else {
+/// Test status from where a file sits (scry PR 7, stage 4 round 2):
+///
+/// - Rust: only a crate-level `tests/`, `benches/` or `examples/` directory, which cargo builds
+///   as separate targets: the first path component, or the component directly under a
+///   directory of `root` that holds a `Cargo.toml`. Nothing under `src/` is exempt by path.
+/// - Python: `test_*.py` and `*_test.py` under a `tests/` or `test/` directory. `conftest.py`
+///   and anything in a `testing/` package are always analysed.
+/// - A name with an empty, `.` or `..` component is never a test path (the parser already
+///   makes such a section `invalid_path`).
+pub fn is_test_path(path: &str, root: &Path) -> bool {
+    let comps: Vec<&str> = path.split('/').collect();
+    if comps
+        .iter()
+        .any(|c| c.is_empty() || *c == "." || *c == "..")
+    {
+        return false;
+    }
+    let Some((base, dirs)) = comps.split_last() else {
         return false;
     };
-    if dirs
-        .iter()
-        .any(|d| matches!(*d, "tests" | "test" | "benches"))
-    {
-        return true;
+    match lang_of(path) {
+        Some(Lang::Rust) => {
+            let target_dir = |c: &str| matches!(c, "tests" | "benches" | "examples");
+            if dirs.first().is_some_and(|c| target_dir(c)) {
+                return true;
+            }
+            dirs.iter().enumerate().skip(1).any(|(i, c)| {
+                target_dir(c)
+                    && read_confined(
+                        root,
+                        &format!("{}/Cargo.toml", dirs[..i].join("/")),
+                        1 << 20,
+                    )
+                    .is_ok()
+            })
+        }
+        Some(Lang::Python) => {
+            if *base == "conftest.py" || dirs.contains(&"testing") {
+                return false;
+            }
+            let named =
+                (base.starts_with("test_") && base.ends_with(".py")) || base.ends_with("_test.py");
+            named && dirs.iter().any(|c| matches!(*c, "tests" | "test"))
+        }
+        None => false,
     }
-    *file == "tests.rs"
-        || file.ends_with("_test.rs")
-        || file.ends_with("_tests.rs")
-        || (file.starts_with("test_") && file.ends_with(".py"))
-        || file.ends_with("_test.py")
-        || *file == "conftest.py"
 }
 
 /// Why a confined read failed.

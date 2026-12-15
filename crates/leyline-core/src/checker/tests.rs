@@ -296,7 +296,10 @@ fn verdict_and_exit_code_agree() {
             assert_eq!(j["verdict"], want.as_str());
             assert_eq!(r.exit_code(), want.exit_code());
             let keys: Vec<&String> = j.as_object().unwrap().keys().collect();
-            assert_eq!(keys, ["checker", "findings", "timing_ms", "verdict"]);
+            assert_eq!(
+                keys,
+                ["checker", "findings", "git_version", "timing_ms", "verdict"]
+            );
         }
     }
 }
@@ -320,7 +323,7 @@ fn t2_unparseable_empty_or_non_utf8_diff_is_unknown() {
     let fx = py_fixture();
     for (diff, rule) in [
         ("", "empty_diff"),
-        ("just some prose\nwith no sections\n", "diff_unparseable"),
+        ("just some prose\nwith no sections\n", "unsupported_format"),
         (
             "*** a/x.py\n--- b/x.py\n***************\n",
             "unsupported_format",
@@ -370,7 +373,8 @@ fn t2_timeout_is_unknown() {
     let mut fx = py_fixture();
     fx.opts.limits.budget = Duration::ZERO;
     for r in fx.both(PY_ADD_WRITE) {
-        assert_eq!(rules(&r), ["timeout"]);
+        assert_eq!(r.verdict(), Verdict::Unknown);
+        assert!(rules(&r).iter().all(|x| x == "timeout"), "{:?}", r.findings);
     }
 }
 
@@ -439,7 +443,14 @@ fn t3_escaping_absolute_git_and_dev_null_rename_names_are_unknown_and_never_read
         for r in fx.both(diff) {
             assert_eq!(r.verdict(), Verdict::Unknown, "{diff:?}: {:?}", r.findings);
             assert!(
-                has(&r, "unsafe_path") || has(&r, "header_conflict"),
+                [
+                    "unsafe_path",
+                    "invalid_path",
+                    "header_conflict",
+                    "name_mismatch"
+                ]
+                .iter()
+                .any(|x| has(&r, x)),
                 "{diff:?}: {:?}",
                 r.findings
             );
@@ -559,6 +570,7 @@ fn t4_diff_size_line_length_file_count_and_hunk_size_are_capped() {
         max_total_lines: 1_000_000,
         max_hunk_lines: 1000,
         budget: Duration::from_secs(60),
+        git: Some("git"),
     };
     let big = format!(
         "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+{}\n",
@@ -713,13 +725,13 @@ fn t6_a_bare_cr_inside_a_code_line_is_unknown_and_crlf_files_are_judged() {
 fn t6_binary_patch_on_code_and_lines_past_the_hunk_count_are_unknown() {
     let fx = py_fixture();
     let binary = "diff --git a/app/store.py b/app/store.py
-index 1111111..2222222 100644
+index d0463d47f174d7552cc8f1f10d3f1fdc31908ed7..1015cd1873d06d0cf2e3339e2860ba1d0611b4ac 100644
 GIT binary patch
-literal 5
-McmZ?wbYf+K
+literal 8
+PcmeAS@N;KiW?=;Y3C#g}
 
-literal 0
-HcmV?d00001
+literal 7
+OcmeAS@N;KiWC8#POaXEL
 
 ";
     for r in fx.both(binary) {
@@ -766,7 +778,11 @@ fn a_flag_outranks_an_unjudgeable_section() {
     let diff = format!("--- a/../x.py\n+++ b/../x.py\n@@ -0,0 +1 @@\n+x = 1\n{PY_ADD_WRITE}");
     let r = fx.run(CheckerKind::Taint, &diff);
     assert_eq!(r.verdict(), Verdict::Flag);
-    assert!(has(&r, "unsafe_path") && has(&r, "new_tainted_edge"));
+    assert!(
+        has(&r, "invalid_path") && has(&r, "new_tainted_edge"),
+        "{:?}",
+        r.findings
+    );
 }
 
 #[test]
@@ -775,4 +791,327 @@ fn sink_and_guard_words_match_the_aspect_taint_tags() {
     assert_eq!(crate::aspect::sink_word("len"), None);
     assert!(crate::aspect::is_guard_name("validate_path"));
     assert!(!crate::aspect::is_guard_name("save"));
+}
+
+// ------------------------------------------------------------------------------------------
+// Stage 4 round 2 (rules A and B, scry PR 7 round-2 fixes). Each test fails on c2adee7.
+// ------------------------------------------------------------------------------------------
+
+const PY_CLEAN: &str = "diff --git a/app/store.py b/app/store.py
+--- a/app/store.py
++++ b/app/store.py
+@@ -5,2 +5,2 @@
+ def load(path):
+-    return path
++    return str(path)
+";
+
+/// Item 1: between sections only blank lines, section openers, mbox / format-patch headers,
+/// the commit message, the diffstat and the signature are allowed.
+#[test]
+fn r2_between_sections_only_the_patch_grammar_is_allowed() {
+    let fx = py_fixture();
+    for smuggled in [
+        // An ed script GNU patch would run.
+        "6a\nexec(payload)\n.\n",
+        // Free text after a section.
+        "some trailing prose\n",
+        // GNU patch reads these as diff starts.
+        "Index: app/store.py\n",
+        "X*** app/store.py\n",
+    ] {
+        let diff = format!("{PY_CLEAN}{smuggled}");
+        for r in fx.both(&diff) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "{smuggled:?}: {:?}",
+                r.findings
+            );
+            assert!(
+                has(&r, "unsupported_format"),
+                "{smuggled:?}: {:?}",
+                r.findings
+            );
+        }
+    }
+    // A real `git format-patch` message is still read and judged.
+    let mbox = format!(
+        "From 1234567890abcdef1234567890abcdef12345678 Mon Sep 17 00:00:00 2001\n\
+         From: Someone <someone@example.invalid>\n\
+         Date: Mon, 14 Dec 2026 10:00:00 +0000\n\
+         Subject: [PATCH] store: write data\n\
+         \n\
+         Write the data out.\n\
+         ---\n \
+         app/store.py | 3 ++-\n \
+         1 file changed, 2 insertions(+), 1 deletion(-)\n\
+         \n\
+         {PY_ADD_WRITE}-- \n\
+         2.47.0\n\
+         \n"
+    );
+    let r = fx.run(CheckerKind::Taint, &mbox);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    assert!(!has(&r, "unsupported_format"));
+}
+
+/// Item 2: a no-newline marker is legal only right after the last line of its side.
+#[test]
+fn r2_no_newline_marker_must_end_its_side() {
+    let fx = py_fixture();
+    let head = "diff --git a/app/store.py b/app/store.py\n--- a/app/store.py\n+++ b/app/store.py\n";
+    for hunk in [
+        // After a `+` line, another `+` line.
+        "@@ -5,2 +5,3 @@\n def load(path):\n-    return path\n+    return str(path)\n\\ No newline at end of file\n+    exec(path)\n",
+        // After a `-` line, a context line.
+        "@@ -4,3 +4,3 @@\n \n-def load(path):\n\\ No newline at end of file\n+def load(p):\n     return path\n",
+        // After a context line, anything.
+        "@@ -5,2 +5,3 @@\n def load(path):\n\\ No newline at end of file\n-    return path\n+    return str(path)\n+    exec(path)\n",
+    ] {
+        let diff = format!("{head}{hunk}");
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{hunk:?}: {:?}", r.findings);
+            assert!(has(&r, "misplaced_marker"), "{hunk:?}: {:?}", r.findings);
+        }
+    }
+}
+
+/// Item 3: every section is judged by the class of its names; no mode makes a code name
+/// inert, and conflicting or malformed mode headers are `header_conflict`.
+#[test]
+fn r2_mode_headers_never_make_a_code_name_inert() {
+    let fx = py_fixture();
+    let cases = [
+        // A submodule (gitlink) mode on a code name.
+        (
+            "diff --git a/app/store.py b/app/store.py\nindex 1111111..2222222 160000\n--- a/app/store.py\n+++ b/app/store.py\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n",
+            "non_regular_entry",
+        ),
+        // Old and new modes of different file types.
+        (
+            "diff --git a/app/store.py b/app/store.py\nold mode 100644\nnew mode 120000\n",
+            "header_conflict",
+        ),
+        // A malformed mode.
+        (
+            "diff --git a/app/new.py b/app/new.py\nnew file mode 10O644\n--- /dev/null\n+++ b/app/new.py\n@@ -0,0 +1 @@\n+exec(1)\n",
+            "header_conflict",
+        ),
+        // An `index` mode together with `old mode`/`new mode`.
+        (
+            "diff --git a/app/store.py b/app/store.py\nold mode 100644\nnew mode 100755\nindex 1111111..2222222 100755\n",
+            "header_conflict",
+        ),
+    ];
+    for (diff, rule) in cases {
+        let r = fx.run(CheckerKind::Taint, diff);
+        assert_eq!(r.verdict(), Verdict::Unknown, "{diff:?}: {:?}", r.findings);
+        assert!(has(&r, rule), "{diff:?}: {:?}", r.findings);
+    }
+}
+
+fn sink_file(fx: &Fx, path: &str, rust: bool) -> String {
+    if rust {
+        fx.write(path, "pub fn keep(n: u8) -> u8 {\n    n\n}\n");
+        format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,4 @@\n pub fn keep(n: u8) -> u8 {{\n+    std::fs::write(\"p\", [n]).ok();\n     n\n }}\n"
+        )
+    } else {
+        fx.write(path, "def keep(n):\n    return n\n");
+        format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,3 @@\n def keep(n):\n+    open(n).write(n)\n     return n\n"
+        )
+    }
+}
+
+/// Item 4: test exemptions come from where a file sits, as scry round 2 defines them.
+#[test]
+fn r2_test_exemptions_follow_the_path_rules() {
+    let cases = [
+        // Analysed (flag): nothing under src/ is exempt by path.
+        ("src/tests.rs", true, Verdict::Flag),
+        ("src/foo_test.rs", true, Verdict::Flag),
+        ("crates/x/src/tests/helpers.rs", true, Verdict::Flag),
+        // Analysed: conftest.py, testing/ packages, and test_*.py outside tests/ or test/.
+        ("conftest.py", false, Verdict::Flag),
+        ("tests/conftest.py", false, Verdict::Flag),
+        ("pkg/testing/helpers.py", false, Verdict::Flag),
+        ("tests/testing/test_helpers.py", false, Verdict::Flag),
+        ("test_app.py", false, Verdict::Flag),
+        ("pkg/app_test.py", false, Verdict::Flag),
+        // Exempt (clear): crate-level Rust targets and Python tests under tests/ or test/.
+        ("tests/it.rs", true, Verdict::Clear),
+        ("benches/b.rs", true, Verdict::Clear),
+        ("examples/demo.rs", true, Verdict::Clear),
+        ("tests/test_app.py", false, Verdict::Clear),
+        ("pkg/test/app_test.py", false, Verdict::Clear),
+    ];
+    for (path, rust, want) in cases {
+        let fx = Fx::new();
+        let diff = sink_file(&fx, path, rust);
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert_eq!(r.verdict(), want, "{path}: {:?}", r.findings);
+    }
+    // A nested crate's tests/ is exempt only when its directory holds a Cargo.toml.
+    let fx = Fx::new();
+    let diff = sink_file(&fx, "crates/x/tests/it.rs", true);
+    assert_eq!(fx.run(CheckerKind::Taint, &diff).verdict(), Verdict::Flag);
+    fx.write("crates/x/Cargo.toml", "[package]\nname = \"x\"\n");
+    assert_eq!(fx.run(CheckerKind::Taint, &diff).verdict(), Verdict::Clear);
+    // A `.`, `..` or empty component is `invalid_path`.
+    for bad in ["tests/./t.rs", "tests//t.rs", "a/../tests/t.rs"] {
+        let fx = Fx::new();
+        let diff = format!("--- a/{bad}\n+++ b/{bad}\n@@ -0,0 +1 @@\n+fn t() {{}}\n");
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert!(has(&r, "invalid_path"), "{bad}: {:?}", r.findings);
+        assert_eq!(r.verdict(), Verdict::Unknown);
+    }
+}
+
+/// Item 4: a test marker the diff adds to an existing file never exempts code; one that was
+/// already there, or one in a new file whose hunk starts at line 1, does.
+#[test]
+fn r2_test_markers_count_only_from_the_parent_or_a_whole_new_file() {
+    // Added `#[test]` / `def test_` in an existing file: analysed.
+    let fx = rs_fixture();
+    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -3,3 +3,8 @@ pub mod api;\n pub fn store(path: &str, data: &[u8]) -> usize {\n     data.len()\n }\n+\n+#[test]\n+fn sneaky() {\n+    std::fs::write(\"p\", b\"x\").ok();\n+}\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    let fx = py_fixture();
+    let diff = "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,2 +5,6 @@\n def load(path):\n     return path\n+\n+\n+def test_sneaky():\n+    open('p').write('x')\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+
+    // A test that already existed at the parent stays exempt.
+    let fx = Fx::new();
+    fx.write(
+        "src/lib.rs",
+        "pub fn f() -> u8 {\n    1\n}\n\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n",
+    );
+    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,3 +6,4 @@ pub fn f() -> u8 {\n fn t() {\n+    std::fs::write(\"p\", b\"x\").ok();\n     assert_eq!(f(), 1);\n }\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+
+    // A new file read from line 1 carries its own test markers.
+    let fx = Fx::new();
+    let diff = "diff --git a/src/fresh.rs b/src/fresh.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/fresh.rs\n@@ -0,0 +1,4 @@\n+#[test]\n+fn t() {\n+    std::fs::write(\"p\", b\"x\").ok();\n+}\n";
+    let r = fx.run(CheckerKind::Taint, diff);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+}
+
+#[cfg(unix)]
+fn fake_git(dir: &Path, body: &str) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("git");
+    fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    Box::leak(p.to_str().unwrap().to_owned().into_boxed_str())
+}
+
+/// Rule B: git refusing the diff, or counting it differently, is unknown; a missing git is
+/// only advisory; the git version is reported.
+#[cfg(unix)]
+#[test]
+fn r2_rule_b_git_cross_check() {
+    let bin = tempfile::tempdir().unwrap();
+    let mut fx = py_fixture();
+
+    // git counts different lines than the parser.
+    fx.opts.limits.git = Some(fake_git(
+        bin.path(),
+        "if [ \"$1\" = --version ]; then echo 'git version 9.9-fake'; exit 0; fi\ncat >/dev/null\nprintf '7\\t7\\tapp/store.py\\0'\n",
+    ));
+    for r in fx.both(PY_ADD_WRITE) {
+        assert!(has(&r, "parse_disagrees_with_git"), "{:?}", r.findings);
+        assert_eq!(r.git_version.as_deref(), Some("9.9-fake"));
+        assert_eq!(r.to_json()["git_version"], "9.9-fake");
+    }
+    let r = fx.run(CheckerKind::Taint, PY_CLEAN);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+
+    // git refuses the diff.
+    let bin2 = tempfile::tempdir().unwrap();
+    fx.opts.limits.git = Some(fake_git(bin2.path(), "cat >/dev/null\nexit 1\n"));
+    let r = fx.run(CheckerKind::Taint, PY_CLEAN);
+    assert_eq!(rules(&r), ["parse_disagrees_with_git"], "{:?}", r.findings);
+
+    // git is missing: advisory only, the verdict stands.
+    fx.opts.limits.git = Some("/nonexistent/leyline-test/git");
+    let r = fx.run(CheckerKind::Taint, PY_CLEAN);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    assert_eq!(rules(&r), ["git_crosscheck_skipped"]);
+    assert_eq!(r.git_version, None);
+    assert_eq!(
+        fx.run(CheckerKind::Taint, PY_ADD_WRITE).verdict(),
+        Verdict::Flag
+    );
+    // ...and an advisory never stands in for a verdict on a diff with no code.
+    let docs = "--- a/README.md\n+++ b/README.md\n@@ -0,0 +1 @@\n+hi\n";
+    assert!(has(
+        &fx.run(CheckerKind::Taint, docs),
+        "unsupported_language"
+    ));
+
+    // The real git, when present, agrees on an ordinary diff and is named in the output.
+    fx.opts.limits.git = Some("git");
+    let r = fx.run(CheckerKind::Taint, PY_CLEAN);
+    if r.git_version.is_some() {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+    }
+}
+
+/// Item 5: git runs with a cleared environment: an absolute program path and only
+/// `GIT_DIR`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME` and `LC_ALL`.
+#[cfg(unix)]
+#[test]
+fn r2_git_runs_with_a_clean_environment() {
+    let bin = tempfile::tempdir().unwrap();
+    let envfile = bin.path().join("env.txt");
+    let mut fx = py_fixture();
+    fx.opts.limits.git = Some(fake_git(
+        bin.path(),
+        &format!(
+            "if [ \"$1\" = --version ]; then echo 'git version 9.9-fake'; exit 0; fi\n/usr/bin/env > '{}'\necho \"$0\" >> '{}'\ncat >/dev/null\nprintf '0\\t0\\tapp/store.py\\0'\n",
+            envfile.display(),
+            envfile.display()
+        ),
+    ));
+    let _ = fx.run(CheckerKind::Taint, PY_CLEAN);
+    let text = fs::read_to_string(&envfile).unwrap();
+    let mut keys = BTreeSet::new();
+    for line in text.lines() {
+        if let Some((k, _)) = line.split_once('=') {
+            keys.insert(k.to_owned());
+        }
+    }
+    // The shell may add PWD / SHLVL / _ itself; nothing from this process's environment
+    // (PATH, USER, CARGO_*) reaches git.
+    for k in &keys {
+        assert!(
+            [
+                "GIT_DIR",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_CONFIG_GLOBAL",
+                "HOME",
+                "LC_ALL",
+                "PWD",
+                "SHLVL",
+                "_"
+            ]
+            .contains(&k.as_str()),
+            "unexpected variable {k} in git's environment"
+        );
+    }
+    for want in [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "HOME=/nonexistent",
+        "LC_ALL=C",
+    ] {
+        assert!(text.lines().any(|l| l == want), "{want} missing: {text}");
+    }
+    // The program was run by its absolute path.
+    assert!(text.lines().last().unwrap().starts_with('/'), "{text}");
 }
