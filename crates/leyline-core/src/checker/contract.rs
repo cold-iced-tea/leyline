@@ -117,6 +117,8 @@ pub struct CheckReport {
     pub timing_ms: u64,
     /// Version of the `git` used for the cross-check (`None` when it did not run).
     pub git_version: Option<String>,
+    /// R35: Verified parent git tree object id when `--root` passed R15/R35 completeness proof.
+    pub parent_tree: Option<String>,
     /// V1/V2/V3: when set, the verdict is forced to `unknown` even if a hazard was also found
     /// (any V1 root reason, any V2 D1 `test_path_hit` / D6 build-config `code_include`, or a
     /// rootless run with any structural abstention).
@@ -136,6 +138,7 @@ impl CheckReport {
             omitted: 0,
             timing_ms: 0,
             git_version: None,
+            parent_tree: None,
             force_unknown: false,
         }
     }
@@ -222,6 +225,7 @@ impl CheckReport {
             "rule_hits": rule_hits,
             "timing_ms": self.timing_ms,
             "git_version": self.git_version,
+            "parent_tree": self.parent_tree,
         })
     }
 
@@ -229,7 +233,7 @@ impl CheckReport {
         serde_json::to_string(&self.to_json()).unwrap_or_else(|_| {
             // Serialization of plain strings/numbers cannot fail; stay fail-closed anyway.
             format!(
-                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"reasons\":[],\"findings\":[],\"files\":[],\"rule_hits\":[],\"timing_ms\":0,\"git_version\":null}}",
+                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"reasons\":[],\"findings\":[],\"files\":[],\"rule_hits\":[],\"timing_ms\":0,\"git_version\":null,\"parent_tree\":null}}",
                 self.checker
             )
         })

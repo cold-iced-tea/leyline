@@ -263,6 +263,9 @@ enum Command {
         /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
         #[arg(long)]
         root_manifest: Option<PathBuf>,
+        /// R35: Expected git tree object id for `--root` / `--root-manifest`.
+        #[arg(long)]
+        parent_tree: Option<String>,
         /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
         #[arg(long)]
         external_macros_noread: Option<PathBuf>,
@@ -275,6 +278,9 @@ enum Command {
         /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
         #[arg(long)]
         root_manifest: Option<PathBuf>,
+        /// R35: Expected git tree object id for `--root` / `--root-manifest`.
+        #[arg(long)]
+        parent_tree: Option<String>,
         /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
         #[arg(long)]
         external_macros_noread: Option<PathBuf>,
@@ -310,11 +316,13 @@ fn main() -> Result<ExitCode> {
     if let Command::Taint {
         diff,
         root_manifest,
+        parent_tree,
         external_macros_noread,
     }
     | Command::Flow {
         diff,
         root_manifest,
+        parent_tree,
         external_macros_noread,
     } = &cli.command
     {
@@ -328,6 +336,7 @@ fn main() -> Result<ExitCode> {
             diff,
             cli.root.as_deref(),
             root_manifest.as_deref(),
+            parent_tree.as_deref(),
             external_macros_noread.as_deref(),
             cli.orth,
         );
@@ -652,6 +661,7 @@ fn run_diff_checker(
     diff: &str,
     root: Option<&Path>,
     root_manifest: Option<&Path>,
+    parent_tree: Option<&str>,
     external_macros_noread: Option<&Path>,
     orth: bool,
 ) -> Result<ExitCode> {
@@ -686,6 +696,7 @@ fn run_diff_checker(
     };
     let mut opts = CheckOptions::new(PathBuf::new());
     opts.root_manifest = root_manifest.map(Path::to_path_buf);
+    opts.parent_tree = parent_tree.map(str::to_owned);
     opts.external_macros_noread = external_macros_noread.map(Path::to_path_buf).or_else(|| {
         std::env::var_os("LEYLINE_EXTERNAL_MACROS_NOREAD")
             .filter(|v| !v.is_empty())

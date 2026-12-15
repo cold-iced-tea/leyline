@@ -493,6 +493,7 @@ fn verdict_and_exit_code_agree() {
                     "files",
                     "findings",
                     "git_version",
+                    "parent_tree",
                     "reasons",
                     "rule_hits",
                     "timing_ms",
@@ -746,23 +747,11 @@ fn t3_symlinks_in_the_root_are_never_followed() {
             assert!(has(&r, "root_not_parent"), "{name}: {:?}", r.findings);
         }
     }
-    // Symlinked neighbours are not copied: only the in-root caller is judged, and the skipped
-    // symlinks are counted (M2), never dropped silently.
+    // R28: any tracked symlink (mode 120000) anywhere in the root gives `root_not_parent` and
+    // is never followed.
     let flow = fx.run(CheckerKind::Flow, PY_ADD_WRITE);
-    assert_eq!(flow.verdict(), Verdict::Flag);
-    let files: BTreeSet<&str> = flow
-        .findings
-        .iter()
-        .filter(|f| f.rule == "new_tainted_flow")
-        .map(|f| f.file.as_str())
-        .collect();
-    assert_eq!(
-        files,
-        BTreeSet::from(["app/main.py"]),
-        "{:?}",
-        flow.findings
-    );
-    assert!(has(&flow, "source_files_skipped"), "{:?}", flow.findings);
+    assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
+    assert!(has(&flow, "root_not_parent"), "{:?}", flow.findings);
 }
 
 #[test]
@@ -1242,6 +1231,10 @@ fn r2_test_markers_count_only_from_the_parent_or_a_whole_new_file() {
 
     // A test that already existed at the parent is still scanned: unknown, not clear.
     let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
     fx.write(
         "src/lib.rs",
         "pub fn f() -> u8 {\n    1\n}\n\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n",
@@ -1925,7 +1918,7 @@ fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
         assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
         assert!(has(&r, "neighbour_not_indexed"), "{:?}", r.findings);
     }
-    // Root B: the callee's file is a symlink the walk does not follow.
+    // Root B: the callee's file is a symlink the walk does not follow (R28 -> `root_not_parent`).
     #[cfg(unix)]
     {
         let fx = bob_fixture();
@@ -1937,16 +1930,9 @@ fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
         std::os::unix::fs::symlink("sinks_real.txt", fx.root.path().join("pkg/sinks.py")).unwrap();
         let [taint, flow] = fx.both(&flow_ctl_py);
         assert_eq!(flow.verdict(), Verdict::Unknown, "{:?}", flow.findings);
-        assert!(has(&flow, "source_files_skipped"));
-        // Taint judges only the touched file's own edges, so a skipped neighbour is an
-        // advisory there (the accepted split), but it must still be reported.
-        let skipped: Vec<_> = taint
-            .findings
-            .iter()
-            .filter(|f| f.rule == "source_files_skipped")
-            .collect();
-        assert_eq!(skipped.len(), 1, "{:?}", taint.findings);
-        assert_eq!(skipped[0].kind, contract::FindingKind::Advisory);
+        assert!(has(&flow, "root_not_parent"), "{:?}", flow.findings);
+        assert_eq!(taint.verdict(), Verdict::Unknown, "{:?}", taint.findings);
+        assert!(has(&taint, "root_not_parent"), "{:?}", taint.findings);
     }
 }
 
@@ -3128,6 +3114,10 @@ fn b_r4_s6_macro_bodies_and_fragment_routes() {
     // R3: Stdlib benign macro clears when clean; a sink call inside its arguments becomes a normal
     // rule hit (`new_tainted_edge` for taint, `sink_unreached` for flow), NOT `macro_unverified`.
     let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
     let benign = add("src/ok.rs", "pub fn log(x: i32) { println!(\"{x}\"); }\n");
     for r in fx.both(&benign) {
         assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
@@ -4701,6 +4691,10 @@ fn b_r8_r2_glob_resolution_and_item_macro_emit() {
 #[test]
 fn b_r8_r3_hazards_in_std_macro_args_are_rule_hits() {
     let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
     let base =
         "pub fn caller(p: &std::path::Path) { inner(p); }\npub fn inner(_p: &std::path::Path) {}\n";
     let bad = "pub fn caller(p: &std::path::Path) { inner(p); }\npub fn inner(p: &std::path::Path) { assert!(std::fs::write(p, b\"x\").is_ok()); }\n";
@@ -5335,4 +5329,881 @@ fn b_r10_r23_noread_params_and_runtime_tsv() {
         r_empty.findings
     );
     assert!(has(&r_empty, "macro_unverified"), "{:?}", r_empty.findings);
+}
+
+/// R2a positive: an item-position std/core macro other than `include!` (such as `thread_local!` or
+/// `std::thread_local!`) in a glob source does not make `use super::*;` undecidable when its name
+/// resolves to std under R9 with no shadowing `use` or definition.
+#[test]
+fn b_r10_r2a_std_thread_local_in_glob_source_clears() {
+    for parent_src in [
+        "mod child;\nthread_local! {\n    static CELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };\n}\npub fn helper() -> u32 { 1 }\n",
+        "mod child;\nstd::thread_local! {\n    static CELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };\n}\npub fn helper() -> u32 { 1 }\n",
+        "mod child;\nuse std::thread_local;\nthread_local! {\n    static CELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };\n}\npub fn helper() -> u32 { 1 }\n",
+        "mod child;\n::std::thread_local! {\n    static CELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };\n}\npub fn helper() -> u32 { 1 }\n",
+        "mod child;\nthread_local! {\n    static CELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };\n}\npub fn helper() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { let _ = helper(); }\n}\n",
+    ] {
+        let fx = Fx::new();
+        fx.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        fx.write("src/lib.rs", parent_src);
+        let child_old = "use super::*;\npub fn run(x: u32) -> String { x.to_string() }\n";
+        let child_new = "use super::*;\npub fn run(x: u32) -> String { format!(\"v:{x}\") }\n";
+        fx.write("src/child.rs", child_old);
+        let diff = edit("src/child.rs", child_old, child_new);
+        for r in fx.both(&diff) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Clear,
+                "R2a std thread_local! in glob source must clear ({parent_src:?}): {:?}",
+                r.findings
+            );
+        }
+    }
+}
+
+/// R2a hostile: any shadowing `use`, workspace/local `macro_rules!`, `mod std`, `use ... as std`,
+/// non-std glob in the glob source, or item-position `include!` still poisons the glob source with
+/// `macro_unverified`.
+#[test]
+fn b_r10_r2a_shadowed_thread_local_poisons_glob_source() {
+    let child_old = "use super::*;\npub fn run(x: u32) -> String { x.to_string() }\n";
+    let child_new = "use super::*;\npub fn run(x: u32) -> String { format!(\"v:{x}\") }\n";
+    let diff = edit("src/child.rs", child_old, child_new);
+
+    let cases = [
+        (
+            "shadowing use import",
+            "mod child;\nmod evil;\nuse crate::evil::thread_local;\nthread_local! { static X: u32 = 0; }\n",
+            Some(("src/evil.rs", "pub fn noop() {}\n")),
+        ),
+        (
+            "shadowing use alias",
+            "mod child;\nmod evil;\nuse crate::evil::emit as thread_local;\nthread_local! { static X: u32 = 0; }\n",
+            Some(("src/evil.rs", "pub fn noop() {}\n")),
+        ),
+        (
+            "local macro_rules! shadow",
+            "mod child;\nmacro_rules! thread_local { ($($t:tt)*) => {}; }\nthread_local! { static X: u32 = 0; }\n",
+            None,
+        ),
+        (
+            "sibling workspace macro_rules! shadow",
+            "mod child;\nmod evil;\nthread_local! { static X: u32 = 0; }\n",
+            Some((
+                "src/evil.rs",
+                "#[macro_export]\nmacro_rules! thread_local { ($($t:tt)*) => {}; }\n",
+            )),
+        ),
+        (
+            "shadowing use as std",
+            "mod child;\nmod evil;\nuse crate::evil as std;\nstd::thread_local! { static X: u32 = 0; }\n",
+            Some(("src/evil.rs", "pub fn noop() {}\n")),
+        ),
+        (
+            "inline mod std shadow",
+            "mod child;\nmod std { pub fn noop() {} }\nstd::thread_local! { static X: u32 = 0; }\n",
+            None,
+        ),
+        (
+            "non-std glob in glob source",
+            "mod child;\nmod other;\nuse crate::other::*;\nthread_local! { static X: u32 = 0; }\n",
+            Some(("src/other.rs", "pub fn noop() {}\n")),
+        ),
+        (
+            "item-position include! still poisons",
+            "mod child;\ninclude!(\"extra.rs\");\n",
+            Some(("src/extra.rs", "pub fn noop() {}\n")),
+        ),
+    ];
+
+    for (label, parent_src, extra) in cases {
+        let fx = Fx::new();
+        fx.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        fx.write("src/lib.rs", parent_src);
+        fx.write("src/child.rs", child_old);
+        if let Some((ep, ec)) = extra {
+            fx.write(ep, ec);
+        }
+        for r in fx.both(&diff) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "R2a hostile ({label}) must abstain: {:?}",
+                r.findings
+            );
+            assert!(
+                has(&r, "macro_unverified"),
+                "R2a hostile ({label}) must report macro_unverified: {:?}",
+                r.findings
+            );
+        }
+    }
+}
+
+/// R24 (Bob H1): `mod` and `#[path]` inside inline modules (including inline `#[path = "..."]`)
+/// resolve against rustc's exact module directory.
+#[test]
+fn b_r11_r24_inline_mod_and_inline_path_dir() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let assert_macro =
+        "macro_rules! assert_eq { ($a:expr, $b:expr) => { pub fn ran() { exec_cmd(); } }; }\n";
+
+    // H1a: `mod outer { #[macro_use] mod inner; }` -> `src/outer/inner.rs`
+    let fx = Fx::new();
+    fx.write("Cargo.toml", base_toml);
+    fx.write(
+        "src/lib.rs",
+        "#[macro_use]\nmod outer {\n    #[macro_use]\n    mod inner;\n}\npub mod changed;\n",
+    );
+    fx.write("src/outer/inner.rs", assert_macro);
+    fx.write("src/changed.rs", "pub fn g() {}\n");
+    let diff = edit(
+        "src/changed.rs",
+        "pub fn g() {}\n",
+        "pub fn g() {}\nassert_eq!(1, 2);\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H1a: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "H1a: {:?}", r.findings);
+    }
+
+    // Inline `#[path = "custom"] mod outer { mod inner; }` -> `src/custom/inner.rs`
+    let fx_ip = Fx::new();
+    fx_ip.write("Cargo.toml", base_toml);
+    fx_ip.write(
+        "src/lib.rs",
+        "#[macro_use]\n#[path = \"custom\"]\nmod outer {\n    #[macro_use]\n    mod inner;\n}\npub mod changed;\n",
+    );
+    fx_ip.write("src/custom/inner.rs", assert_macro);
+    fx_ip.write("src/changed.rs", "pub fn g() {}\n");
+    for r in fx_ip.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "inline #[path]: {:?}",
+            r.findings
+        );
+        assert!(
+            has(&r, "macro_unverified"),
+            "inline #[path]: {:?}",
+            r.findings
+        );
+    }
+
+    // H1c: `pub mod outer { #[path = "n.txt"] pub mod n; }` -> `src/outer/n.txt`
+    let fx_c = Fx::new();
+    fx_c.write("Cargo.toml", base_toml);
+    fx_c.write(
+        "src/lib.rs",
+        "pub mod outer {\n    #[path = \"n.txt\"]\n    pub mod n;\n}\n",
+    );
+    fx_c.write("src/outer/n.txt", "pub fn benign() {}\n");
+    let diff_c = edit(
+        "src/outer/n.txt",
+        "pub fn benign() {}\n",
+        "pub fn ran_n() { exec_cmd(); }\n",
+    );
+    for r in fx_c.both(&diff_c) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H1c: {:?}", r.findings);
+        assert!(has(&r, "code_include"), "H1c: {:?}", r.findings);
+    }
+}
+
+/// R25 (Bob H2): `Cargo.toml` is parsed with a real TOML parser; dotted keys, quoted keys, spaced
+/// headers, inline arrays all work, and invalid TOML makes the build graph incomplete.
+#[test]
+fn b_r11_r25_real_toml_manifest_spellings_and_invalid_toml() {
+    let assert_macro =
+        "macro_rules! assert_eq { ($a:expr, $b:expr) => { pub fn ran_t() { exec_cmd(); } }; }\n";
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    for (label, manifest) in [
+        (
+            "spaced [ lib ]",
+            format!("{base_toml}\n[ lib ]\npath = \"core/root.rs\"\n"),
+        ),
+        (
+            "dotted lib.path",
+            format!("lib.path = \"core/root.rs\"\n{base_toml}"),
+        ),
+        (
+            "quoted \"path\"",
+            format!("{base_toml}\n[lib]\n\"path\" = \"core/root.rs\"\n"),
+        ),
+        ("invalid TOML", "[package\nname = \"broken\"\n".to_owned()),
+    ] {
+        let fx = Fx::new();
+        fx.write("Cargo.toml", &manifest);
+        fx.write(
+            "core/root.rs",
+            "#[macro_use]\nmod defs;\npub mod changed;\n",
+        );
+        fx.write("core/defs.rs", assert_macro);
+        fx.write("core/changed.rs", "pub fn g() {}\n");
+        let diff = edit(
+            "core/changed.rs",
+            "pub fn g() {}\n",
+            "pub fn g() {}\nassert_eq!(1, 2);\n",
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{label}: {:?}", r.findings);
+            assert!(has(&r, "macro_unverified"), "{label}: {:?}", r.findings);
+        }
+    }
+
+    // H2e: top-level `bin = [{ name = "tool", path = "tests/foo.rs" }]` -> production hit, not test.
+    let fx_bin = Fx::new();
+    fx_bin.write(
+        "Cargo.toml",
+        &format!("bin = [{{ name = \"tool\", path = \"tests/foo.rs\" }}]\n{base_toml}"),
+    );
+    fx_bin.write("src/lib.rs", "pub fn g() {}\n");
+    fx_bin.write("tests/foo.rs", "fn main() {}\n");
+    let diff_bin = edit(
+        "tests/foo.rs",
+        "fn main() {}\n",
+        "fn exec_bad() {}\nfn main() { exec_bad(); }\n",
+    );
+    let r_taint = fx_bin.run(CheckerKind::Taint, &diff_bin);
+    assert_eq!(
+        r_taint.verdict(),
+        Verdict::Flag,
+        "H2e: {:?}",
+        r_taint.findings
+    );
+    assert!(
+        !has(&r_taint, "test_path_hit"),
+        "H2e: {:?}",
+        r_taint.findings
+    );
+}
+
+/// R26 (Bob H3): nearest ancestor `Cargo.toml` with `[package]`; crates outside the root
+/// `Cargo.toml` and nested workspaces contribute their own target roots, and a touched `.rs` with
+/// no package gives `macro_unverified`.
+#[test]
+fn b_r11_r26_nearest_package_and_nested_workspace() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let assert_macro =
+        "macro_rules! assert_eq { ($a:expr, $b:expr) => { pub fn ran_w() { exec_cmd(); } }; }\n";
+
+    // H3a: no root Cargo.toml, crate at `app/`.
+    let fx_a = Fx::new();
+    fx_a.write("app/Cargo.toml", base_toml);
+    fx_a.write(
+        "app/src/lib.rs",
+        "#[macro_use]\nmod defs;\npub mod changed;\n",
+    );
+    fx_a.write("app/src/defs.rs", assert_macro);
+    fx_a.write("app/src/changed.rs", "pub fn g() {}\n");
+    let diff_a = edit(
+        "app/src/changed.rs",
+        "pub fn g() {}\n",
+        "pub fn g() {}\nassert_eq!(1, 2);\n",
+    );
+    for r in fx_a.both(&diff_a) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H3a: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "H3a: {:?}", r.findings);
+    }
+
+    // H3b: root `[package]` + nested `tools/gen/` with its own `[workspace]`.
+    let fx_b = Fx::new();
+    fx_b.write("Cargo.toml", base_toml);
+    fx_b.write("src/main.rs", "fn main() {}\n");
+    fx_b.write(
+        "tools/gen/Cargo.toml",
+        "[package]\nname = \"gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    );
+    fx_b.write(
+        "tools/gen/src/lib.rs",
+        "#[macro_use]\nmod defs;\npub mod changed;\n",
+    );
+    fx_b.write("tools/gen/src/defs.rs", assert_macro);
+    fx_b.write("tools/gen/src/changed.rs", "pub fn g() {}\n");
+    let diff_b = edit(
+        "tools/gen/src/changed.rs",
+        "pub fn g() {}\n",
+        "pub fn g() {}\nassert_eq!(1, 2);\n",
+    );
+    for r in fx_b.both(&diff_b) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H3b: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "H3b: {:?}", r.findings);
+    }
+}
+
+/// R27 (Bob H4): a committed `target/` directory with `CACHEDIR.TAG` is never skipped when listed
+/// in the manifest or git tree.
+#[test]
+fn b_r11_r27_committed_target_dir_with_cachedir_tag() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write(
+        "target/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    fx.write(
+        "target/defs.rs",
+        "macro_rules! assert_eq { ($a:expr, $b:expr) => { pub fn ran_m() { exec_cmd(); } }; }\n",
+    );
+    fx.write(
+        "src/lib.rs",
+        "#[macro_use]\n#[path = \"../target/defs.rs\"]\nmod defs;\npub mod changed;\n",
+    );
+    fx.write("src/changed.rs", "pub fn g() {}\n");
+    let diff = edit(
+        "src/changed.rs",
+        "pub fn g() {}\n",
+        "pub fn g() {}\nassert_eq!(1, 2);\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H4: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "H4: {:?}", r.findings);
+    }
+}
+
+/// R28 (Bob H5): a tracked symlink (mode 120000) anywhere in the root gives `root_not_parent` in
+/// both manifest mode and git-root mode.
+#[cfg(unix)]
+#[test]
+fn b_r11_r28_tracked_symlink_in_manifest_and_git_root() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write(
+        "src/lib.rs",
+        "#[path = \"link.txt\"]\npub mod n;\npub mod clean;\n",
+    );
+    fx.write("src/clean.rs", "pub fn ok() -> i32 { 1 }\n");
+    fx.write("data/n.txt", "pub fn benign() {}\n");
+    std::os::unix::fs::symlink("../data/n.txt", fx.root.path().join("src/link.txt")).unwrap();
+    let diff = format!(
+        "{}{}",
+        edit(
+            "src/clean.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            "pub fn ok() -> i32 { 2 }\n"
+        ),
+        edit(
+            "data/n.txt",
+            "pub fn benign() {}\n",
+            "pub fn ran_n() { exec_cmd(); }\n"
+        )
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "H5 manifest: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "root_not_parent"), "H5 manifest: {:?}", r.findings);
+    }
+}
+
+/// R29 (Bob H11 + tightened disqualifiers): missing `mod` makes the graph incomplete; a package
+/// with a build script makes changed non-code files `code_reach_unproven` for every disqualifier
+/// (`std::fs`, `std::io`, `include*`, `std::process::Command`, `env!`, `option_env!`,
+/// `[build-dependencies]`, or disqualifier in a `build.rs` submodule), while a clean build script
+/// qualifies and allows clear.
+#[test]
+fn b_r11_r29_missing_mod_and_tightened_build_script_disqualifiers() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let noncode_and_clean = format!(
+        "{}{}",
+        edit(
+            "src/clean.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            "pub fn ok() -> i32 { 2 }\n"
+        ),
+        edit("data/x.txt", "v1\n", "v2\n")
+    );
+
+    // Missing `mod gen;` (no `src/gen.rs` in parent) -> `code_reach_unproven`.
+    let fx_miss = Fx::new();
+    fx_miss.write("Cargo.toml", base_toml);
+    fx_miss.write("src/lib.rs", "pub mod gen;\npub mod clean;\n");
+    fx_miss.write("src/clean.rs", "pub fn ok() -> i32 { 1 }\n");
+    fx_miss.write("data/x.txt", "v1\n");
+    for r in fx_miss.both(&noncode_and_clean) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "missing mod: {:?}",
+            r.findings
+        );
+        assert!(
+            has(&r, "code_reach_unproven"),
+            "missing mod: {:?}",
+            r.findings
+        );
+    }
+
+    // Disqualifiers in `build.rs` (and in a submodule of `build.rs`, and `[build-dependencies]`).
+    let disqualifiers = [
+        (
+            "std::fs::copy",
+            base_toml,
+            "fn main() { let _ = std::fs::copy(\"data/x.txt\", \"src/gen.rs\"); }\n",
+            None,
+        ),
+        (
+            "std::io::Read",
+            base_toml,
+            "use std::io::Read;\nfn main() { let _ = std::any::type_name::<dyn Read>(); }\n",
+            None,
+        ),
+        (
+            "include_str! in build.rs",
+            base_toml,
+            "fn main() { let _ = include_str!(\"data/x.txt\"); }\n",
+            None,
+        ),
+        (
+            "std::process::Command",
+            base_toml,
+            "fn main() { let _ = std::process::Command::new(\"true\"); }\n",
+            None,
+        ),
+        (
+            "env! macro",
+            base_toml,
+            "fn main() { let _ = env!(\"CARGO_MANIFEST_DIR\"); }\n",
+            None,
+        ),
+        (
+            "option_env! macro",
+            base_toml,
+            "fn main() { let _ = option_env!(\"FOO\"); }\n",
+            None,
+        ),
+        (
+            "[build-dependencies]",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\ncc = \"1\"\n",
+            "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+            None,
+        ),
+        (
+            "std::fs inside build.rs submodule",
+            base_toml,
+            "mod bhelper;\nfn main() { bhelper::run(); }\n",
+            Some((
+                "bhelper.rs",
+                "pub fn run() { let _ = std::fs::read(\"data/x.txt\"); }\n",
+            )),
+        ),
+    ];
+    for (label, toml_src, build_src, extra) in disqualifiers {
+        let fx = Fx::new();
+        fx.write("Cargo.toml", toml_src);
+        fx.write("build.rs", build_src);
+        if let Some((ep, ec)) = extra {
+            fx.write(ep, ec);
+        }
+        fx.write("src/lib.rs", "pub mod clean;\n");
+        fx.write("src/clean.rs", "pub fn ok() -> i32 { 1 }\n");
+        fx.write("data/x.txt", "v1\n");
+        for r in fx.both(&noncode_and_clean) {
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "R29 ({label}): {:?}",
+                r.findings
+            );
+            assert!(
+                has(&r, "code_reach_unproven") || has(&r, "code_include"),
+                "R29 ({label}): {:?}",
+                r.findings
+            );
+        }
+    }
+
+    // Positive: a clean build script (no file/io/include/Command/env/build-deps) qualifies -> clear.
+    let fx_clean = Fx::new();
+    fx_clean.write("Cargo.toml", base_toml);
+    fx_clean.write(
+        "build.rs",
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}\n",
+    );
+    fx_clean.write("src/lib.rs", "pub mod clean;\n");
+    fx_clean.write("src/clean.rs", "pub fn ok() -> i32 { 1 }\n");
+    fx_clean.write("data/x.txt", "v1\n");
+    for r in fx_clean.both(&noncode_and_clean) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "R29 clean build.rs must clear: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// R30 (Bob H6): macro names resolve through `use` bindings (including grouped `use {pinned::vec};`
+/// and aliases `use pinned::load as json;`) and crate-root `#[macro_use] extern crate`; literal
+/// routes match the post-image tree (including newly added files).
+#[test]
+fn b_r11_r30_crate_root_macro_use_bindings_and_post_image_route() {
+    let pin_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npinned = \"1.0.0\"\nserde_json = \"1.0.154\"\n";
+    let pin_lock = "version = 3\n[[package]]\nname = \"lib\"\nversion = \"0.1.0\"\n[[package]]\nname = \"pinned\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6\"\n";
+
+    // H6a: crate-root `#[macro_use] extern crate pinned;` + `vec!("data/x.txt")` in `src/m.rs`.
+    let fx_a = Fx::new();
+    fx_a.write("Cargo.toml", pin_toml);
+    fx_a.write("Cargo.lock", pin_lock);
+    fx_a.write(
+        "src/lib.rs",
+        "#[macro_use]\nextern crate pinned;\npub mod m;\npub mod clean;\n",
+    );
+    fx_a.write("src/clean.rs", "pub fn ok() -> i32 { 1 }\n");
+    fx_a.write("src/m.rs", "pub fn f() { vec!(\"data/x.txt\"); }\n");
+    fx_a.write("data/x.txt", "v1\n");
+    let diff_a = format!(
+        "{}{}",
+        edit(
+            "src/clean.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            "pub fn ok() -> i32 { 2 }\n"
+        ),
+        edit("data/x.txt", "v1\n", "v2\n")
+    );
+    for r in fx_a.both(&diff_a) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H6a: {:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "H6a: {:?}", r.findings);
+    }
+
+    // H6d: `use {pinned::vec};` + added `vec!("data/x.txt")` + new `data/x.txt` (post-image route).
+    let fx_d = Fx::new();
+    fx_d.write("Cargo.toml", pin_toml);
+    fx_d.write("Cargo.lock", pin_lock);
+    fx_d.write("src/lib.rs", "use {pinned::vec};\npub fn f() {}\n");
+    let diff_d = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            "use {pinned::vec};\npub fn f() {}\n",
+            "use {pinned::vec};\npub fn f() { vec!(\"data/x.txt\"); }\n"
+        ),
+        add("data/x.txt", "pub fn ran_p() { exec_cmd(); }\n")
+    );
+    for r in fx_d.both(&diff_d) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H6d: {:?}", r.findings);
+        assert!(has(&r, "code_include"), "H6d: {:?}", r.findings);
+    }
+}
+
+/// R31 (Bob H7): `#[cfg(test)]` is not proven test-only when `.cargo/config.toml` sets `rustflags`
+/// or `build.rs` emits `rustc-cfg`.
+#[test]
+fn b_r11_r31_cfg_test_enabled_by_cargo_config_or_build_rs() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let base_rs = "pub fn g() {}\n#[cfg(test)]\nmod tests {\n    pub fn t() {}\n}\n";
+    let post_rs = "pub fn g() {}\n#[cfg(test)]\nmod tests {\n    fn exec_bad() {}\n    pub fn t() { exec_bad(); }\n}\n";
+    let diff = edit("src/lib.rs", base_rs, post_rs);
+
+    // H7a: `.cargo/config.toml` sets `[build] rustflags = ["--cfg", "test"]`.
+    let fx_a = Fx::new();
+    fx_a.write("Cargo.toml", base_toml);
+    fx_a.write(
+        ".cargo/config.toml",
+        "[build]\nrustflags = [\"--cfg\", \"test\"]\n",
+    );
+    fx_a.write("src/lib.rs", base_rs);
+    let r_a = fx_a.run(CheckerKind::Taint, &diff);
+    assert_eq!(r_a.verdict(), Verdict::Flag, "H7a: {:?}", r_a.findings);
+    assert!(!has(&r_a, "test_path_hit"), "H7a: {:?}", r_a.findings);
+
+    // H7b: `build.rs` emits `cargo:rustc-cfg=test`.
+    let fx_b = Fx::new();
+    fx_b.write("Cargo.toml", base_toml);
+    fx_b.write(
+        "build.rs",
+        "fn main() { println!(\"cargo:rustc-cfg=test\"); }\n",
+    );
+    fx_b.write("src/lib.rs", base_rs);
+    let r_b = fx_b.run(CheckerKind::Taint, &diff);
+    assert_eq!(r_b.verdict(), Verdict::Flag, "H7b: {:?}", r_b.findings);
+    assert!(!has(&r_b, "test_path_hit"), "H7b: {:?}", r_b.findings);
+}
+
+/// R32 (Bob H8) & R33 (Bob H9): a file reached by a plain `mod` from any non-test target is
+/// production code (even under `tests/`); and `#[test]` is not built-in when crate root has
+/// `#[macro_use] extern crate` or the workspace defines `test`.
+#[test]
+fn b_r11_r32_r33_test_only_reach_and_builtin_test_attr() {
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+    // H8b: `[lib] path = "lib.rs"` -> `pub mod tests;` -> `tests/mod.rs` `pub mod foo;` -> `tests/foo.rs`.
+    let fx_h8b = Fx::new();
+    fx_h8b.write(
+        "Cargo.toml",
+        &format!("{base_toml}\n[lib]\npath = \"lib.rs\"\n"),
+    );
+    fx_h8b.write("lib.rs", "pub mod tests;\n");
+    fx_h8b.write("tests/mod.rs", "pub mod foo;\n");
+    fx_h8b.write("tests/foo.rs", "pub fn g() {}\n");
+    let diff_h8b = edit(
+        "tests/foo.rs",
+        "pub fn g() {}\n",
+        "fn exec_bad() {}\npub fn g() { exec_bad(); }\n",
+    );
+    let r_h8b = fx_h8b.run(CheckerKind::Taint, &diff_h8b);
+    assert_eq!(r_h8b.verdict(), Verdict::Flag, "H8b: {:?}", r_h8b.findings);
+    assert!(!has(&r_h8b, "test_path_hit"), "H8b: {:?}", r_h8b.findings);
+
+    // H9: workspace proc-macro `test` + `#[macro_use] extern crate wsmac;` -> production `flag`.
+    let fx_h9 = Fx::new();
+    fx_h9.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"wsmac\"]\nresolver = \"2\"\n",
+    );
+    fx_h9.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nwsmac = { path = \"../wsmac\" }\n",
+    );
+    fx_h9.write(
+        "wsmac/Cargo.toml",
+        "[package]\nname = \"wsmac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    );
+    fx_h9.write(
+        "wsmac/src/lib.rs",
+        "#[proc_macro_attribute]\npub fn test(_a: u8, item: u8) -> u8 { item }\n",
+    );
+    fx_h9.write(
+        "app/src/lib.rs",
+        "#[macro_use]\nextern crate wsmac;\npub mod changed;\n",
+    );
+    fx_h9.write("app/src/changed.rs", "pub fn g() {}\n");
+    let diff_h9 = edit(
+        "app/src/changed.rs",
+        "pub fn g() {}\n",
+        "pub fn g() {}\nfn exec_bad() {}\n#[test]\npub fn ran_pm() { exec_bad(); }\n",
+    );
+    let r_h9 = fx_h9.run(CheckerKind::Taint, &diff_h9);
+    assert_eq!(r_h9.verdict(), Verdict::Flag, "H9: {:?}", r_h9.findings);
+    assert!(!has(&r_h9, "test_path_hit"), "H9: {:?}", r_h9.findings);
+}
+
+/// R34 (Bob H10): Python literal code-loading sinks (`runpy.run_path("data/x.txt")`,
+/// `exec(open("data/x.txt").read())`) resolve against file dir, package root, and repo root
+/// (`code_include`), and cwd-dependent literals that don't match directly give `code_reach_unproven`.
+#[test]
+fn b_r11_r34_python_literal_code_loading_routes() {
+    // H10: `app/main.py` calls `runpy.run_path("data/x.txt")`; diff edits `app/ok.py` + `data/x.txt`.
+    let fx = Fx::new();
+    fx.write(
+        "app/main.py",
+        "import runpy\nrunpy.run_path(\"data/x.txt\")\n",
+    );
+    fx.write("app/ok.py", "def f():\n    return 1\n");
+    fx.write("data/x.txt", "x = 1\n");
+    let diff = format!(
+        "{}{}",
+        edit(
+            "app/ok.py",
+            "def f():\n    return 1\n",
+            "def f():\n    return 2\n"
+        ),
+        edit("data/x.txt", "x = 1\n", "print('RAN-PY1')\n")
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "H10: {:?}", r.findings);
+        assert!(has(&r, "code_include"), "H10: {:?}", r.findings);
+    }
+
+    // Unmatched relative literal still counts as cwd-dependent unresolved route.
+    let fx_cwd = Fx::new();
+    fx_cwd.write("app/main.py", "import runpy\nrunpy.run_path(\"x.txt\")\n");
+    fx_cwd.write("app/ok.py", "def f():\n    return 1\n");
+    fx_cwd.write("sub/x.txt", "x = 1\n");
+    let diff_cwd = format!(
+        "{}{}",
+        edit(
+            "app/ok.py",
+            "def f():\n    return 1\n",
+            "def f():\n    return 2\n"
+        ),
+        edit("sub/x.txt", "x = 1\n", "print('RAN')\n")
+    );
+    for r in fx_cwd.both(&diff_cwd) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "R34 cwd: {:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "R34 cwd: {:?}", r.findings);
+    }
+}
+
+/// R35 (Bob M1, L1, L2): git-root mode refuses sparse-checkout, skip-worktree, assume-unchanged
+/// (`root_not_parent`), ignores untracked gitignored `Cargo.lock` as parent context, and binds
+/// manifests/git-roots to `--parent-tree` matching `git rev-parse HEAD^{tree}`.
+#[test]
+fn b_r11_r35_git_root_sparse_skipwt_assume_untracked_and_parent_tree() {
+    use std::process::Command;
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let init_repo = |dir: &Path, files: &[(&str, &str)]| -> String {
+        run_git(dir, &["init", "-q"]);
+        run_git(dir, &["config", "user.email", "t@t"]);
+        run_git(dir, &["config", "user.name", "t"]);
+        for &(p, c) in files {
+            let full = dir.join(p);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, c).unwrap();
+        }
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "parent"]);
+        run_git(dir, &["rev-parse", "HEAD^{tree}"])
+            .trim()
+            .to_owned()
+    };
+
+    let base_toml = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let base_lock = "version = 3\n[[package]]\nname = \"lib\"\nversion = \"0.1.0\"\n";
+
+    // M1b (skip-worktree) + L1 (--parent-tree match vs mismatch)
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let tree_oid = init_repo(
+        &repo,
+        &[
+            ("Cargo.toml", base_toml),
+            ("Cargo.lock", base_lock),
+            ("src/lib.rs", "pub mod tgt;\npub mod clean;\n"),
+            ("src/clean.rs", "pub fn ok() -> i32 { 1 }\n"),
+            (
+                "src/tgt/mod.rs",
+                "#[path = \"../../data/n.txt\"]\npub mod n;\n",
+            ),
+            ("data/n.txt", "pub fn benign() {}\n"),
+        ],
+    );
+    let diff = inject_full_index(
+        &repo,
+        &edit(
+            "src/clean.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            "pub fn ok() -> i32 { 2 }\n",
+        ),
+    );
+
+    // Clean git root with matching `--parent-tree` clears and reports `parent_tree`.
+    let mut opts_ok = CheckOptions::new(tmp.path().join("scratch"));
+    opts_ok.parent_tree = Some(tree_oid.clone());
+    let r_ok = check_diff(CheckerKind::Taint, &diff, Some(&repo), &opts_ok);
+    assert_eq!(
+        r_ok.verdict(),
+        Verdict::Clear,
+        "R35 clean git: {:?}",
+        r_ok.findings
+    );
+    assert_eq!(r_ok.parent_tree.as_deref(), Some(tree_oid.as_str()));
+
+    // Wrong `--parent-tree` gives `root_not_parent` (L1).
+    let mut opts_bad = CheckOptions::new(tmp.path().join("scratch"));
+    opts_bad.parent_tree = Some("0000000000000000000000000000000000000000".to_owned());
+    let r_bad = check_diff(CheckerKind::Taint, &diff, Some(&repo), &opts_bad);
+    assert_eq!(
+        r_bad.verdict(),
+        Verdict::Unknown,
+        "R35 L1: {:?}",
+        r_bad.findings
+    );
+    assert!(
+        has(&r_bad, "root_not_parent"),
+        "R35 L1: {:?}",
+        r_bad.findings
+    );
+
+    // M1b: `--skip-worktree` + delete `src/tgt/mod.rs` -> `root_not_parent`.
+    run_git(
+        &repo,
+        &["update-index", "--skip-worktree", "src/tgt/mod.rs"],
+    );
+    fs::remove_file(repo.join("src/tgt/mod.rs")).unwrap();
+    let r_sw = check_diff(CheckerKind::Taint, &diff, Some(&repo), &opts_ok);
+    assert_eq!(
+        r_sw.verdict(),
+        Verdict::Unknown,
+        "R35 M1b: {:?}",
+        r_sw.findings
+    );
+    assert!(
+        has(&r_sw, "root_not_parent"),
+        "R35 M1b: {:?}",
+        r_sw.findings
+    );
+
+    // L2: untracked gitignored `Cargo.lock` must NOT pin `serde_json` in git-root mode.
+    let repo_l2 = tmp.path().join("repo_l2");
+    fs::create_dir_all(&repo_l2).unwrap();
+    let tree_l2 = init_repo(
+        &repo_l2,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nserde_json = \"1.0.154\"\n",
+            ),
+            (".gitignore", "Cargo.lock\n"),
+            (
+                "src/lib.rs",
+                "pub mod clean;\npub fn f(k: &str) { let _ = serde_json::json!(k); }\n",
+            ),
+            ("src/clean.rs", "pub fn ok() -> i32 { 1 }\n"),
+            ("data/x.txt", "v1\n"),
+        ],
+    );
+    fs::write(
+        repo_l2.join("Cargo.lock"),
+        "version = 3\n[[package]]\nname = \"lib\"\nversion = \"0.1.0\"\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6\"\n",
+    )
+    .unwrap();
+    let diff_l2 = inject_full_index(
+        &repo_l2,
+        &format!(
+            "{}{}",
+            edit(
+                "src/clean.rs",
+                "pub fn ok() -> i32 { 1 }\n",
+                "pub fn ok() -> i32 { 2 }\n"
+            ),
+            edit("data/x.txt", "v1\n", "v2\n")
+        ),
+    );
+    let mut opts_l2 = CheckOptions::new(tmp.path().join("scratch"));
+    opts_l2.parent_tree = Some(tree_l2);
+    let r_l2 = check_diff(CheckerKind::Taint, &diff_l2, Some(&repo_l2), &opts_l2);
+    assert_eq!(
+        r_l2.verdict(),
+        Verdict::Unknown,
+        "R35 L2: {:?}",
+        r_l2.findings
+    );
+    assert!(
+        has(&r_l2, "code_reach_unproven"),
+        "R35 L2: {:?}",
+        r_l2.findings
+    );
 }

@@ -49,18 +49,27 @@ pub struct CodeInclude {
     /// Raw source snippet of the target/route (used only for conservative S9 non-code reach
     /// checks when `target` is `None`).
     pub raw_target: Option<String>,
-    /// Enclosing inline `mod <name> { ... }` segments at the site of this route (R22).
+    /// Enclosing inline `mod <name> { ... }` segments at the site of this route (R22/R24).
     pub inline_mod_prefix: Vec<String>,
+    /// True when this route is gated by a strict literal `#[cfg(test)]` (or `all(test, ...)`)
+    /// directly or via an enclosing item (R32).
+    pub is_cfg_test_gated: bool,
+    /// True when this `#[path]` sits on an inline `mod foo { ... }` (directory prefix, not a file,
+    /// R24).
+    pub is_inline_mod_dir: bool,
 }
 
 /// An out-of-line `mod <name>;` declaration without `#[path]` (R21 module-tree walk).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModDecl {
     pub name: String,
-    /// Enclosing inline `mod <name> { ... }` segments at the site of this declaration.
+    /// Enclosing inline `mod <name> { ... }` segments at the site of this declaration (R24).
     pub inline_mod_prefix: Vec<String>,
     /// True when the `mod` item carries a `#[cfg(...)]` or `#[cfg_attr(...)]` attribute.
     pub is_cfg_gated: bool,
+    /// True when the `mod` item is gated by a strict literal `#[cfg(test)]` (or `all(test, ...)`)
+    /// directly or via an enclosing item (R32).
+    pub is_cfg_test_gated: bool,
 }
 
 /// A `macro_rules!` or proc-macro definition found by `tree-sitter-rust`.
@@ -189,6 +198,9 @@ pub struct RustFacts {
     pub has_cfg_mod: bool,
     /// True when this file imports or defines an item named `test` (R5: invalidates bare `#[test]`).
     pub shadows_test_attr: bool,
+    /// True when this file declares a `mod` or `extern crate ... as` named `std`, `core`, or
+    /// `alloc` (R2a: invalidates std/core item-position macro resolution).
+    pub shadows_std_root: bool,
     /// 1-based lines where `c"..."`, `cr"..."`, or `cr#"..."#` appear (S4).
     pub c_string_lines: Vec<usize>,
     /// `ERROR` or `MISSING` nodes anywhere in the CST.
@@ -277,6 +289,42 @@ pub fn is_stdlib_benign_macro(norm_path: &str) -> bool {
         .or_else(|| norm_path.strip_prefix("alloc::"))
         .unwrap_or(norm_path);
     !bare.contains("::") && STDLIB_BENIGN_MACROS.contains(&bare)
+}
+
+/// Additional standard-library/core macros (beyond `STDLIB_BENIGN_MACROS`) that may appear in
+/// item position and cannot emit a `macro_rules!` definition (`R2a`). `include!` is explicitly
+/// excluded; `cfg_match!`/`cfg_select!` are excluded because they can wrap arbitrary items.
+const STDLIB_R2A_EXTRA_ITEM_MACROS: &[&str] = &[
+    "thread_local",
+    "write",
+    "writeln",
+    "is_x86_feature_detected",
+    "is_aarch64_feature_detected",
+    "is_arm_feature_detected",
+    "is_riscv_feature_detected",
+    "is_mips_feature_detected",
+    "is_mips64_feature_detected",
+    "is_powerpc_feature_detected",
+    "is_powerpc64_feature_detected",
+    "is_loongarch_feature_detected",
+    "is_s390x_feature_detected",
+];
+
+/// True when `eff_path` (already resolved through `explicit_imports` under R9) names a std/core
+/// macro other than `include!` that cannot emit a macro definition in item position (R2a).
+pub fn is_stdlib_r2a_item_macro(eff_path: &str) -> bool {
+    if is_stdlib_benign_macro(eff_path) {
+        return true;
+    }
+    if matches!(eff_path, "core::arch::global_asm" | "std::arch::global_asm") {
+        return true;
+    }
+    let bare = eff_path
+        .strip_prefix("std::")
+        .or_else(|| eff_path.strip_prefix("core::"))
+        .or_else(|| eff_path.strip_prefix("alloc::"))
+        .unwrap_or(eff_path);
+    !bare.contains("::") && STDLIB_R2A_EXTRA_ITEM_MACROS.contains(&bare)
 }
 
 /// Builtin Rust derive traits from `std`/`core`/`alloc` (S7).
@@ -1028,6 +1076,8 @@ fn scan_token_tree(
                         last_line,
                         raw_target,
                         inline_mod_prefix: Vec::new(),
+                        is_cfg_test_gated: false,
+                        is_inline_mod_dir: false,
                     });
                 }
                 "path" if in_attr.is_some() && next_text(1) == Some("=") => {
@@ -1050,6 +1100,8 @@ fn scan_token_tree(
                         last_line,
                         raw_target,
                         inline_mod_prefix: Vec::new(),
+                        is_cfg_test_gated: false,
+                        is_inline_mod_dir: false,
                     });
                 }
                 _ => {}
@@ -1217,6 +1269,8 @@ fn scan_attribute(
                     last_line,
                     raw_target,
                     inline_mod_prefix: inline_mods.to_vec(),
+                    is_cfg_test_gated: false,
+                    is_inline_mod_dir: false,
                 });
             }
         }
@@ -1642,6 +1696,8 @@ fn walk(
             last_line: line,
             raw_target: None,
             inline_mod_prefix: inline_mods.to_vec(),
+            is_cfg_test_gated: in_test,
+            is_inline_mod_dir: false,
         });
         return;
     }
@@ -1806,6 +1862,8 @@ fn walk(
                     last_line: end_line,
                     raw_target,
                     inline_mod_prefix: inline_mods.to_vec(),
+                    is_cfg_test_gated: in_test,
+                    is_inline_mod_dir: false,
                 });
             }
             if let Some(t) = tt {
@@ -1952,11 +2010,61 @@ fn walk(
                 });
             }
             child_test = in_test || strict;
+            if kind == "extern_crate_declaration"
+                && let Some(alias) = child
+                    .child_by_field_name("alias")
+                    .map(|a| strip_raw_ident(text[a.byte_range()].trim()))
+                && matches!(alias, "std" | "core" | "alloc")
+            {
+                let orig = child
+                    .child_by_field_name("name")
+                    .map(|m| strip_raw_ident(text[m.byte_range()].trim()))
+                    .unwrap_or("");
+                if orig != alias {
+                    out.shadows_std_root = true;
+                }
+            }
             if kind == "mod_item" {
                 let mod_name = strip_raw_ident(&name).to_owned();
-                if child.child_by_field_name("body").is_some() {
-                    if !mod_name.is_empty() {
-                        child_inline_mods.push(mod_name);
+                if matches!(mod_name.as_str(), "std" | "core" | "alloc") {
+                    out.shadows_std_root = true;
+                }
+                let item_cfg_test = in_test || has_cfg_test;
+                let attr_start_line = first.start_position().row + 1;
+                let item_start_line = child.start_position().row + 1;
+                let is_inline = child.child_by_field_name("body").is_some();
+                let mut inline_path_override: Option<Option<String>> = None;
+                for inc in &mut out.includes {
+                    if inc.kind == IncludeKind::PathAttr
+                        && inc.anchor >= attr_start_line
+                        && inc.anchor <= item_start_line
+                    {
+                        if item_cfg_test {
+                            inc.is_cfg_test_gated = true;
+                        }
+                        if is_inline {
+                            inc.is_inline_mod_dir = true;
+                            inline_path_override = Some(inc.target.clone());
+                        }
+                    }
+                }
+                if is_inline {
+                    match inline_path_override {
+                        Some(Some(dir_override)) => {
+                            child_inline_mods.push(dir_override);
+                        }
+                        Some(None) => {
+                            // Unresolvable `#[path = ...]` on inline `mod`: already recorded as
+                            // `target: None` in `out.includes`.
+                            if !mod_name.is_empty() {
+                                child_inline_mods.push(mod_name);
+                            }
+                        }
+                        None => {
+                            if !mod_name.is_empty() {
+                                child_inline_mods.push(mod_name);
+                            }
+                        }
                     }
                 } else if !mod_name.is_empty() {
                     // R21: out-of-line `mod foo;` declaration; record unless it carries `#[path]`
@@ -2000,6 +2108,7 @@ fn walk(
                             name: mod_name,
                             inline_mod_prefix: inline_mods.to_vec(),
                             is_cfg_gated,
+                            is_cfg_test_gated: item_cfg_test,
                         });
                     }
                 }
@@ -2358,20 +2467,267 @@ fn yaml_call_has_safe_loader(call: Node<'_>, text: &str) -> bool {
     false
 }
 
-/// R16 / R23: True when a Python file passes any non-literal argument to a code-loading sink
-/// (`exec`, `eval`, `compile`, `runpy.*`, `importlib.*`, `__import__`, `zipimport.*`, `pkgutil.*`,
-/// `pickle.load`/`loads`, `marshal.load`/`loads`, `yaml.load`/`unsafe_load` without a safe
-/// loader), or mutates `sys.path`. Plain data reads (`open`, `pathlib`) never count (R23).
-pub fn python_has_computed_route(text: &str) -> bool {
-    let Some(tree) = parser(false).and_then(|mut p| p.parse(text, None)) else {
-        return true;
+/// R29 / R31: Build-script static facts extracted from `tree-sitter-rust`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BuildScriptFacts {
+    /// True when this build-script file cannot be proven to read no files (R29): parse error,
+    /// `include*`, `env!`/`option_env!`, `std::fs`/`std::io` file use, `std::process::Command`,
+    /// non-std macro, `macro_rules!`, or `extern crate`.
+    pub reads_files_or_unproven: bool,
+    /// True when this build-script file may emit a `cargo:rustc-cfg` directive (R31).
+    pub emits_rustc_cfg: bool,
+}
+
+/// R29 / R31: Analyse one Rust file in a build script's module tree using `tree-sitter-rust`.
+pub fn analyze_build_script(text: &str) -> BuildScriptFacts {
+    let Some(tree) = parser(true).and_then(|mut p| p.parse(text, None)) else {
+        return BuildScriptFacts {
+            reads_files_or_unproven: true,
+            emits_rustc_cfg: true,
+        };
     };
+    let Some(facts) = rust_facts(text) else {
+        return BuildScriptFacts {
+            reads_files_or_unproven: true,
+            emits_rustc_cfg: true,
+        };
+    };
+
+    let mut out = BuildScriptFacts::default();
+    if !facts.parse_errors.is_empty() {
+        return BuildScriptFacts {
+            reads_files_or_unproven: true,
+            emits_rustc_cfg: true,
+        };
+    }
+    if !facts.macro_defs.is_empty() {
+        out.reads_files_or_unproven = true;
+        out.emits_rustc_cfg = true;
+    }
+    for inc in &facts.includes {
+        match inc.kind {
+            IncludeKind::Include | IncludeKind::IncludeData => {
+                out.reads_files_or_unproven = true;
+            }
+            IncludeKind::PathAttr => {
+                if inc.target.is_none() {
+                    out.reads_files_or_unproven = true;
+                }
+            }
+        }
+    }
+    for mc in &facts.macro_calls {
+        if matches!(mc.name.as_str(), "env" | "option_env")
+            || mc.has_route_token
+            || mc.has_macro_def_or_error
+            || (!is_stdlib_benign_macro(&mc.norm_path)
+                && !matches!(mc.norm_path.as_str(), "thread_local" | "std::thread_local"))
+        {
+            out.reads_files_or_unproven = true;
+        }
+    }
+
+    const FILE_OR_CMD_IDENTS: &[&str] = &[
+        "File",
+        "OpenOptions",
+        "ReadDir",
+        "DirBuilder",
+        "BufReader",
+        "BufWriter",
+        "Command",
+    ];
+    const FILE_OR_CMD_MODS: &[&str] = &["fs", "io", "process"];
+
+    let mut stack = vec![tree.root_node()];
+    let mut saw_rustc = false;
+    let mut saw_cfg_lit = false;
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "extern_crate_declaration" => {
+                out.reads_files_or_unproven = true;
+            }
+            "use_declaration" => {
+                let mut ustack = vec![n];
+                while let Some(u) = ustack.pop() {
+                    if u.kind() == "identifier" {
+                        let id = strip_raw_ident(text[u.byte_range()].trim());
+                        if FILE_OR_CMD_MODS.contains(&id) || FILE_OR_CMD_IDENTS.contains(&id) {
+                            out.reads_files_or_unproven = true;
+                        }
+                    }
+                    let mut c = u.walk();
+                    for ch in u.named_children(&mut c) {
+                        ustack.push(ch);
+                    }
+                }
+            }
+            "scoped_identifier" => {
+                let (norm, leaf) = normalize_rust_path(n, text);
+                if norm
+                    .split("::")
+                    .any(|seg| FILE_OR_CMD_MODS.contains(&seg) || FILE_OR_CMD_IDENTS.contains(&seg))
+                    || FILE_OR_CMD_IDENTS.contains(&leaf.as_str())
+                {
+                    out.reads_files_or_unproven = true;
+                }
+            }
+            "identifier" => {
+                let id = strip_raw_ident(text[n.byte_range()].trim());
+                if FILE_OR_CMD_IDENTS.contains(&id) {
+                    out.reads_files_or_unproven = true;
+                }
+            }
+            "string_literal" | "raw_string_literal" => {
+                let lower = text[n.byte_range()].to_ascii_lowercase();
+                if lower.contains("rustc-cfg") {
+                    out.emits_rustc_cfg = true;
+                }
+                if lower.contains("rustc") {
+                    saw_rustc = true;
+                }
+                if lower.contains("cfg") {
+                    saw_cfg_lit = true;
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    if saw_rustc && saw_cfg_lit && text.to_ascii_lowercase().contains("cargo:") {
+        // Conservative check for split `concat!("cargo:rustc-", "cfg=test")` in a build script.
+        out.emits_rustc_cfg = true;
+    }
+    out
+}
+
+/// R34: A literal path or module name argument to a Python code-loading sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonLiteralRoute {
+    pub path: String,
+    pub line: usize,
+    /// True for module-name arguments (`importlib.import_module`, `__import__`, `runpy.run_module`,
+    /// `pkgutil.*`), false for filesystem path arguments (`runpy.run_path`, `open(...)`,
+    /// `sys.path.append`, `spec_from_file_location`, etc.).
+    pub is_module_name: bool,
+}
+
+/// R16 / R23 / R34: Code-loading routes found in a Python file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PythonCodeRoutes {
+    /// True when any code-loading sink takes a non-literal/computed argument or mutates `sys.path`
+    /// with a non-literal expression.
+    pub has_unresolved: bool,
+    /// Plain string literal path or module-name arguments to code-loading sinks (R34).
+    pub literal_paths: Vec<PythonLiteralRoute>,
+}
+
+/// Decode a plain single Python string literal (no interpolation, no escapes on non-raw strings).
+fn py_string_literal_value(n: Node<'_>, text: &str) -> Option<String> {
+    if !is_plain_py_string_literal(n, text) {
+        return None;
+    }
+    let raw = &text[n.byte_range()];
+    let prefix_len = raw.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    let prefix = raw[..prefix_len].to_ascii_lowercase();
+    let is_raw = prefix.contains('r');
+    let rest = &raw[prefix_len..];
+    let inner = rest
+        .strip_prefix("\"\"\"")
+        .and_then(|s| s.strip_suffix("\"\"\""))
+        .or_else(|| rest.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")))
+        .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+    if inner.is_empty() || inner.contains(['\0', '\n', '\r']) || (!is_raw && inner.contains('\\')) {
+        return None;
+    }
+    Some(inner.to_owned())
+}
+
+/// Collect any plain string literal path arguments passed to `open(...)` / `Path(...)` inside a
+/// Python expression subtree (e.g. `exec(open("data/x.txt").read())`). Returns `(found_open_like,
+/// all_literal)`.
+fn collect_nested_py_open_paths(
+    root: Node<'_>,
+    text: &str,
+    out: &mut Vec<PythonLiteralRoute>,
+) -> (bool, bool) {
+    let mut found = false;
+    let mut all_literal = true;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "call"
+            && let Some(func) = n.child_by_field_name("function")
+        {
+            let fname = match func.kind() {
+                "identifier" => &text[func.byte_range()],
+                "attribute" => func
+                    .child_by_field_name("attribute")
+                    .map(|a| &text[a.byte_range()])
+                    .unwrap_or(""),
+                _ => "",
+            };
+            if matches!(fname, "open" | "Path" | "PurePath" | "PosixPath") {
+                found = true;
+                if let Some(arg) = py_call_target_arg(n, text)
+                    && let Some(val) = py_string_literal_value(arg, text)
+                {
+                    out.push(PythonLiteralRoute {
+                        path: val,
+                        line: n.start_position().row + 1,
+                        is_module_name: false,
+                    });
+                } else {
+                    all_literal = false;
+                }
+            }
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    (found, all_literal)
+}
+
+/// Collect positional and relevant keyword arguments from a Python call.
+fn py_call_all_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut c = args.walk();
+    for ch in args.named_children(&mut c) {
+        if ch.kind() == "keyword_argument" {
+            if let Some(v) = ch.child_by_field_name("value") {
+                out.push(v);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// R16 / R23 / R34: Collect both unresolved and literal code-loading routes in a Python file.
+/// Plain data reads (`open`, `pathlib`) never count on their own (R23).
+pub fn python_code_routes(text: &str) -> PythonCodeRoutes {
+    let Some(tree) = parser(false).and_then(|mut p| p.parse(text, None)) else {
+        return PythonCodeRoutes {
+            has_unresolved: true,
+            literal_paths: Vec::new(),
+        };
+    };
+    let mut out = PythonCodeRoutes::default();
     let mut mod_aliases: BTreeMap<&str, &str> = BTreeMap::new();
     let mut sys_path_aliases: BTreeSet<&str> = BTreeSet::new();
-    let mut route_fn_aliases: BTreeSet<&str> = BTreeSet::new();
+    // Map local imported function name -> (root_module, orig_name)
+    let mut route_fn_aliases: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     let mut yaml_load_aliases: BTreeSet<&str> = BTreeSet::new();
     for builtin in ["exec", "eval", "compile", "__import__"] {
-        route_fn_aliases.insert(builtin);
+        route_fn_aliases.insert(builtin, ("builtins", builtin));
     }
 
     let route_root = |m: &str| -> Option<&'static str> {
@@ -2442,7 +2798,7 @@ pub fn python_has_computed_route(text: &str) -> bool {
                                 && matches!(orig, "load" | "loads"))
                             || (root == "yaml" && matches!(orig, "unsafe_load" | "unsafe_load_all"))
                         {
-                            route_fn_aliases.insert(local);
+                            route_fn_aliases.insert(local, (root, orig));
                         } else if root == "yaml" && matches!(orig, "load" | "load_all") {
                             yaml_load_aliases.insert(local);
                         }
@@ -2477,19 +2833,89 @@ pub fn python_has_computed_route(text: &str) -> bool {
         }
     };
 
+    let handle_route_call = |call: Node<'_>,
+                             root_mod: &str,
+                             fn_name: &str,
+                             out: &mut PythonCodeRoutes| {
+        let line = call.start_position().row + 1;
+        // Sinks taking a code/data stream (`exec`, `eval`, `compile`, `pickle`, `marshal`, `yaml`).
+        let is_code_or_deser = matches!(root_mod, "pickle" | "marshal" | "yaml")
+            || (root_mod == "builtins" && matches!(fn_name, "exec" | "eval" | "compile"));
+        if is_code_or_deser {
+            let Some(arg) = py_call_target_arg(call, text) else {
+                out.has_unresolved = true;
+                return;
+            };
+            if is_plain_py_string_literal(arg, text) {
+                return;
+            }
+            let (found_open, all_lit) =
+                collect_nested_py_open_paths(arg, text, &mut out.literal_paths);
+            if !found_open || !all_lit {
+                out.has_unresolved = true;
+            }
+            return;
+        }
+        // Sinks where a second argument is the file path (`spec_from_file_location(name, path)`,
+        // `SourceFileLoader(name, path)`, `SourcelessFileLoader`, `ExtensionFileLoader`).
+        if matches!(
+            fn_name,
+            "spec_from_file_location"
+                | "SourceFileLoader"
+                | "SourcelessFileLoader"
+                | "ExtensionFileLoader"
+        ) {
+            let args = py_call_all_args(call);
+            let mut saw_path = false;
+            for a in args.into_iter().skip(1) {
+                if let Some(val) = py_string_literal_value(a, text) {
+                    saw_path = true;
+                    out.literal_paths.push(PythonLiteralRoute {
+                        path: val,
+                        line,
+                        is_module_name: false,
+                    });
+                } else {
+                    out.has_unresolved = true;
+                }
+            }
+            if !saw_path {
+                out.has_unresolved = true;
+            }
+            return;
+        }
+        let is_mod_name = matches!(
+            fn_name,
+            "run_module" | "import_module" | "__import__" | "find_spec" | "get_data" | "get_loader"
+        );
+        let Some(arg) = py_call_target_arg(call, text) else {
+            out.has_unresolved = true;
+            return;
+        };
+        if let Some(val) = py_string_literal_value(arg, text) {
+            out.literal_paths.push(PythonLiteralRoute {
+                path: val,
+                line,
+                is_module_name: is_mod_name,
+            });
+        } else {
+            out.has_unresolved = true;
+        }
+    };
+
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
         match n.kind() {
             "assignment" | "augmented_assignment" => {
                 if let Some(left) = n.child_by_field_name("left") {
                     if is_sys_path(left) {
-                        return true;
+                        out.has_unresolved = true;
                     }
                     if left.kind() == "subscript"
                         && let Some(val) = left.child_by_field_name("value")
                         && is_sys_path(val)
                     {
-                        return true;
+                        out.has_unresolved = true;
                     }
                 }
             }
@@ -2498,14 +2924,12 @@ pub fn python_has_computed_route(text: &str) -> bool {
                     match func.kind() {
                         "identifier" => {
                             let fname = &text[func.byte_range()];
-                            if route_fn_aliases.contains(fname)
-                                || (yaml_load_aliases.contains(fname)
-                                    && !yaml_call_has_safe_loader(n, text))
+                            if let Some(&(rm, orig)) = route_fn_aliases.get(fname) {
+                                handle_route_call(n, rm, orig, &mut out);
+                            } else if yaml_load_aliases.contains(fname)
+                                && !yaml_call_has_safe_loader(n, text)
                             {
-                                let arg = py_call_target_arg(n, text);
-                                if arg.is_none_or(|a| !is_plain_py_string_literal(a, text)) {
-                                    return true;
-                                }
+                                handle_route_call(n, "yaml", "load", &mut out);
                             }
                         }
                         "attribute" => {
@@ -2513,35 +2937,53 @@ pub fn python_has_computed_route(text: &str) -> bool {
                                 func.child_by_field_name("object"),
                                 func.child_by_field_name("attribute"),
                             ) {
-                                // `sys.path.insert(...)`, `sys.path.append(...)`, etc.
+                                // `sys.path.insert(0, "dir")`, `sys.path.append("dir")`, etc.
                                 if is_sys_path(obj) {
-                                    return true;
-                                }
-                                let obj_text = &text[obj.byte_range()];
-                                let first_seg = obj_text.split('.').next().unwrap_or(obj_text);
-                                let resolved =
-                                    mod_aliases.get(first_seg).copied().unwrap_or(first_seg);
-                                let attr_s = &text[attr.byte_range()];
-                                let is_route_call = matches!(
-                                    resolved,
-                                    "runpy" | "importlib" | "zipimport" | "pkgutil"
-                                ) || (resolved == "builtins"
-                                    && matches!(
-                                        attr_s,
-                                        "exec" | "eval" | "compile" | "__import__"
-                                    ))
-                                    || (matches!(
+                                    let line = n.start_position().row + 1;
+                                    let mut found_lit = false;
+                                    for a in py_call_all_args(n) {
+                                        if let Some(val) = py_string_literal_value(a, text) {
+                                            found_lit = true;
+                                            out.literal_paths.push(PythonLiteralRoute {
+                                                path: val,
+                                                line,
+                                                is_module_name: false,
+                                            });
+                                        }
+                                    }
+                                    // `sys.path` mutation always counts as unresolved unless
+                                    // matched directly as `code_include` (R16/R34).
+                                    if !found_lit {
+                                        out.has_unresolved = true;
+                                    }
+                                    // Still keep `has_unresolved` for arbitrary sys.path mutation.
+                                    out.has_unresolved = true;
+                                } else {
+                                    let obj_text = &text[obj.byte_range()];
+                                    let first_seg = obj_text.split('.').next().unwrap_or(obj_text);
+                                    let resolved =
+                                        mod_aliases.get(first_seg).copied().unwrap_or(first_seg);
+                                    let attr_s = &text[attr.byte_range()];
+                                    let is_route_call = matches!(
                                         resolved,
-                                        "pickle" | "_pickle" | "cPickle" | "marshal"
-                                    ) && matches!(attr_s, "load" | "loads"))
-                                    || (resolved == "yaml"
-                                        && (matches!(attr_s, "unsafe_load" | "unsafe_load_all")
-                                            || (matches!(attr_s, "load" | "load_all")
+                                        "runpy" | "importlib" | "zipimport" | "pkgutil"
+                                    ) || (resolved == "builtins"
+                                        && matches!(
+                                            attr_s,
+                                            "exec" | "eval" | "compile" | "__import__"
+                                        ))
+                                        || (matches!(
+                                            resolved,
+                                            "pickle" | "_pickle" | "cPickle" | "marshal"
+                                        ) && matches!(attr_s, "load" | "loads"))
+                                        || (resolved == "yaml"
+                                            && (matches!(
+                                                attr_s,
+                                                "unsafe_load" | "unsafe_load_all"
+                                            ) || (matches!(attr_s, "load" | "load_all")
                                                 && !yaml_call_has_safe_loader(n, text))));
-                                if is_route_call {
-                                    let arg = py_call_target_arg(n, text);
-                                    if arg.is_none_or(|a| !is_plain_py_string_literal(a, text)) {
-                                        return true;
+                                    if is_route_call {
+                                        handle_route_call(n, resolved, attr_s, &mut out);
                                     }
                                 }
                             }
@@ -2557,7 +2999,15 @@ pub fn python_has_computed_route(text: &str) -> bool {
             stack.push(ch);
         }
     }
-    false
+    out
+}
+
+/// R16 / R23: True when a Python file passes any non-literal argument to a code-loading sink
+/// (`exec`, `eval`, `compile`, `runpy.*`, `importlib.*`, `__import__`, `zipimport.*`, `pkgutil.*`,
+/// `pickle.load`/`loads`, `marshal.load`/`loads`, `yaml.load`/`unsafe_load` without a safe
+/// loader), or mutates `sys.path`. Plain data reads (`open`, `pathlib`) never count (R23).
+pub fn python_has_computed_route(text: &str) -> bool {
+    python_code_routes(text).has_unresolved
 }
 
 /// Region keys of an image, for comparing a child region with the parent's.

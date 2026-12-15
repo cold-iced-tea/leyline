@@ -101,7 +101,12 @@ pub fn lang_of(path: &str) -> Option<Lang> {
 ///   and anything in a `testing/` package are always analysed.
 /// - A name with an empty, `.` or `..` component is never a test path (the parser already
 ///   makes such a section `invalid_path`).
-pub fn is_test_path(path: &str, root: Option<&Path>) -> bool {
+pub fn is_test_path(
+    path: &str,
+    root: Option<&Path>,
+    tracked: Option<&BTreeSet<String>>,
+    deadline: &Deadline,
+) -> bool {
     let comps: Vec<&str> = path.split('/').collect();
     if comps
         .iter()
@@ -113,12 +118,13 @@ pub fn is_test_path(path: &str, root: Option<&Path>) -> bool {
         return false;
     };
     match lang_of(path) {
-        Some(Lang::Rust) => {
-            if !dirs.contains(&"tests") {
-                return false;
-            }
-            super::cargo_s7::is_proven_auto_test_file(root, path, &Budget::default())
-        }
+        Some(Lang::Rust) => super::cargo_s7::is_proven_test_only_rust_file(
+            root,
+            tracked,
+            path,
+            &Budget::default(),
+            deadline,
+        ),
         Some(Lang::Python) => {
             if *base == "conftest.py" || dirs.contains(&"testing") {
                 return false;
@@ -300,6 +306,7 @@ pub struct Neighbours {
 /// Find the direct neighbours of the touched files. `Err` is an abstention finding.
 pub fn find_neighbours(
     root: &Path,
+    tracked: Option<&BTreeSet<String>>,
     touched_paths: &BTreeSet<String>,
     touched_texts: &[(String, String)],
     budget: &Budget,
@@ -361,6 +368,11 @@ pub fn find_neighbours(
             continue;
         };
         let Some(lang) = lang_of(rel) else { continue };
+        if let Some(t) = tracked
+            && !t.contains(rel)
+        {
+            continue;
+        }
         if !is_file {
             // A symlink or special file named like source: never followed, but counted.
             out.skipped += 1;

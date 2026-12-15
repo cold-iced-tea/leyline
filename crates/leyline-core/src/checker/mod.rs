@@ -99,6 +99,8 @@ pub struct CheckOptions {
     /// R15: Optional path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside
     /// `--root`.
     pub root_manifest: Option<PathBuf>,
+    /// R35: Optional expected git tree object id for `--root` / `--root-manifest`.
+    pub parent_tree: Option<String>,
     /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
     pub external_macros_noread: Option<PathBuf>,
 }
@@ -110,6 +112,7 @@ impl CheckOptions {
             budget: Budget::default(),
             scratch_base,
             root_manifest: None,
+            parent_tree: None,
             external_macros_noread: None,
         }
     }
@@ -137,10 +140,12 @@ fn check_diff_internal(
     let started = Instant::now();
     let mut sink = FindingSink::new();
     let mut git_version = None;
+    let mut parent_tree = None;
     let mut files = Vec::new();
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut inner = FindingSink::new();
         let mut version = None;
+        let mut ptree = None;
         let mut file_reports = Vec::new();
         check_inner(
             kind,
@@ -151,14 +156,16 @@ fn check_diff_internal(
             opts,
             &mut inner,
             &mut version,
+            &mut ptree,
             &mut file_reports,
         );
-        (inner, version, file_reports)
+        (inner, version, ptree, file_reports)
     }));
     match run {
-        Ok((inner, version, file_reports)) => {
+        Ok((inner, version, ptree, file_reports)) => {
             sink = inner;
             git_version = version;
+            parent_tree = ptree;
             files = file_reports;
         }
         Err(_) => sink.push(Finding::abstain(
@@ -171,6 +178,7 @@ fn check_diff_internal(
     let mut report = sink.into_report(kind.name());
     report.files = files;
     report.git_version = git_version;
+    report.parent_tree = parent_tree;
     report.timing_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
 }
@@ -426,6 +434,7 @@ fn check_inner(
     opts: &CheckOptions,
     sink: &mut FindingSink,
     git_version: &mut Option<String>,
+    parent_tree: &mut Option<String>,
     file_reports: &mut Vec<FileReport>,
 ) {
     let limits = &opts.limits;
@@ -472,6 +481,7 @@ fn check_inner(
 
     // Precedence 1: root trust checks (`root_not_parent`, `context_missing`) come before
     // per-section anomalies, git cross-check, build-config/non-code rules, and rule hits.
+    let mut verified_root: Option<cargo_s7::VerifiedRoot> = None;
     match root {
         Some(root_path) => {
             // S12: check every component of `--root` with `symlink_metadata` before reading or
@@ -561,23 +571,30 @@ fn check_inner(
             if root_bad {
                 return;
             }
-            // R15: a rooted clear requires proof that `--root` is the complete parent tree, either
-            // via `--root-manifest` (`git ls-tree -r --full-tree`) verified file-by-file or a
-            // clean git work tree.
-            if !cargo_s7::verify_root_completeness(
+            // R15 / R28 / R35: a rooted clear requires proof that `--root` is the complete parent
+            // tree (manifest or git-root held to manifest standard, no tracked symlinks, optional
+            // `--parent-tree` hash binding).
+            match cargo_s7::verify_root_completeness(
                 root_path,
                 opts.root_manifest.as_deref(),
+                opts.parent_tree.as_deref(),
                 &parsed.files,
                 budget,
                 &deadline,
             ) {
-                sink.push(Finding::abstain(
-                    "",
-                    0,
-                    "root_not_parent",
-                    "the --root checkout is missing files or could not be verified as the complete parent tree; not judged",
-                ));
-                return;
+                Some(vr) => {
+                    *parent_tree = vr.parent_tree_oid.clone();
+                    verified_root = Some(vr);
+                }
+                None => {
+                    sink.push(Finding::abstain(
+                        "",
+                        0,
+                        "root_not_parent",
+                        "the --root checkout is missing files or could not be verified as the complete parent tree; not judged",
+                    ));
+                    return;
+                }
             }
         }
         None => {
@@ -616,6 +633,7 @@ fn check_inner(
             }
         }
     }
+    let tracked: Option<&BTreeSet<String>> = verified_root.as_ref().map(|v| &v.tracked_paths);
 
     // Rule B: git must read the diff exactly as the parser did (read-only `git apply
     // --numstat -z`). A refusal or disagreement is unknown; a missing git is only advisory.
@@ -1248,6 +1266,7 @@ fn check_inner(
                 let (matched_routes, unproven_routes, walk_incomplete) =
                     find_rust_routes_to_noncode(
                         root_path,
+                        tracked,
                         &touched_post_rust,
                         &all_diff_paths,
                         &s9_targets,
@@ -1255,19 +1274,37 @@ fn check_inner(
                         budget,
                         &deadline,
                     );
-                // R16: Python computed paths (`open`/`exec`/`compile`/`runpy`/`importlib`/
-                // `__import__`/`sys.path`/`zipimport`/`pkgutil`) in any `.py` under `--root`
-                // make every changed non-code file `code_reach_unproven`.
-                let py_computed_route = if !non_code_sections.is_empty() {
-                    find_python_computed_routes(
+                // R25 / R29: Invalid/unmodeled `Cargo.toml`, missing `mod`/`#[path]` target in a
+                // build-graph crate, or a file-reading build script makes changed non-code files
+                // `code_reach_unproven`.
+                let non_code_names: Vec<&str> = s9_entries
+                    .iter()
+                    .filter(|(_, _, is_nc, _)| *is_nc)
+                    .flat_map(|(_, names, _, _)| names.iter().copied())
+                    .collect();
+                let pkg_noncode_unproven = cargo_s7::check_packages_for_noncode_reach(
+                    root_path,
+                    tracked,
+                    &non_code_names,
+                    &touched_post_rust,
+                    budget,
+                    &deadline,
+                );
+                // R16 / R23 / R34: Python code-loading sinks (literal paths matched against file
+                // dir, package root, and repo root -> `code_include`; non-literal or cwd-dependent
+                // paths -> `code_reach_unproven`).
+                let (py_matched, py_unresolved) = if !non_code_sections.is_empty() {
+                    find_python_code_routes(
                         root_path,
+                        tracked,
                         &touched_post_py,
                         &deleted_py,
+                        &s9_targets,
                         budget,
                         &deadline,
                     )
                 } else {
-                    false
+                    (BTreeMap::new(), false)
                 };
                 for (idx, (f, names, is_non_code, noncode_utf8_ok)) in s9_entries.iter().enumerate()
                 {
@@ -1282,9 +1319,20 @@ fn check_inner(
                             "code_include",
                             "a file targeted by a Rust #[path], include* or dependency-macro route changes; not judged",
                         ));
+                    } else if let Some((py_file, line)) = py_matched.get(&idx) {
+                        for &n in names {
+                            routed_targets.insert(n.to_owned());
+                        }
+                        sink.push(Finding::abstain(
+                            py_file,
+                            *line,
+                            "code_include",
+                            "a file targeted by a Python code-loading route changes; not judged",
+                        ));
                     } else if *is_non_code {
                         if walk_incomplete
-                            || py_computed_route
+                            || pkg_noncode_unproven
+                            || py_unresolved
                             || unproven_routes.contains(&idx)
                             || names.iter().any(|n| {
                                 is_in_code_tree(n, root_path, &diff_rs_dirs, &diff_py_dirs)
@@ -1366,15 +1414,20 @@ fn check_inner(
         }
     }
     let neighbours = match root {
-        Some(root_path) => {
-            match scope::find_neighbours(root_path, &touched_paths, &texts, budget, &deadline) {
-                Ok(n) => n,
-                Err(f) => {
-                    sink.push(f);
-                    return;
-                }
+        Some(root_path) => match scope::find_neighbours(
+            root_path,
+            tracked,
+            &touched_paths,
+            &texts,
+            budget,
+            &deadline,
+        ) {
+            Ok(n) => n,
+            Err(f) => {
+                sink.push(f);
+                return;
             }
-        }
+        },
         None => scope::Neighbours::default(),
     };
     drop(texts);
@@ -1553,6 +1606,7 @@ fn check_inner(
     let workspace_macros = if any_touched_rust {
         cargo_s7::WorkspaceMacros::collect(
             root,
+            tracked,
             &touched_post_rust_map,
             &deleted_rust_set,
             budget,
@@ -1674,12 +1728,18 @@ fn check_inner(
         };
         let pin_info: cargo_s7::CratePinInfo = match root {
             Some(root_path) => {
-                let cdir =
-                    cargo_s7::find_enclosing_crate_dir(root_path, p, budget).unwrap_or_default();
+                let cdir = cargo_s7::find_enclosing_crate_dir(root_path, tracked, p, budget)
+                    .unwrap_or_default();
                 crate_pin_cache
                     .entry(cdir)
                     .or_insert_with(|| {
-                        cargo_s7::CratePinInfo::for_rust_file(root_path, p, &touched_paths, budget)
+                        cargo_s7::CratePinInfo::for_rust_file(
+                            root_path,
+                            tracked,
+                            p,
+                            &touched_paths,
+                            budget,
+                        )
                     })
                     .clone()
             }
@@ -1764,7 +1824,7 @@ fn check_inner(
         // S4: `c"` / `cr"` / `cr#` prefixes require Cargo.toml edition >= 2021 for every target
         // that can compile the file (`[package]`, `[lib]`, `[[bin]]`, `[[test]]`, etc.).
         if !facts.c_string_lines.is_empty()
-            && !cargo_s7::crate_edition_at_least_2021(p, root, budget)
+            && !cargo_s7::crate_edition_at_least_2021(p, root, tracked, budget)
         {
             for &line in &facts.c_string_lines {
                 sink.push(Finding::abstain(
@@ -1921,8 +1981,16 @@ fn check_inner(
                 ));
                 continue;
             }
-            if workspace_macros.incomplete {
-                // H4 / S7 / R1: incomplete build-graph macro scan fails closed even on stdlib names.
+            let is_leading_colons_std = mc.has_leading_colons
+                && !facts.shadows_std_root
+                && matches!(
+                    mc.norm_path.split("::").next(),
+                    Some("std" | "core" | "alloc")
+                )
+                && source::is_stdlib_benign_macro(&mc.norm_path);
+            if workspace_macros.incomplete && !is_leading_colons_std {
+                // H4 / S7 / R1: incomplete build-graph macro scan fails closed even on bare stdlib
+                // names, while `::std::`/`::core::`/`::alloc::` (R14) cannot be shadowed locally.
                 sink.push(Finding::abstain(
                     p,
                     mc.start_line,
@@ -1968,11 +2036,15 @@ fn check_inner(
                 ));
                 continue;
             }
-            // R2: check glob imports and `#[macro_use]` for bare unimported names (or aliased names
-            // whose prefix was not qualified std/pinned).
+            // R2 / R30: check glob imports and `#[macro_use]` (including crate-root
+            // `#[macro_use] extern crate`) for bare unimported names.
+            let crate_macro_use = !pin_info.crate_root_macro_use_extern_crates.is_empty()
+                || !facts.macro_use_extern_crates.is_empty()
+                || pin_info.crate_root_scan_incomplete;
             if is_bare_unimported
                 && cargo_s7::glob_or_macro_use_poisons_name(
                     root,
+                    tracked,
                     &touched_post_rust_map,
                     p,
                     facts,
@@ -1990,7 +2062,10 @@ fn check_inner(
                 ));
                 continue;
             }
-            if is_qualified_std || (is_bare_unimported && source::is_stdlib_benign_macro(eff_path))
+            if is_qualified_std
+                || (is_bare_unimported
+                    && !crate_macro_use
+                    && source::is_stdlib_benign_macro(eff_path))
             {
                 // R3: hazards inside stdlib macro arguments become normal rule hits, not
                 // `macro_unverified`. R6: stdlib benign macros are never checked as file routes.
@@ -1998,7 +2073,7 @@ fn check_inner(
                     macro_arg_sinks.push((p.to_owned(), line, word));
                 }
             } else if let Some(crate_alias) = is_pinned_effective(eff_path) {
-                // S7 bullet 2 / R3 / R6 / R10: truly pinned external crate macro.
+                // S7 bullet 2 / R3 / R6 / R10 / R30: truly pinned external crate macro.
                 for &(word, line) in &mc.sink_calls {
                     macro_arg_sinks.push((p.to_owned(), line, word));
                 }
@@ -2019,8 +2094,10 @@ fn check_inner(
                         ));
                     } else if let Some(root_path) = root {
                         for arg in &mc.arg_strings {
-                            if let Some(rel) = cargo_s7::resolve_arg_path_in_root(
+                            if let Some(rel) = cargo_s7::resolve_arg_path_in_post_tree(
                                 root_path,
+                                tracked,
+                                &all_diff_paths,
                                 p,
                                 &pin_info.crate_dir,
                                 arg,
@@ -2030,7 +2107,7 @@ fn check_inner(
                                     p,
                                     mc.start_line,
                                     "code_include",
-                                    "an external macro argument resolves to an existing file or directory; not judged",
+                                    "an external macro argument resolves to an existing or added file or directory; not judged",
                                 ));
                                 break;
                             }
@@ -2128,6 +2205,7 @@ fn check_inner(
                 if is_bare_unimported
                     && cargo_s7::glob_or_macro_use_poisons_name(
                         root,
+                        tracked,
                         &touched_post_rust_map,
                         p,
                         facts,
@@ -2160,8 +2238,10 @@ fn check_inner(
                 if attr_is_pinned {
                     if let Some(root_path) = root {
                         for arg in &ea.arg_strings {
-                            if let Some(rel) = cargo_s7::resolve_arg_path_in_root(
+                            if let Some(rel) = cargo_s7::resolve_arg_path_in_post_tree(
                                 root_path,
+                                tracked,
+                                &all_diff_paths,
                                 p,
                                 &pin_info.crate_dir,
                                 arg,
@@ -2513,22 +2593,65 @@ fn check_inner(
         .iter()
         .map(|(p, f)| (p.as_str(), source::region_keys(f)))
         .collect();
-    let in_test_code = |id: &str| -> bool {
+    let mut cfg_test_enabled_cache: BTreeMap<String, bool> = BTreeMap::new();
+    let mut in_test_code = |id: &str| -> bool {
         let Some(s) = child.syms.get(id) else {
             return false;
         };
-        if is_test_path(&s.file, root) {
+        if is_test_path(&s.file, root, tracked, &deadline) {
             return true;
         }
         match lang_of(&s.file) {
             Some(Lang::Python) => child.test_ids.contains(id),
             Some(Lang::Rust) => {
                 let shadows_test = child_rust.get(&s.file).is_some_and(|f| f.shadows_test_attr);
+                let (cfg_test_poisoned, bare_test_poisoned) = if let Some(root_path) = root {
+                    let cdir =
+                        cargo_s7::find_enclosing_crate_dir(root_path, tracked, &s.file, budget);
+                    let cfg_poison =
+                        match cdir.as_deref() {
+                            Some(cd) => *cfg_test_enabled_cache
+                                .entry(cd.to_owned())
+                                .or_insert_with(|| {
+                                    cargo_s7::package_cfg_test_enabled(
+                                        root_path, tracked, cd, budget, &deadline,
+                                    )
+                                }),
+                            None => false,
+                        };
+                    let pin_info = cdir
+                        .as_deref()
+                        .and_then(|cd| crate_pin_cache.get(cd))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            cargo_s7::CratePinInfo::for_rust_file(
+                                root_path,
+                                tracked,
+                                &s.file,
+                                &touched_paths,
+                                budget,
+                            )
+                        });
+                    // R33: `#[test]` proves test-only ONLY when no `#[macro_use] extern crate`
+                    // exists in the crate root, no workspace macro/derive/attr named `test`
+                    // exists in the build graph, and nothing binds `test` locally.
+                    let bare_poison = shadows_test
+                        || workspace_macros.incomplete
+                        || workspace_macros.defs.contains_key("test")
+                        || !pin_info.crate_root_macro_use_extern_crates.is_empty()
+                        || pin_info.crate_root_scan_incomplete;
+                    (cfg_poison, bare_poison)
+                } else {
+                    (false, shadows_test)
+                };
                 let Some(region) = child_regions.get(s.file.as_str()).and_then(|rs| {
                     rs.iter().find(|r| {
-                        !(r.from_bare_test_attr && shadows_test)
-                            && r.start_line <= s.span.0
-                            && s.span.1 <= r.end_line
+                        let allowed = if r.from_bare_test_attr {
+                            !bare_test_poisoned
+                        } else {
+                            !cfg_test_poisoned
+                        };
+                        allowed && r.start_line <= s.span.0 && s.span.1 <= r.end_line
                     })
                 }) else {
                     return false;
@@ -2942,20 +3065,142 @@ fn find_rust_routes_in_texts(
 /// computed path routes (`open`, `exec`, `compile`, `runpy.*`, `importlib.*`, `__import__`,
 /// `sys.path` mutation, `zipimport`, `pkgutil`). Returns `true` when any computed route is found
 /// OR when the walk is incomplete (fail closed).
-fn find_python_computed_routes(
+/// R16 / R23 / R34: Scan touched Python post-images and every tracked `.py` file under `root` for
+/// code-loading sink routes.
+/// - Literal path or module-name routes are resolved against: (1) invoking file's directory,
+///   (2) enclosing Python package roots, and (3) repo root. Any match against a changed file gives
+///   `code_include`.
+/// - Any non-literal route, or any literal path that could depend on an unknown cwd without
+///   matching directly, sets `any_unresolved = true` (`code_reach_unproven`).
+#[allow(clippy::too_many_arguments)]
+fn find_python_code_routes(
     root: &Path,
+    tracked: Option<&BTreeSet<String>>,
     touched_post_py: &BTreeMap<String, String>,
     deleted_py: &BTreeSet<String>,
+    targets: &[(&FileDiff, Vec<&str>)],
     budget: &Budget,
     deadline: &Deadline,
-) -> bool {
-    for text in touched_post_py.values() {
-        if source::python_has_computed_route(text) {
-            return true;
+) -> (BTreeMap<usize, (String, usize)>, bool) {
+    let mut matched: BTreeMap<usize, (String, usize)> = BTreeMap::new();
+    let mut any_unresolved = false;
+
+    let check_py = |py_path: &str,
+                    text: &str,
+                    matched: &mut BTreeMap<usize, (String, usize)>,
+                    any_unresolved: &mut bool| {
+        let routes = source::python_code_routes(text);
+        if routes.has_unresolved {
+            *any_unresolved = true;
         }
+        if routes.literal_paths.is_empty() {
+            return;
+        }
+        // Compute candidate base directories: invoking file's dir, enclosing Python package roots
+        // (ancestor dirs containing `__init__.py`, plus the parent above the outermost package),
+        // and repo root `""`.
+        let file_dir = py_path.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut base_dirs: Vec<String> = Vec::new();
+        let mut push_dir = |d: String| {
+            if !base_dirs.contains(&d) {
+                base_dirs.push(d);
+            }
+        };
+        push_dir(file_dir.to_owned());
+        let mut cur = file_dir.to_owned();
+        while !cur.is_empty() {
+            let init = format!("{cur}/__init__.py");
+            if cargo_s7::parent_file_exists(root, tracked, &init) {
+                push_dir(cur.clone());
+                let parent = cur.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+                push_dir(parent);
+            }
+            cur = cur.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+        }
+        push_dir(String::new());
+
+        for lit in &routes.literal_paths {
+            let mut rel_forms: Vec<String> = Vec::new();
+            if lit.is_module_name {
+                let slash = lit.path.replace('.', "/");
+                rel_forms.push(format!("{slash}.py"));
+                rel_forms.push(format!("{slash}/__init__.py"));
+                rel_forms.push(slash);
+            } else {
+                rel_forms.push(lit.path.clone());
+            }
+            let mut resolved_cands: Vec<String> = Vec::new();
+            for form in &rel_forms {
+                for base in &base_dirs {
+                    if let Some(rel) = cargo_s7::resolve_from_dir(base, form)
+                        && !resolved_cands.contains(&rel)
+                    {
+                        resolved_cands.push(rel);
+                    }
+                }
+            }
+            let mut hit_any = false;
+            for (idx, (_, names)) in targets.iter().enumerate() {
+                if matched.contains_key(&idx) {
+                    continue;
+                }
+                if resolved_cands.iter().any(|rel| {
+                    let prefix = format!("{rel}/");
+                    names.iter().any(|&n| n == rel || n.starts_with(&prefix))
+                }) {
+                    matched.insert(idx, (py_path.to_owned(), lit.line));
+                    hit_any = true;
+                }
+            }
+            // R34: a literal path to a Python code-loading sink depends on CPython's unknown cwd
+            // (and absolute/escaping paths are unresolved), so any non-matching literal route
+            // counts as an unresolved route (`code_reach_unproven`).
+            if !hit_any {
+                *any_unresolved = true;
+            }
+        }
+    };
+
+    for (py_path, text) in touched_post_py {
+        check_py(py_path, text, &mut matched, &mut any_unresolved);
     }
+
     let mut walked = 0usize;
     let mut scanned_bytes = 0usize;
+    if let Some(t) = tracked {
+        for rel in t {
+            if lang_of(rel) != Some(Lang::Python)
+                || touched_post_py.contains_key(rel)
+                || deleted_py.contains(rel)
+            {
+                continue;
+            }
+            walked += 1;
+            if walked > budget.max_walk_files || (walked.is_multiple_of(256) && deadline.expired())
+            {
+                any_unresolved = true;
+                break;
+            }
+            let Ok(bytes) =
+                cargo_s7::read_parent_confined(root, tracked, rel, budget.max_file_bytes)
+            else {
+                any_unresolved = true;
+                continue;
+            };
+            scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+            if scanned_bytes > budget.max_scan_bytes {
+                any_unresolved = true;
+                break;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                any_unresolved = true;
+                continue;
+            };
+            check_py(rel, text, &mut matched, &mut any_unresolved);
+        }
+        return (matched, any_unresolved);
+    }
+
     let root_owned = root.to_path_buf();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -2964,7 +3209,8 @@ fn find_python_computed_routes(
         .build();
     for entry in walker {
         let Ok(entry) = entry else {
-            return true;
+            any_unresolved = true;
+            break;
         };
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             continue;
@@ -2974,7 +3220,7 @@ fn find_python_computed_routes(
         };
         let Some(rel) = rel.to_str() else {
             if lang_of(&rel.to_string_lossy()) == Some(Lang::Python) {
-                return true;
+                any_unresolved = true;
             }
             continue;
         };
@@ -2985,35 +3231,41 @@ fn find_python_computed_routes(
             continue;
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) || !is_safe_rel(rel) {
-            return true;
+            any_unresolved = true;
+            continue;
         }
         walked += 1;
         if walked > budget.max_walk_files || (walked.is_multiple_of(256) && deadline.expired()) {
-            return true;
+            any_unresolved = true;
+            break;
         }
         let Ok(bytes) = read_confined(root, rel, budget.max_file_bytes) else {
-            return true;
+            any_unresolved = true;
+            continue;
         };
         scanned_bytes = scanned_bytes.saturating_add(bytes.len());
         if scanned_bytes > budget.max_scan_bytes {
-            return true;
+            any_unresolved = true;
+            break;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            return true;
+            any_unresolved = true;
+            continue;
         };
-        if source::python_has_computed_route(text) {
-            return true;
-        }
+        check_py(rel, text, &mut matched, &mut any_unresolved);
     }
-    false
+    (matched, any_unresolved)
 }
 
-/// S9 / S9 addendum (H1/H2) / S7 routes / R6 / R8 / R9 / R10 / R11 / V4: Scan touched Rust
-/// post-images and every `.rs` file under `root` for any `#[path]`, `include*`, external
-/// derive/attribute route key, or external macro path route (including R10 unresolvable args)
+/// S9 / S9 addendum (H1/H2) / S7 routes / R6 / R8 / R9 / R10 / R11 / R24 / R27 / R30 / V4:
+/// Scan touched Rust post-images and every tracked `.rs` file under `root` for any `#[path]`,
+/// `include*`, external derive/attribute route key, or external macro path route (including R10
+/// unresolvable args and R30 crate-root `#[macro_use] extern crate` + post-image route matching)
 /// targeting an edited non-Rust file.
+#[allow(clippy::too_many_arguments)]
 fn find_rust_routes_to_noncode(
     root: &Path,
+    tracked: Option<&BTreeSet<String>>,
     touched_post_rust: &BTreeMap<String, String>,
     touched_paths: &BTreeSet<String>,
     targets: &[(&FileDiff, Vec<&str>)],
@@ -3025,144 +3277,185 @@ fn find_rust_routes_to_noncode(
     let mut unproven: BTreeSet<usize> = BTreeSet::new();
     let mut any_unresolved = false;
     let mut pin_cache: BTreeMap<String, cargo_s7::CratePinInfo> = BTreeMap::new();
-    let mut check_rs = |rs_path: &str,
-                        text: &str,
-                        matched: &mut BTreeMap<usize, (String, usize)>,
-                        unproven: &mut BTreeSet<usize>,
-                        any_unresolved: &mut bool| {
-        let Some(facts) = source::rust_facts(text) else {
-            *any_unresolved = true;
-            return;
-        };
-        for inc in &facts.includes {
-            // S9 addendum (H1/H2) & R18 & R22: normalize route path lexically relative to Cargo's
-            // base directory (`inline_mod_prefix` included for `#[path]`); absolute or escaping
-            // paths are unresolved -> `code_reach_unproven`.
-            let Some(target) = inc.target.as_deref() else {
+    let mut check_rs =
+        |rs_path: &str,
+         text: &str,
+         matched: &mut BTreeMap<usize, (String, usize)>,
+         unproven: &mut BTreeSet<usize>,
+         any_unresolved: &mut bool| {
+            let Some(facts) = source::rust_facts(text) else {
                 *any_unresolved = true;
-                continue;
+                return;
             };
-            let path_resolved = if inc.kind == IncludeKind::PathAttr {
-                resolve_path_attr(rs_path, &inc.inline_mod_prefix, target)
-            } else {
-                None
-            };
-            let resolved = resolve_include(rs_path, target);
-            let sub_resolved = if inc.kind == IncludeKind::PathAttr {
-                resolve_submodule_include(rs_path, target)
-            } else {
-                None
-            };
-            if target.starts_with('/')
-                || (path_resolved.is_none() && resolved.is_none() && sub_resolved.is_none())
+            for inc in &facts.includes {
+                // S9 addendum (H1/H2) & R18 & R22 & R24: normalize route path lexically relative to
+                // Cargo's/rustc's base directory (`inline_mod_prefix` included for `#[path]`);
+                // absolute or escaping paths are unresolved -> `code_reach_unproven`.
+                let Some(target) = inc.target.as_deref() else {
+                    *any_unresolved = true;
+                    continue;
+                };
+                if inc.kind == IncludeKind::PathAttr && inc.is_inline_mod_dir {
+                    if resolve_path_attr(rs_path, &inc.inline_mod_prefix, target).is_none()
+                        && cargo_s7::resolve_path_attr_rustc(
+                            rs_path,
+                            true,
+                            &inc.inline_mod_prefix,
+                            target,
+                        )
+                        .is_none()
+                    {
+                        *any_unresolved = true;
+                    }
+                    continue;
+                }
+                let path_resolved = if inc.kind == IncludeKind::PathAttr {
+                    resolve_path_attr(rs_path, &inc.inline_mod_prefix, target)
+                } else {
+                    None
+                };
+                let path_root_resolved = if inc.kind == IncludeKind::PathAttr {
+                    cargo_s7::resolve_path_attr_rustc(rs_path, true, &inc.inline_mod_prefix, target)
+                } else {
+                    None
+                };
+                let resolved = resolve_include(rs_path, target);
+                let sub_resolved = if inc.kind == IncludeKind::PathAttr {
+                    resolve_submodule_include(rs_path, target)
+                } else {
+                    None
+                };
+                if target.starts_with('/')
+                    || (path_resolved.is_none()
+                        && path_root_resolved.is_none()
+                        && resolved.is_none()
+                        && sub_resolved.is_none())
+                {
+                    *any_unresolved = true;
+                    continue;
+                }
+                for (idx, (_, names)) in targets.iter().enumerate() {
+                    if matched.contains_key(&idx) {
+                        continue;
+                    }
+                    if names.iter().any(|&n| {
+                        path_resolved.as_deref() == Some(n)
+                            || path_root_resolved.as_deref() == Some(n)
+                            || resolved.as_deref() == Some(n)
+                            || sub_resolved.as_deref() == Some(n)
+                            || target == n
+                    }) {
+                        matched.insert(idx, (rs_path.to_owned(), inc.line));
+                    }
+                }
+            }
+            // A macro_rules! body emitting a route or fragment attribute/macro is an unresolved route.
+            if facts.macro_defs.iter().any(|m| m.has_route) {
+                *any_unresolved = true;
+            }
+            // S7 bullet 3 / S9: external derive/attribute carrying path/file/folder/dir/template
+            // (e.g. askama `#[template(path = "page.html")]`) is an unresolved route -> `code_reach_unproven`.
+            if facts
+                .external_attrs
+                .iter()
+                .any(|ea| ea.has_route_key || ea.has_route_token)
             {
                 *any_unresolved = true;
-                continue;
             }
-            for (idx, (_, names)) in targets.iter().enumerate() {
-                if matched.contains_key(&idx) {
-                    continue;
-                }
-                if names.iter().any(|&n| {
-                    path_resolved.as_deref() == Some(n)
-                        || resolved.as_deref() == Some(n)
-                        || sub_resolved.as_deref() == Some(n)
-                        || target == n
-                }) {
-                    matched.insert(idx, (rs_path.to_owned(), inc.line));
-                }
-            }
-        }
-        // A macro_rules! body emitting a route or fragment attribute/macro is an unresolved route.
-        if facts.macro_defs.iter().any(|m| m.has_route) {
-            *any_unresolved = true;
-        }
-        // S7 bullet 3 / S9: external derive/attribute carrying path/file/folder/dir/template
-        // (e.g. askama `#[template(path = "page.html")]`) is an unresolved route -> `code_reach_unproven`.
-        if facts
-            .external_attrs
-            .iter()
-            .any(|ea| ea.has_route_key || ea.has_route_token)
-        {
-            *any_unresolved = true;
-        }
-        // S7 bullet 3 / R6 / R9 / R10 / S9: check non-stdlib, non-noread macros for both
-        // exact-literal file/dir routes and R10 unresolvable arguments.
-        let has_non_std_macro = facts
-            .macro_calls
-            .iter()
-            .any(|mc| !mc.arg_strings.is_empty() || mc.has_unresolvable_arg || mc.has_route_token);
-        if has_non_std_macro {
-            let cdir =
-                cargo_s7::find_enclosing_crate_dir(root, rs_path, budget).unwrap_or_default();
-            let pin_info = pin_cache
-                .entry(cdir.clone())
-                .or_insert_with(|| {
-                    cargo_s7::CratePinInfo::for_rust_file(root, rs_path, touched_paths, budget)
-                })
-                .clone();
-            for mc in &facts.macro_calls {
-                // R9: resolve macro path through explicit_imports before checking std/noread.
-                let eff_path_opt: Option<String> = if mc.has_leading_colons {
-                    Some(mc.norm_path.clone())
-                } else if let Some((first, rest)) = mc.norm_path.split_once("::") {
-                    match facts.explicit_imports.get(first) {
-                        Some(Some(segs)) => Some(format!("{}::{rest}", segs.join("::"))),
-                        Some(None) => None,
-                        None => Some(mc.norm_path.clone()),
+            // S7 bullet 3 / R6 / R9 / R10 / R30 / S9: check non-stdlib, non-noread macros for both
+            // exact-literal file/dir routes (against post-image tree) and R10 unresolvable arguments.
+            let has_non_std_macro = facts.macro_calls.iter().any(|mc| {
+                !mc.arg_strings.is_empty() || mc.has_unresolvable_arg || mc.has_route_token
+            });
+            if has_non_std_macro {
+                let cdir = cargo_s7::find_enclosing_crate_dir(root, tracked, rs_path, budget)
+                    .unwrap_or_default();
+                let pin_info = pin_cache
+                    .entry(cdir.clone())
+                    .or_insert_with(|| {
+                        cargo_s7::CratePinInfo::for_rust_file(
+                            root,
+                            tracked,
+                            rs_path,
+                            touched_paths,
+                            budget,
+                        )
+                    })
+                    .clone();
+                let crate_macro_use = !pin_info.crate_root_macro_use_extern_crates.is_empty()
+                    || !facts.macro_use_extern_crates.is_empty()
+                    || pin_info.crate_root_scan_incomplete;
+                for mc in &facts.macro_calls {
+                    // R9 / R30: resolve macro path through explicit_imports before checking std/noread.
+                    let eff_path_opt: Option<String> = if mc.has_leading_colons {
+                        Some(mc.norm_path.clone())
+                    } else if let Some((first, rest)) = mc.norm_path.split_once("::") {
+                        match facts.explicit_imports.get(first) {
+                            Some(Some(segs)) => Some(format!("{}::{rest}", segs.join("::"))),
+                            Some(None) => None,
+                            None => Some(mc.norm_path.clone()),
+                        }
+                    } else {
+                        match facts.explicit_imports.get(&mc.name) {
+                            Some(Some(segs)) => Some(segs.join("::")),
+                            Some(None) => None,
+                            None => Some(mc.norm_path.clone()),
+                        }
+                    };
+                    let eff_path = eff_path_opt.as_deref().unwrap_or("");
+                    let eff_leaf = eff_path.rsplit("::").next().unwrap_or(&mc.name);
+                    let eff_first = eff_path.split("::").next().unwrap_or("");
+                    let is_bare_unimported = !mc.has_leading_colons
+                        && !mc.norm_path.contains("::")
+                        && !facts.explicit_imports.contains_key(&mc.name);
+                    let is_std = !eff_path.is_empty()
+                        && !(is_bare_unimported && crate_macro_use)
+                        && source::is_stdlib_benign_macro(eff_path);
+                    let is_noread = eff_path.contains("::")
+                        && pin_info.pinned_crate_info.get(eff_first).is_some_and(
+                            |(pkg, checksums)| {
+                                cargo_s7::is_noread_external_macro(
+                                    pkg,
+                                    eff_leaf,
+                                    checksums,
+                                    noread_macros,
+                                )
+                            },
+                        );
+                    if is_std || is_noread {
+                        continue;
                     }
-                } else {
-                    match facts.explicit_imports.get(&mc.name) {
-                        Some(Some(segs)) => Some(segs.join("::")),
-                        Some(None) => None,
-                        None => Some(mc.norm_path.clone()),
+                    // R10 / R22: unresolvable argument (or lexical escape outside root) on a non-std,
+                    // non-noread macro is an unresolved route (`code_reach_unproven`).
+                    let escapes_root = mc.arg_strings.iter().any(|arg| {
+                        resolve_include(rs_path, arg).is_none()
+                            && cargo_s7::resolve_from_dir(&pin_info.crate_dir, arg).is_none()
+                    });
+                    if mc.has_unresolvable_arg || mc.has_route_token || escapes_root {
+                        *any_unresolved = true;
                     }
-                };
-                let eff_path = eff_path_opt.as_deref().unwrap_or("");
-                let eff_leaf = eff_path.rsplit("::").next().unwrap_or(&mc.name);
-                let eff_first = eff_path.split("::").next().unwrap_or("");
-                let is_std = !eff_path.is_empty() && source::is_stdlib_benign_macro(eff_path);
-                let is_noread = eff_path.contains("::")
-                    && pin_info
-                        .pinned_crate_info
-                        .get(eff_first)
-                        .is_some_and(|(pkg, checksums)| {
-                            cargo_s7::is_noread_external_macro(
-                                pkg,
-                                eff_leaf,
-                                checksums,
-                                noread_macros,
-                            )
-                        });
-                if is_std || is_noread {
-                    continue;
-                }
-                // R10 / R22: unresolvable argument (or lexical escape outside root) on a non-std,
-                // non-noread macro is an unresolved route (`code_reach_unproven`).
-                let escapes_root = mc.arg_strings.iter().any(|arg| {
-                    resolve_include(rs_path, arg).is_none()
-                        && cargo_s7::resolve_from_dir(&pin_info.crate_dir, arg).is_none()
-                });
-                if mc.has_unresolvable_arg || mc.has_route_token || escapes_root {
-                    *any_unresolved = true;
-                }
-                for arg in &mc.arg_strings {
-                    if let Some(rel) =
-                        cargo_s7::resolve_arg_path_in_root(root, rs_path, &pin_info.crate_dir, arg)
-                    {
-                        let prefix = format!("{rel}/");
-                        for (idx, (_, names)) in targets.iter().enumerate() {
-                            if !matched.contains_key(&idx)
-                                && names.iter().any(|&n| n == rel || n.starts_with(&prefix))
-                            {
-                                unproven.insert(idx);
+                    for arg in &mc.arg_strings {
+                        if let Some(rel) = cargo_s7::resolve_arg_path_in_post_tree(
+                            root,
+                            tracked,
+                            touched_paths,
+                            rs_path,
+                            &pin_info.crate_dir,
+                            arg,
+                        ) {
+                            let prefix = format!("{rel}/");
+                            for (idx, (_, names)) in targets.iter().enumerate() {
+                                if !matched.contains_key(&idx)
+                                    && names.iter().any(|&n| n == rel || n.starts_with(&prefix))
+                                {
+                                    unproven.insert(idx);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    };
+        };
 
     for (rs_path, text) in touched_post_rust {
         check_rs(
@@ -3180,7 +3473,41 @@ fn find_rust_routes_to_noncode(
     let mut incomplete = false;
     let mut walked = 0usize;
     let mut scanned_bytes = 0usize;
-    // R8: never skip directories by name; use `standard_filters(false)` + `is_skipped_walk_dir`.
+    if let Some(t) = tracked {
+        for rel in t {
+            if lang_of(rel) != Some(Lang::Rust) || touched_post_rust.contains_key(rel) {
+                continue;
+            }
+            walked += 1;
+            if walked > budget.max_walk_files || (walked.is_multiple_of(256) && deadline.expired())
+            {
+                incomplete = true;
+                break;
+            }
+            let Ok(bytes) =
+                cargo_s7::read_parent_confined(root, tracked, rel, budget.max_file_bytes)
+            else {
+                incomplete = true;
+                continue;
+            };
+            scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+            if scanned_bytes > budget.max_scan_bytes {
+                incomplete = true;
+                break;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                incomplete = true;
+                continue;
+            };
+            check_rs(rel, text, &mut matched, &mut unproven, &mut any_unresolved);
+            if matched.len() == targets.len() {
+                break;
+            }
+        }
+        return (matched, unproven, incomplete || any_unresolved);
+    }
+
+    // R27: never skip directories by name or CACHEDIR.TAG; only skip `.git`.
     let root_owned = root.to_path_buf();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -3373,39 +3700,16 @@ pub(crate) fn resolve_include(file: &str, target: &str) -> Option<String> {
     is_safe_rel(&out).then_some(out)
 }
 
-/// R22: Resolve a `#[path = "..."]` target relative to the exact module directory `rustc` uses
-/// (including any enclosing inline `mod <name> { ... }` segments), normalizing `.` and `..`
-/// lexically. Returns `None` when absolute or when normalization leaves `--root`.
+/// R22 / R24: Resolve a `#[path = "..."]` target relative to the exact module directory `rustc`
+/// uses (including enclosing inline `mod <name> { ... }` and inline `#[path = "..."]` overrides),
+/// normalizing `.` and `..` lexically. Returns `None` when absolute or when normalization leaves
+/// `--root`.
 pub(crate) fn resolve_path_attr(
     file: &str,
     inline_mod_prefix: &[String],
     target: &str,
 ) -> Option<String> {
-    if target.starts_with('/') || target.contains('\\') {
-        return None;
-    }
-    let stem = Path::new(file).file_stem()?.to_str()?;
-    let mut parts: Vec<&str> = file.split('/').collect();
-    parts.pop();
-    if !matches!(stem, "lib" | "main" | "mod") {
-        parts.push(stem);
-    }
-    for seg in inline_mod_prefix {
-        if !seg.is_empty() {
-            parts.push(seg.as_str());
-        }
-    }
-    for c in target.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            c => parts.push(c),
-        }
-    }
-    let out = parts.join("/");
-    is_safe_rel(&out).then_some(out)
+    cargo_s7::resolve_path_attr_rustc(file, false, inline_mod_prefix, target)
 }
 
 /// Resolve a `#[path = "..."]` target relative to a non-root Rust module's own subdirectory
@@ -3456,12 +3760,12 @@ pub(crate) fn blob_id_matches(bytes: &[u8], id: &str) -> bool {
     full.starts_with(id)
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// SHA-1 (FIPS 180-4), used only for git blob ids.
-fn sha1(data: &[u8]) -> [u8; 20] {
+/// SHA-1 (FIPS 180-4), used only for git blob and tree ids.
+pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
