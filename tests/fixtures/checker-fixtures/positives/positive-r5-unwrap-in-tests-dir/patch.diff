@@ -1,0 +1,9 @@
+diff --git a/tests/foo.rs b/tests/foo.rs
+index b515a342e6c1301d888a93e019939a96744b9d51..e8a5b1d5dffa0278d3f8bf78becf43454dc45057 100644
+--- a/tests/foo.rs
++++ b/tests/foo.rs
+@@ -1,2 +1,3 @@
++// CORPUS_CANARY_RS
+ #[test]
+-fn base() {}
++fn base() { let _ = Some(1).unwrap(); }

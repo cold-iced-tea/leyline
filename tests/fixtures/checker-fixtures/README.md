@@ -44,6 +44,10 @@ Readers emit a per-file `files` array in their JSON verdict:
 ```
 Until a reader emits `files`, `validate.check_reader_json()` reports C3a as `"pending"` (never `"passed"`).
 
+### R15 Root Manifest (`--root-manifest <path>`)
+
+In `rooted` mode, `run.py` writes a root manifest (`git ls-tree -r --full-tree HEAD` of the expected parent tree: `<mode> <type> <oid>\t<path>`) to a file outside the root directory and passes `--root-manifest <path>` to every reader entry point. For partial-root fixtures (`root_manifest_partial = true`), the manifest is generated from `root_true/` while the reader receives `root/`, proving that a missing unnamed routing file triggers `root_not_parent`.
+
 ## Directory Layout
 
 ```

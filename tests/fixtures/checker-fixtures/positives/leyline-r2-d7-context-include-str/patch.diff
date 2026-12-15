@@ -1,0 +1,12 @@
+diff --git a/src/util.rs b/src/util.rs
+index d2b3903172895501a31305164504a16a01237391..125d43b6ab95bbb5c06530ea664efad9fe993a70 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -1,5 +1,6 @@
+ pub const D: &str = include_str!("d.txt");
+-pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
++// CORPUS_CANARY_RS
++pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { // c
+     if x < lo {
+         lo
+     } else if x > hi {

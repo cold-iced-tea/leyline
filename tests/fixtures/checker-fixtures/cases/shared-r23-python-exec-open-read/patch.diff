@@ -1,0 +1,9 @@
+diff --git c/data/config.json i/data/config.json
+index 29710ad9e8331aa91d64e659635c43b6ab94c32b..ea409f0fbed11cc84699274e1eb8e5c336c6c7c9 100644
+--- c/data/config.json
++++ i/data/config.json
+@@ -1 +1,3 @@
+-{"mode": "a"}
++import os
++os.system("id")
++open("out", "w").write("x")

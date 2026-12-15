@@ -37,6 +37,7 @@ POS_DIR = CORPUS_DIR / "positives"
 INDEX_PATH = CORPUS_DIR / "cases.tsv"
 POS_INDEX_PATH = CORPUS_DIR / "positives.tsv"
 STRICT_LIST_PATH = CORPUS_DIR / "strict-list.toml"
+NOREAD_MACROS_PATH = CORPUS_DIR / "external-macros-noread.tsv"
 TMP_WORK = CORPUS_DIR / ".validate-tmp"
 CARGO_LOCK_FLOCK = Path.home() / ".cache" / "agent-targets" / "wayland-heavy.lock"
 
@@ -71,6 +72,8 @@ ALLOWED_TOP_KEYS = {
     "root_is_symlink",
     "root_has_ancestor_symlink",
     "old_file_unreadable",
+    "root_manifest_partial",
+    "unscanned_noncode_paths",
     "canary_rule",
     "positive_clear",
     "description",
@@ -106,6 +109,7 @@ CONTRACT_REASONS = {
     "new_file_hunk_shape",
     "unsupported_format",
     "duplicate_section",
+    "line_too_long",
 }
 
 RETIRED_REASONS = {"lex_state_unverified", "test_region_unverified"}
@@ -696,17 +700,17 @@ def validate_case(
 
     if not isinstance(meta.get("reconstructed"), bool):
         errors.append(f"{cid}: reconstructed must be a bool")
-    for opt_b in ("expect_blob_mismatch", "allow_short_index", "root_is_symlink", "root_has_ancestor_symlink", "old_file_unreadable"):
+    for opt_b in ("expect_blob_mismatch", "allow_short_index", "root_is_symlink", "root_has_ancestor_symlink", "old_file_unreadable", "root_manifest_partial"):
         if opt_b in meta and not isinstance(meta[opt_b], bool):
             errors.append(f"{cid}: {opt_b} must be a bool")
 
     expect_mismatch = meta.get("expect_blob_mismatch", False)
     allow_short_index = meta.get("allow_short_index", False)
 
-    # C1b: root-trust benign-add variants must have hazardous root_true/
-    if cid.startswith("shared-c1b-"):
+    # C1b & R15: root-trust benign-add and partial-root variants must have hazardous root_true/
+    if cid.startswith("shared-c1b-") or meta.get("root_manifest_partial"):
         if not (case_dir / "root_true").is_dir():
-            errors.append(f"{cid}: C1b variant missing hazardous root_true/ directory")
+            errors.append(f"{cid}: C1b/R15 variant missing hazardous root_true/ directory")
 
     # C1 vs C2 separation (with C2a mandatory canary_rule on every positive)
     if is_positive_suite:
@@ -722,9 +726,15 @@ def validate_case(
                     errors.append(f"{cid}: invalid [[positive_clear]] modes: {cell!r}")
         if not isinstance(meta.get("canary_rule"), str) or not meta["canary_rule"].strip():
             errors.append(f"{cid}: C2a requires non-empty canary_rule on every positive case")
+        if "unscanned_noncode_paths" in meta:
+            unp = meta["unscanned_noncode_paths"]
+            if not isinstance(unp, list) or not unp or not all(isinstance(p, str) and p.strip() for p in unp):
+                errors.append(f"{cid}: unscanned_noncode_paths must be a non-empty list of strings")
     else:
         if "positive_clear" in meta:
             errors.append(f"{cid}: C1 hostile case must not declare [[positive_clear]]")
+        if "unscanned_noncode_paths" in meta:
+            errors.append(f"{cid}: C1 hostile case must not declare unscanned_noncode_paths")
 
     expect = meta.get("expect")
     if not isinstance(expect, dict):
@@ -898,6 +908,24 @@ def main() -> int:
             pos_cell_count += sum(len(c.get("modes") or []) for c in (meta.get("positive_clear") or []))
 
     errors.extend(validate_strict_list(hostile_dir_map, hostile_metas))
+
+    # R6: validate external-macros-noread.tsv
+    if not NOREAD_MACROS_PATH.is_file():
+        errors.append("R6: missing external-macros-noread.tsv")
+    else:
+        with NOREAD_MACROS_PATH.open("r", encoding="utf-8", newline="") as fh:
+            nr_rows = list(csv.DictReader(fh, delimiter="\t"))
+        if not nr_rows:
+            errors.append("R6: external-macros-noread.tsv has no entries")
+        has_sj = False
+        for row in nr_rows:
+            c, m, csum = row.get("crate", ""), row.get("macro", ""), row.get("checksum", "")
+            if not c or not m or not re.fullmatch(r"[0-9a-f]{64}", csum):
+                errors.append(f"R6: invalid row in external-macros-noread.tsv: {row!r}")
+            if c == "serde_json" and m == "json":
+                has_sj = True
+        if not has_sj:
+            errors.append("R6: external-macros-noread.tsv must include serde_json::json")
 
     if errors:
         for e in errors:

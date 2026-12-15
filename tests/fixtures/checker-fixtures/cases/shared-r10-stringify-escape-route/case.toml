@@ -1,0 +1,24 @@
+id = "shared-r10-stringify-escape-route"
+checker = "scry"
+round = 9
+finding = "R10"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R10: include_dir!(stringify!(assets)) and \\x escape in include_str! are unresolved routes -> code_reach_unproven."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

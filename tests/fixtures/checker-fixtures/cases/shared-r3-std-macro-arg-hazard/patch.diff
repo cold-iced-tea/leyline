@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 182baacd070469fffe45e562b497dd220fc767f8..22bdf428d8d83d08b5b22c89d962e144d2bb280a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,4 @@
+-pub fn check(x: Option<i32>) -> i32 { x.unwrap_or(0) }
++pub fn check(x: Option<i32>) -> i32 {
++    assert_eq!({ let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked() }; x.unwrap() }, 1);
++    0
++}

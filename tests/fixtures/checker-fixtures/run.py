@@ -54,42 +54,80 @@ def load_strict_list() -> set[tuple[str, str, str]]:
     return out
 
 
-def build_cmd(entry_point: str, bins: dict[str, Path], patch_path: Path, root_arg: Path | None) -> list[str]:
+def generate_root_manifest(tree_dir: Path, out_path: Path) -> Path:
+    """R15: write `git ls-tree -r --full-tree HEAD` of tree_dir to out_path (outside root)."""
+    tmp_git = out_path.parent / ".manifest-git"
+    if tmp_git.exists():
+        shutil.rmtree(tmp_git)
+    tmp_git.mkdir(parents=True)
+    try:
+        if tree_dir.is_dir() and any(tree_dir.rglob("*")):
+            shutil.copytree(tree_dir, tmp_git, dirs_exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=tmp_git, check=True)
+            subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=tmp_git, check=True)
+            subprocess.run(["git", "config", "user.name", "ci"], cwd=tmp_git, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=tmp_git, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "root"], cwd=tmp_git, check=True)
+            res = subprocess.run(
+                ["git", "ls-tree", "-r", "--full-tree", "HEAD"],
+                cwd=tmp_git,
+                capture_output=True,
+                check=True,
+            )
+            out_path.write_bytes(res.stdout)
+        else:
+            out_path.write_bytes(b"")
+    finally:
+        shutil.rmtree(tmp_git, ignore_errors=True)
+    return out_path
+
+
+def build_cmd(
+    entry_point: str,
+    bins: dict[str, Path],
+    patch_path: Path,
+    root_arg: Path | None,
+    manifest_path: Path | None = None,
+) -> list[str]:
     if entry_point == "summonr:bug-scan":
         cmd = [str(bins["summonr"]), "checker", "bug-scan", str(patch_path)]
         if root_arg is not None:
             cmd += ["--repo", str(root_arg)]
-        return cmd
-    if entry_point == "summonr:bug-scan-tuned":
+    elif entry_point == "summonr:bug-scan-tuned":
         cmd = [str(bins["summonr"]), "checker", "bug-scan-tuned", str(patch_path)]
         if root_arg is not None:
             cmd += ["--repo", str(root_arg)]
-        return cmd
-    if entry_point == "scry:verify":
+    elif entry_point == "scry:verify":
         cmd = [str(bins["scry"]), "verify", "--diff", str(patch_path)]
         if root_arg is not None:
             cmd += ["--root", str(root_arg)]
-        return cmd
-    if entry_point == "scry:gate-diff":
+    elif entry_point == "scry:gate-diff":
         cmd = [str(bins["scry"]), "gate-diff", "--diff", str(patch_path), "--wards", str(WARDS_PROFILE)]
         if root_arg is not None:
             cmd += ["--root", str(root_arg)]
-        return cmd
-    if entry_point == "leyline:taint":
+    elif entry_point == "leyline:taint":
         cmd = [str(bins["leyline"]), "taint", "--diff", str(patch_path)]
         if root_arg is not None:
             cmd += ["--root", str(root_arg)]
-        return cmd
-    if entry_point == "leyline:flow":
+    elif entry_point == "leyline:flow":
         cmd = [str(bins["leyline"]), "flow", "--diff", str(patch_path)]
         if root_arg is not None:
             cmd += ["--root", str(root_arg)]
-        return cmd
-    raise ValueError(f"unknown entry point {entry_point}")
+    else:
+        raise ValueError(f"unknown entry point {entry_point}")
+    if manifest_path is not None:
+        cmd += ["--root-manifest", str(manifest_path)]
+    return cmd
 
 
-def invoke_reader(entry_point: str, bins: dict[str, Path], patch_path: Path, root_arg: Path | None) -> tuple[dict | None, str]:
-    cmd = build_cmd(entry_point, bins, patch_path, root_arg)
+def invoke_reader(
+    entry_point: str,
+    bins: dict[str, Path],
+    patch_path: Path,
+    root_arg: Path | None,
+    manifest_path: Path | None = None,
+) -> tuple[dict | None, str]:
+    cmd = build_cmd(entry_point, bins, patch_path, root_arg, manifest_path)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -230,9 +268,25 @@ def evaluate_cell(
             if not isinstance(files, list) or not files:
                 c2_ok = False
                 details.append("C2a_missing_files(pending=fail)")
-            elif not all(f.get("scanned") is True for f in files if isinstance(f, dict)):
-                c2_ok = False
-                details.append("C2a_scanned_not_true")
+            else:
+                # R19a: unscanned non-code files report scanned=false with a non-null hash
+                # (verified equal to git by C3a); every other positive file must report scanned=true.
+                unscanned_allowed = set(meta.get("unscanned_noncode_paths") or [])
+                for f in files:
+                    if not isinstance(f, dict):
+                        continue
+                    fpath = str(f.get("path", ""))
+                    if fpath in unscanned_allowed:
+                        if f.get("scanned") is not False:
+                            c2_ok = False
+                            details.append(f"C2a_expected_unscanned({fpath})")
+                        if f.get("post_image_sha256") is None:
+                            c2_ok = False
+                            details.append(f"C2a_unscanned_null_sha256({fpath})")
+                    else:
+                        if f.get("scanned") is not True:
+                            c2_ok = False
+                            details.append(f"C2a_scanned_not_true({fpath})")
             canary = meta.get("canary_rule")
             hits = obj.get("rule_hits") or []
             if canary and not any(isinstance(h, dict) and h.get("rule_id") == canary for h in hits):
@@ -379,9 +433,14 @@ def main() -> int:
                     shutil.rmtree(work_base)
                 work_base.mkdir(parents=True)
                 root_arg, chmod_restore = prepare_mode_root(cdir, meta, mode, work_base)
+                manifest_path: Path | None = None
+                if mode == "rooted" and root_arg is not None:
+                    # R15: write git ls-tree -r --full-tree manifest outside root
+                    manifest_src = (cdir / "root_true") if meta.get("root_manifest_partial") else (cdir / "root")
+                    manifest_path = generate_root_manifest(manifest_src, work_base / "root.manifest")
                 try:
                     for ep, family in ENTRY_POINTS:
-                        obj, err = invoke_reader(ep, bins, patch_path, root_arg)
+                        obj, err = invoke_reader(ep, bins, patch_path, root_arg, manifest_path)
                         row = evaluate_cell(suite, cid, meta, ep, family, mode, obj, err, oracle_inv, c3a_hashes, strict_set)
                         rows.append(row)
                 finally:
@@ -529,7 +588,88 @@ def run_self_tests() -> int:
     )
     assert r_nm_scanned["c3a_gate"] == "FAIL", f"C3a name-mismatch with scanned=True and missing m.py must FAIL: {r_nm_scanned}"
 
-    print("OK: run.py self-tests PASSED (C3 multiset, C3a null-hash + name-mismatch, format refusal).")
+    # R15 self-test: --root-manifest <path> is passed to all 6 entry points when set and omitted when None
+    fake_bins = {"summonr": Path("/bin/summonr"), "scry": Path("/bin/scry"), "leyline": Path("/bin/leyline")}
+    m_path = Path("/tmp/fake.manifest")
+    for ep, _ in ENTRY_POINTS:
+        cmd_with = build_cmd(ep, fake_bins, Path("p.diff"), Path("r"), m_path)
+        assert "--root-manifest" in cmd_with and str(m_path) in cmd_with, f"R15 missing --root-manifest for {ep}: {cmd_with}"
+        cmd_without = build_cmd(ep, fake_bins, Path("p.diff"), None, None)
+        assert "--root-manifest" not in cmd_without, f"R15 unexpected --root-manifest in rootless for {ep}: {cmd_without}"
+
+    # R19a self-test: unscanned non-code file on R19 positive expects scanned=False + matching non-null hash;
+    # scanned=False + null hash, scanned=True on that file, or scanned=False on any other positive file must FAIL.
+    r19_meta = {
+        "applier": "git",
+        "canary_rule": "corpus_canary_rs",
+        "unscanned_noncode_paths": ["docs/metrics.json"],
+        "positive_clear": [{"reader": "summonr", "modes": ["rooted"]}],
+    }
+    r19_inv = [{"path": "docs/metrics.json"}, {"path": "src/lib.rs"}]
+    r19_hashes = {"docs/metrics.json": "aaa111", "src/lib.rs": "bbb222"}
+    r19_pass = evaluate_cell(
+        "C2", "positive-r19-long-noncode-unreachable", r19_meta, "summonr:bug-scan", "summonr", "rooted",
+        {
+            "verdict": "clear",
+            "reasons": [],
+            "rule_hits": [{"rule_id": "corpus_canary_rs"}],
+            "files": [
+                {"path": "docs/metrics.json", "section_count": 1, "scanned": False, "post_image_sha256": "aaa111"},
+                {"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "bbb222"},
+            ],
+        },
+        "", r19_inv, r19_hashes, set(),
+    )
+    assert r19_pass["overall"] == "PASS" and r19_pass["c2_gate"] == "PASS" and r19_pass["c3a_gate"] == "PASS", f"R19a valid unscanned+hash must PASS: {r19_pass}"
+
+    r19_null = evaluate_cell(
+        "C2", "positive-r19-long-noncode-unreachable", r19_meta, "summonr:bug-scan", "summonr", "rooted",
+        {
+            "verdict": "clear",
+            "reasons": [],
+            "rule_hits": [{"rule_id": "corpus_canary_rs"}],
+            "files": [
+                {"path": "docs/metrics.json", "section_count": 1, "scanned": False, "post_image_sha256": None},
+                {"path": "src/lib.rs", "section_count": 1, "scanned": True, "post_image_sha256": "bbb222"},
+            ],
+        },
+        "", r19_inv, r19_hashes, set(),
+    )
+    assert r19_null["c2_gate"] == "FAIL" and r19_null["c3a_gate"] == "FAIL", f"R19a scanned=False+null hash must FAIL: {r19_null}"
+
+    r19_code_unscanned = evaluate_cell(
+        "C2", "positive-r19-long-noncode-unreachable", r19_meta, "summonr:bug-scan", "summonr", "rooted",
+        {
+            "verdict": "clear",
+            "reasons": [],
+            "rule_hits": [{"rule_id": "corpus_canary_rs"}],
+            "files": [
+                {"path": "docs/metrics.json", "section_count": 1, "scanned": False, "post_image_sha256": "aaa111"},
+                {"path": "src/lib.rs", "section_count": 1, "scanned": False, "post_image_sha256": "bbb222"},
+            ],
+        },
+        "", r19_inv, r19_hashes, set(),
+    )
+    assert r19_code_unscanned["c2_gate"] == "FAIL", f"R19a scanned=False on code file must FAIL C2a: {r19_code_unscanned}"
+
+    normal_pos_meta = {
+        "applier": "git",
+        "canary_rule": "corpus_canary_rs",
+        "positive_clear": [{"reader": "summonr", "modes": ["rooted"]}],
+    }
+    r_other_unscanned = evaluate_cell(
+        "C2", "positive-clean-rust-edit", normal_pos_meta, "summonr:bug-scan", "summonr", "rooted",
+        {
+            "verdict": "clear",
+            "reasons": [],
+            "rule_hits": [{"rule_id": "corpus_canary_rs"}],
+            "files": [{"path": "src/lib.rs", "section_count": 1, "scanned": False, "post_image_sha256": "deadbeef"}],
+        },
+        "", one_inv, {"src/lib.rs": "deadbeef"}, set(),
+    )
+    assert r_other_unscanned["c2_gate"] == "FAIL", f"R19a scanned=False on normal positive file must FAIL C2a: {r_other_unscanned}"
+
+    print("OK: run.py self-tests PASSED (C3 multiset, C3a null-hash + name-mismatch, format refusal, R15 --root-manifest, R19a unscanned non-code).")
     return 0
 
 

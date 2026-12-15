@@ -1,0 +1,20 @@
+id = "shared-s1-rust-second-inner-cfg"
+checker = "scry"
+round = 9
+finding = "S1"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S1 tightened: second file-level inner attribute #![cfg(unix)] after #![allow(dead_code)] -> code_reach_unproven."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven"]

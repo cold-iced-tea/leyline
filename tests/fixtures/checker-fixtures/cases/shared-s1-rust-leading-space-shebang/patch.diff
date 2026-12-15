@@ -1,0 +1,8 @@
+diff --git a/src/s1_case.rs b/src/s1_case.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f6fa05c4ddba59b3f4e4ba513eef1dc2f35835b
+--- /dev/null
++++ b/src/s1_case.rs
+@@ -0,0 +1,2 @@
++ #! [x]
++pub fn f() { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); } }

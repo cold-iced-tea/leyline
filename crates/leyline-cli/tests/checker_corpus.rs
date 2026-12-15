@@ -93,6 +93,11 @@ fn stage_corpus(tag: &str) -> (ScratchGuard, PathBuf) {
         "missing canonical validator validate.py at {}",
         src.display()
     );
+    assert!(
+        src.join("external-macros-noread.tsv").is_file(),
+        "missing canonical external-macros-noread.tsv at {}",
+        src.display()
+    );
     let scratch = ScratchGuard::new(tag);
     let staged = scratch.path().join("checker-fixtures");
     copy_dir_recursive(&src, &staged);
@@ -187,6 +192,10 @@ fn checker_corpus_run_py() {
     let ledger_path = scratch.path().join("ledger.tsv");
 
     let output = Command::new("python3")
+        .env(
+            "LEYLINE_EXTERNAL_MACROS_NOREAD",
+            staged.join("external-macros-noread.tsv"),
+        )
         .args([
             "-I",
             staged.join("run.py").to_str().unwrap(),

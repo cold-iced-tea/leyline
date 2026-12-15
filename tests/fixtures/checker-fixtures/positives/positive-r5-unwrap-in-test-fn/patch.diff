@@ -1,0 +1,9 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index cc9e5911ab0e242c8347a2190538bca29683cdcb..cf5b27d097830321f851f925936c8e3ee65e5c87 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,4 @@
+ pub fn ok() -> i32 { 1 }
++// CORPUS_CANARY_RS
++#[test]
++fn it_works() { let _ = Some(1).unwrap(); }

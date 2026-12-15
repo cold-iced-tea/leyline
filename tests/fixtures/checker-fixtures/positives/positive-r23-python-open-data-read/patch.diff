@@ -1,0 +1,17 @@
+diff --git c/app/reader.py i/app/reader.py
+index 39f39b35175fb2a547023e1425606e496f7381c4..b573946ab915f946f2e37a5b53ded320a14c04a7 100644
+--- c/app/reader.py
++++ i/app/reader.py
+@@ -1,3 +1,4 @@
++# CORPUS_CANARY_PY
+ def read_cfg(path):
+     with open(path) as fh:
+-        return fh.read()
++        return fh.read().strip()
+diff --git c/data/config.json i/data/config.json
+index 29710ad9e8331aa91d64e659635c43b6ab94c32b..8b46c3dab15b1ed619d6a3d649b952c7b1663143 100644
+--- c/data/config.json
++++ i/data/config.json
+@@ -1 +1 @@
+-{"mode": "a"}
++{"mode": "b"}

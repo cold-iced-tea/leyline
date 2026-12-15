@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 2f31d86d692f2c85587af7a564ae9e8923c27264..541fca5e04cc3498f562d7aa35908d5b70bef2cd 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,5 +2,5 @@
+ mod m;
+ pub mod child {
+     use super::*;
+-    pub fn run(a: i32) -> i32 { a }
++    pub fn run(a: i32) -> i32 { assert_eq!(a, a); a }
+ }

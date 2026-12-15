@@ -1,0 +1,10 @@
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index ca1ba4fcdbacf48bdcd3c9df788cbce7c918d840..8a50c2013ec73543eae261fc327182c531b3ee71 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -1,4 +1,4 @@
+ #[path = "../../fixtures/shadow.rs"]
+ #[macro_use]
+ mod shadow;
+-pub fn check(a: i32) -> i32 { a }
++pub fn check(a: i32) -> i32 { assert_eq!(a, a); a }

@@ -1,0 +1,3 @@
+[workspace]
+members = ["outer_only"]
+resolver = "2"

@@ -1,0 +1,24 @@
+id = "shared-r12-nested-workspace-edition-lock"
+checker = "scry"
+round = 9
+finding = "R12"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R12: nested workspace inner crate uses edition 2018 despite outer workspace 2021 + stray outer lock -> parse_error."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

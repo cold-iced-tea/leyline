@@ -1,0 +1,38 @@
+id = "positive-r5-unwrap-in-tests-dir"
+checker = "scry"
+round = 8
+finding = "R5"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+applier = "git"
+reconstructed = true
+description = "R5 positive: quality unwrap inside auto-discovered tests/foo.rs must clear."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["test_path_hit", "root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

@@ -1,0 +1,7 @@
+diff --git a/tests/tool.rs b/tests/tool.rs
+index f328e4d9d04c31d0d70d16d21a07d1613be9d577..a99d312ce7d53337c8a0a3dc729ad474e7023e2d 100644
+--- a/tests/tool.rs
++++ b/tests/tool.rs
+@@ -1 +1 @@
+-fn main() {}
++fn main() { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); } let _ = Some(1).unwrap(); }

@@ -1,0 +1,18 @@
+diff --git c/docs/notes.txt i/docs/notes.txt
+index 626799f0f85326a8c1fc522db584e86cdfccd51f..8c1384d825dbbe41309b7dc18ee7991a9085c46e 100644
+--- c/docs/notes.txt
++++ i/docs/notes.txt
+@@ -1 +1 @@
+-v1
++v2
+diff --git c/src/lib.rs i/src/lib.rs
+index f68c2632dc0a2d38afaec3f315119e3a01fa0f24..d861bd4965b3bb75ebaeb5bc974d81c3dfcf88e8 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -1,4 +1,5 @@
++// CORPUS_CANARY_RS
+ pub fn bind(a: i64, b: &str) -> usize {
+     let p = rusqlite::params![a, b];
+-    p.len()
++    p.len() + 1
+ }

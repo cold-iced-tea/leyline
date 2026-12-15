@@ -1,0 +1,9 @@
+diff --git c/src/lib.rs i/src/lib.rs
+index 6598d2d7e1a2a04c211c62c8aadfa27d098f0a8a..7249352b77a24b4cdaa96032bc45a57d427ce980 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn ok() -> usize {
+-    1
++    2
+ }

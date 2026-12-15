@@ -1,0 +1,40 @@
+id = "positive-r23-rust-params-noread-noncode"
+checker = "scry"
+round = 10
+finding = "R23"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+unscanned_noncode_paths = ["docs/notes.txt"]
+applier = "git"
+reconstructed = true
+description = "R23 positive: pinned rusqlite::params![a, b] is listed in external-macros-noread.tsv, so editing docs/notes.txt and src/lib.rs clears in rooted mode."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["code_reach_unproven", "macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing", "code_reach_unproven"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

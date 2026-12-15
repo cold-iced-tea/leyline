@@ -1,0 +1,24 @@
+id = "shared-r17-non-utf8-byte-lossy"
+checker = "scry"
+round = 9
+finding = "R17"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R17: invalid UTF-8 byte 0xff in src/lib.rs requires encoding_unverified, scanned=false, exact post-image hash."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["encoding_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

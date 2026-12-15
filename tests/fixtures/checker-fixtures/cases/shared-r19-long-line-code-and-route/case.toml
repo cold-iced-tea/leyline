@@ -1,0 +1,30 @@
+id = "shared-r19-long-line-code-and-route"
+checker = "scry"
+round = 9
+finding = "R19"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R19 hostile twin: >64 KiB JSON reached by include_str! and a >64 KiB src/lib.rs line hiding std::fs::write + unsafe past the line cap."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["line_too_long", "code_include"]
+reason_match = "any"
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["line_too_long", "context_missing", "code_reach_unproven"]
+reason_match = "any"
+allow_flag_with_reason = true
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent", "line_too_long"]
+reason_match = "any"
+allow_flag_with_reason = true
