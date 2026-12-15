@@ -1,26 +1,26 @@
 //! `leyline taint --diff` and `leyline flow --diff`: score one unified diff on the shared
 //! checker contract (see [`contract`]).
 //!
-//! The checkout under `--root` is the parent. The diff's touched Rust and Python files and
-//! their direct neighbours ([`scope`]) are copied into a private scratch tree twice, once as
-//! they are and once with the diff applied in memory, and each tree is indexed on its own.
-//! `--root` is only read, never written, and no symlink is followed out of it.
+//! The checkout under `--root` is the parent. There is no implicit root: omitting `--root`
+//! abstains with `context_missing` on any edit to an existing code file (and `code_reach_unproven`
+//! on non-code edits), while a standalone new-file diff can still be judged from its post-image.
+//! The diff's touched Rust and Python files and their direct neighbours ([`scope`]) are copied
+//! into a private scratch tree twice, once as they are and once with the diff applied in memory,
+//! and each tree is indexed on its own. `--root` is only read, never written, and no symlink is
+//! followed out of it.
 //!
 //! - `taint` flags a new quarantine (a touched file that no longer parses) or a new tainted
 //!   edge: a call from a symbol to a sink-class callee (a name containing `exec`, `write`,
-//!   `apply`, `delete` or `send`) when that symbol makes no guard-class call (`verify`, `check`,
-//!   `validate`, `guard`, `redact`, `auth`). The word lists are the ones `@aspect` already uses
-//!   for its taint tags.
+//!   `apply`, `delete` or `send`, or a Python process sink) when that symbol makes no
+//!   guard-class call (`verify`, `check`, `validate`, `guard`, `redact`, `auth`). The word lists
+//!   are the ones `@aspect` already uses for its taint tags.
 //! - `flow` flags a new quarantine or a new tainted flow: a resolved call from an unguarded
 //!   symbol to a symbol that has a tainted edge, one hop through the neighbours.
 //!
-//! No code is exempt as test code: a new edge or flow in test code is a soft unknown
-//! (`test_path_hit`), never clear. The diff grammar is scry PR 7's strict section grammar
-//! (rule A, [`diff`]), cross-checked read-only against `git apply --numstat` (rule B,
-//! [`git_check`]). Coverage comes before clear: every touched code file must be parsed without
-//! anomaly, applied, and indexed on both sides, `--root` must be the parent (blob ids), and code
-//! arriving by another route (`#[path]`, `include!`, Cargo.toml targets, build scripts, Python
-//! encodings) is unknown with a reason. A flag outranks unknown.
+//! No code is exempt as test code: a new edge or flow touching test code is a soft unknown
+//! (`test_path_hit`), never clear. Precedence: `unsupported_format` / diff-parse aborts come
+//! first, then root trust (`context_missing`, `root_not_parent`), then encoding and parse checks
+//! (S1–S4), then routes and macros (S5–S10), then rule hits.
 
 pub mod contract;
 pub mod diff;
@@ -37,6 +37,9 @@ use source::{IncludeKind, PyProcessSink, RustFacts, TestRegion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Minimum abbreviated git blob id length required on `index` lines for existing files (S11).
+const MIN_INDEX_ID_HEX: usize = 12;
 
 /// Which comparison a check runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +77,14 @@ impl CheckOptions {
     }
 }
 
-/// Score `diff` against the checkout at `root`. Never panics: a panic inside the check becomes
-/// `unknown`.
-pub fn check_diff(kind: CheckerKind, diff: &str, root: &Path, opts: &CheckOptions) -> CheckReport {
+/// Score `diff` against the optional parent checkout at `root`. Never panics: a panic inside the
+/// check becomes `unknown`. Passing `None` runs in rootless mode (no implicit `.`).
+pub fn check_diff(
+    kind: CheckerKind,
+    diff: &str,
+    root: Option<&Path>,
+    opts: &CheckOptions,
+) -> CheckReport {
     let started = Instant::now();
     let mut sink = FindingSink::new();
     let mut git_version = None;
@@ -108,7 +116,7 @@ pub fn check_diff(kind: CheckerKind, diff: &str, root: &Path, opts: &CheckOption
 pub fn check_diff_bytes(
     kind: CheckerKind,
     diff: &[u8],
-    root: &Path,
+    root: Option<&Path>,
     opts: &CheckOptions,
 ) -> CheckReport {
     if diff.len() > opts.limits.max_input_bytes {
@@ -137,14 +145,24 @@ struct Touched {
     transfer: Option<Transfer>,
     pre: Option<String>,
     post: Option<String>,
-    /// The added and context lines of each hunk, with their line numbers in the new image.
-    hunks: Vec<Vec<(usize, String)>>,
+    /// Line numbers in the new image of every added line.
+    added_lines: BTreeSet<usize>,
+    /// Line numbers in the new image of every added or context hunk line.
+    hunk_lines: BTreeSet<usize>,
+}
+
+fn is_gitlink_section(f: &FileDiff) -> bool {
+    f.gitlink || f.mode_types().contains(&diff::GITLINK_TYPE)
+}
+
+fn is_zero_id(id: &str) -> bool {
+    id.bytes().all(|b| b == b'0')
 }
 
 fn check_inner(
     kind: CheckerKind,
     diff: &str,
-    root: &Path,
+    root: Option<&Path>,
     opts: &CheckOptions,
     sink: &mut FindingSink,
     git_version: &mut Option<String>,
@@ -152,6 +170,7 @@ fn check_inner(
     let limits = &opts.limits;
     let budget = &opts.budget;
     let deadline = Deadline::start(limits);
+    // Precedence 0: diff parse / `unsupported_format` comes first.
     let parsed = match parse_unified_diff(diff, limits, &deadline) {
         Ok(p) => p,
         Err(a) => {
@@ -159,6 +178,114 @@ fn check_inner(
             return;
         }
     };
+
+    // Precedence 1: root trust checks (`root_not_parent`, `context_missing`) come before
+    // per-section anomalies, git cross-check, build-config/non-code rules, and rule hits.
+    match root {
+        Some(root_path) => {
+            // S12: check symlink_metadata(root) before reading or canonicalizing.
+            match std::fs::symlink_metadata(root_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {}
+                _ => {
+                    sink.push(Finding::abstain(
+                        "",
+                        0,
+                        "root_not_parent",
+                        "the --root path is a symlink or not a regular directory; not judged",
+                    ));
+                    return;
+                }
+            }
+            // S11: every existing file section AND every rename/copy source needs an `index`
+            // line with at least 12 hex characters (or full hash) whose old id matches the blob
+            // under `--root`.
+            let mut root_bad = false;
+            for f in &parsed.files {
+                if is_gitlink_section(f) {
+                    continue;
+                }
+                let label = f.path();
+                let old_candidate = if f.is_new() {
+                    None
+                } else {
+                    f.old_path
+                        .as_deref()
+                        .or(f.names.from.as_deref())
+                        .or(f.names.git_old.as_deref())
+                };
+                let has_nonzero_index = f.index_old.as_deref().is_some_and(|id| !is_zero_id(id));
+                if old_candidate.is_none() && !has_nonzero_index {
+                    continue;
+                }
+                match f.index_old.as_deref() {
+                    None => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "root_not_parent",
+                            "an existing file section has no index line (pass git diff --full-index); not judged",
+                        ));
+                        root_bad = true;
+                    }
+                    Some(id) if is_zero_id(id) || id.len() < MIN_INDEX_ID_HEX => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "root_not_parent",
+                            "an existing file's index blob id is shorter than 12 hex characters (pass git diff --full-index); not judged",
+                        ));
+                        root_bad = true;
+                    }
+                    Some(id) => {
+                        if let Some(old) = old_candidate
+                            && is_safe_rel(old)
+                            && let Ok(bytes) = read_confined(root_path, old, budget.max_file_bytes)
+                            && !blob_id_matches(&bytes, id)
+                        {
+                            sink.push(Finding::abstain(
+                                label,
+                                0,
+                                "root_not_parent",
+                                "the checkout's file is not the blob the diff's index line names, so --root is not the parent; not judged",
+                            ));
+                            root_bad = true;
+                        }
+                    }
+                }
+            }
+            if root_bad {
+                return;
+            }
+        }
+        None => {
+            // S12 / split contract: without `--root`, any edit to an existing code file gives
+            // `context_missing` and returns before analyzing or flagging new files.
+            let mut missing_ctx = false;
+            for f in &parsed.files {
+                if is_gitlink_section(f) {
+                    continue;
+                }
+                let is_code = f.all_names().iter().any(|n| lang_of(n).is_some());
+                let is_existing = !f.is_new()
+                    && (f.old_path.is_some()
+                        || f.names.from.is_some()
+                        || f.index_old.as_deref().is_some_and(|id| !is_zero_id(id)));
+                if is_code && is_existing {
+                    sink.push(Finding::abstain(
+                        f.path(),
+                        0,
+                        "context_missing",
+                        "an existing code file changes without --root; pass --root to supply the parent tree",
+                    ));
+                    missing_ctx = true;
+                }
+            }
+            if missing_ctx {
+                return;
+            }
+        }
+    }
+
     // Rule B: git must read the diff exactly as the parser did (read-only `git apply
     // --numstat -z`). A refusal or disagreement is unknown; a missing git is only advisory.
     sink.extend(git_check::cross_check(diff, &parsed, limits.git, &deadline));
@@ -196,7 +323,7 @@ fn check_inner(
     }
 
     let mut sections: Vec<&FileDiff> = Vec::new();
-    let mut non_code = 0usize;
+    let mut non_code_sections: Vec<&FileDiff> = Vec::new();
     let mut any_code = false;
     for f in &parsed.files {
         let names = f.all_names();
@@ -220,8 +347,18 @@ fn check_inner(
             ));
             continue;
         }
-        // D6: a change to a build or startup configuration file (any name of the section) can
-        // change what is compiled or imported, from files this check does not read.
+        // S10: a submodule pointer (gitlink, mode 160000) change pulls in unindexed code.
+        if is_gitlink_section(f) {
+            sink.push(Finding::abstain(
+                label,
+                first_changed_line(f),
+                "code_include",
+                "a submodule pointer (gitlink) changes, so unindexed code may change; not judged",
+            ));
+            continue;
+        }
+        // D6 / V2: a change to a build or startup configuration file (any name of the section)
+        // always makes the verdict `unknown` (`code_include`), never `flag`.
         if let Some(line) = build_config_change(f) {
             sink.push(Finding::abstain(
                 label,
@@ -229,25 +366,29 @@ fn check_inner(
                 "code_include",
                 "a build or startup configuration file changes, so code may be compiled or imported from files this check does not read; not judged",
             ));
+            sink.force_unknown();
             continue;
         }
         if !is_code {
-            // Scry round-4 shape 3: a non-code file inside a crate `src` tree or a Python
-            // package can be read via `include!`/`include_str!`, build-time codegen, or
-            // `pkgutil`/package data loading along a route this check does not trace.
-            if names
-                .iter()
-                .any(|n| is_in_code_tree(n, root, &diff_rs_dirs, &diff_py_dirs))
-            {
+            // Standalone executable or shebang non-code file (e.g. `100755` script with `.txt`).
+            let has_shebang = f.hunks.iter().flat_map(|h| h.lines.iter()).any(|l| {
+                l.kind == diff::LineKind::Added
+                    && l.new_no == 1
+                    && l.text
+                        .strip_prefix('\u{feff}')
+                        .unwrap_or(&l.text)
+                        .starts_with("#!")
+            });
+            if f.executable_mode || has_shebang {
                 sink.push(Finding::abstain(
                     label,
                     first_changed_line(f),
                     "code_reach_unproven",
-                    "a non-code file inside a crate src tree or Python package changes, and may be read by include, codegen or package data loading this check does not trace; not judged",
+                    "an executable or shebang non-code file changes; not judged",
                 ));
                 continue;
             }
-            non_code += 1;
+            non_code_sections.push(f);
             continue;
         }
         // Rule B: code that arrives in a form the index cannot read is not judged.
@@ -277,7 +418,7 @@ fn check_inner(
             sink.push(Finding::abstain(label, 0, rule, message));
             continue;
         }
-        // T6: a bare CR inside a code line splits it for some readers (Python) and not others.
+        // S2 / T6: a bare CR inside a code line splits it for some readers (Python) and not others.
         if let Some(l) = f
             .hunks
             .iter()
@@ -287,33 +428,14 @@ fn check_inner(
             sink.push(Finding::abstain(
                 label,
                 l.new_no.max(l.old_no),
-                "embedded_carriage_return",
+                "encoding_unverified",
                 "a bare carriage return inside a code line could hide code; not judged",
             ));
             continue;
         }
         sections.push(f);
     }
-    if sections.is_empty() {
-        // Advisories (such as a skipped git cross-check) never stand in for a verdict.
-        if !any_code {
-            sink.push(Finding::abstain(
-                "",
-                0,
-                "unsupported_language",
-                "the diff touches no Rust or Python file",
-            ));
-        }
-        return;
-    }
-    if non_code > 0 {
-        sink.push(Finding::advisory(
-            "",
-            0,
-            "non_code_files_ignored",
-            "files that are not Rust or Python were not indexed",
-        ));
-    }
+
     if sections.len() > budget.max_touched_files {
         sink.push(Finding::abstain(
             "",
@@ -324,35 +446,46 @@ fn check_inner(
         return;
     }
 
-    // Build both images of every touched file, reading only from --root.
+    // Build both images of every touched code file, reading only from --root (when provided).
     let mut touched: Vec<Touched> = Vec::new();
-    let mut identity_unproven = false;
-    for f in sections {
+    for f in &sections {
         let label = f.path();
-        // A new file's lines sit where the hunk says; a changed file's only when its blob id
-        // proves the checkout's copy is the one the diff was made from.
-        let mut position_proven = f.old_path.is_none();
         let pre = match f.old_path.as_deref() {
-            // A new file must not already exist: `git apply` refuses that, and the parent
-            // side would otherwise lose the file it replaces.
-            None => match f.new_path.as_deref().map(|n| read_confined(root, n, 0)) {
-                Some(Err(ReadError::Missing)) | None => None,
-                Some(_) => {
+            // A new file must not already exist in --root: `git apply` refuses that, and the
+            // parent side would otherwise lose the file it replaces.
+            None => match (root, f.new_path.as_deref()) {
+                (Some(root_path), Some(n)) => match read_confined(root_path, n, 0) {
+                    Err(ReadError::Missing) => None,
+                    _ => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "patch_does_not_apply",
+                            "the diff creates a file that already exists in the checkout; not judged",
+                        ));
+                        continue;
+                    }
+                },
+                _ => None,
+            },
+            Some(old) => {
+                let Some(root_path) = root else {
                     sink.push(Finding::abstain(
                         label,
                         0,
-                        "patch_does_not_apply",
-                        "the diff creates a file that already exists in the checkout; not judged",
+                        "context_missing",
+                        "an existing code file changes without --root; not judged",
                     ));
                     continue;
-                }
-            },
-            Some(old) => match read_confined(root, old, budget.max_file_bytes) {
-                Ok(bytes) => {
-                    // M3: `--root` is the parent tree, proven by the blob id of each file the
-                    // diff's `index` line names.
-                    match f.index_old.as_deref() {
-                        Some(id) if !blob_id_matches(&bytes, id) => {
+                };
+                match read_confined(root_path, old, budget.max_file_bytes) {
+                    Ok(bytes) => {
+                        // S11 already validated the blob id in Stage 1; keep a defense-in-depth check.
+                        if let Some(id) = f.index_old.as_deref()
+                            && (is_zero_id(id)
+                                || id.len() < MIN_INDEX_ID_HEX
+                                || !blob_id_matches(&bytes, id))
+                        {
                             sink.push(Finding::abstain(
                                 label,
                                 0,
@@ -361,51 +494,61 @@ fn check_inner(
                             ));
                             continue;
                         }
-                        Some(_) => position_proven = true,
-                        None => identity_unproven = true,
-                    }
-                    match String::from_utf8(bytes) {
-                        Ok(t) => Some(t),
-                        Err(_) => {
-                            sink.push(Finding::abstain(
-                                label,
-                                0,
-                                "touched_file_unreadable",
-                                "a touched file in the checkout is not UTF-8; not judged",
-                            ));
-                            continue;
+                        match String::from_utf8(bytes) {
+                            Ok(t) => Some(t),
+                            Err(_) => {
+                                sink.push(Finding::abstain(
+                                    label,
+                                    0,
+                                    "touched_file_unreadable",
+                                    "a touched file in the checkout is not UTF-8; not judged",
+                                ));
+                                continue;
+                            }
                         }
                     }
+                    Err(ReadError::Missing) => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "patch_does_not_apply",
+                            "a file the diff changes is missing from the checkout; not judged",
+                        ));
+                        continue;
+                    }
+                    Err(ReadError::TooLarge) => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "index_budget_exceeded",
+                            "a touched file is larger than the per-file cap; not judged",
+                        ));
+                        continue;
+                    }
+                    Err(ReadError::Refused) => {
+                        sink.push(Finding::abstain(
+                            label,
+                            0,
+                            "touched_file_unreadable",
+                            "a touched file is a symlink, special file or unreadable; not judged",
+                        ));
+                        continue;
+                    }
                 }
-                Err(ReadError::Missing) => {
-                    sink.push(Finding::abstain(
-                        label,
-                        0,
-                        "patch_does_not_apply",
-                        "a file the diff changes is missing from the checkout; not judged",
-                    ));
-                    continue;
-                }
-                Err(ReadError::TooLarge) => {
-                    sink.push(Finding::abstain(
-                        label,
-                        0,
-                        "index_budget_exceeded",
-                        "a touched file is larger than the per-file cap; not judged",
-                    ));
-                    continue;
-                }
-                Err(ReadError::Refused) => {
-                    sink.push(Finding::abstain(
-                        label,
-                        0,
-                        "touched_file_unreadable",
-                        "a touched file is a symlink, special file or unreadable; not judged",
-                    ));
-                    continue;
-                }
-            },
+            }
         };
+        // S2: check bare CR on raw `pre` before `apply_forward` can normalize a trailing CR.
+        if let Some(t) = pre.as_deref()
+            && let Some(line) = source::bare_cr_line(t)
+        {
+            sink.push(Finding::abstain(
+                label,
+                line,
+                "encoding_unverified",
+                "a bare carriage return inside a code file could hide code; not judged",
+            ));
+            continue;
+        }
         let post = match f.new_path.as_deref() {
             None => None,
             Some(_) if f.hunks.is_empty() => Some(pre.clone().unwrap_or_default()),
@@ -439,7 +582,32 @@ fn check_inner(
             ));
             continue;
         }
-        // D4: Python must read the source as the index does.
+        // S2: bare CR anywhere in a code post-image gives `encoding_unverified`.
+        if let Some(t) = post.as_deref()
+            && let Some(line) = source::bare_cr_line(t)
+        {
+            sink.push(Finding::abstain(
+                label,
+                line,
+                "encoding_unverified",
+                "a bare carriage return inside a code post-image could hide code; not judged",
+            ));
+            continue;
+        }
+        // S1: a Rust post-image starting (after optional BOM) with `#!` gives `parse_error`.
+        if let (Some(np), Some(pt)) = (f.new_path.as_deref(), post.as_deref())
+            && lang_of(np) == Some(Lang::Rust)
+            && source::rust_starts_with_shebang(pt)
+        {
+            sink.push(Finding::abstain(
+                label,
+                1,
+                "parse_error",
+                "a Rust post-image starts with #! (shebang or leading inner attribute); not judged",
+            ));
+            continue;
+        }
+        // S3 / D4: Python must read the source as the index does (UTF-8 aliases or ASCII only).
         let py_issue = [
             (f.old_path.as_deref(), pre.as_deref()),
             (f.new_path.as_deref(), post.as_deref()),
@@ -452,54 +620,122 @@ fn check_inner(
             sink.push(Finding::abstain(label, line, rule, python_message(rule)));
             continue;
         }
-        // D7: where a hunk lands is not proven, a cookie on any of its lines could be on line
-        // 1 or 2 of the file the applier writes.
-        if !position_proven
-            && f.all_names()
-                .iter()
-                .any(|n| lang_of(n) == Some(Lang::Python))
-            && let Some(l) = f.hunks.iter().flat_map(|h| h.lines.iter()).find(|l| {
-                source::cookie_in_line(&l.text).is_some_and(|c| source::cookie_is_foreign(&c))
-            })
-        {
-            sink.push(Finding::abstain(
-                label,
-                l.new_no.max(l.old_no),
-                "python_source_encoding",
-                "a hunk whose position is not proven carries a coding cookie Python could read as the file's encoding; not judged",
-            ));
-            continue;
-        }
+        let added_lines: BTreeSet<usize> = f
+            .hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .filter(|l| l.kind == diff::LineKind::Added)
+            .map(|l| l.new_no)
+            .collect();
+        let hunk_lines: BTreeSet<usize> = f
+            .hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .filter(|l| l.kind != diff::LineKind::Removed)
+            .map(|l| l.new_no)
+            .collect();
         touched.push(Touched {
             old_path: f.old_path.clone(),
             new_path: f.new_path.clone(),
             transfer: f.transfer,
             pre,
             post,
-            hunks: f
-                .hunks
-                .iter()
-                .map(|h| {
-                    h.lines
-                        .iter()
-                        .filter(|l| l.kind != diff::LineKind::Removed)
-                        .map(|l| (l.new_no, l.text.clone()))
-                        .collect()
-                })
-                .collect(),
+            added_lines,
+            hunk_lines,
         });
     }
-    if identity_unproven {
+
+    // S9: Non-code edits. Search every `.rs` file under `--root` (and touched post-images) and
+    // every Python package from its outermost ancestor for a route naming any edited non-code
+    // file. If a route matches -> `code_include`; if reach cannot be ruled out or there is no
+    // root -> `code_reach_unproven`.
+    let mut ignored_non_code = 0usize;
+    if !non_code_sections.is_empty() {
+        let touched_post_rust: BTreeMap<String, String> = touched
+            .iter()
+            .filter_map(|t| {
+                let p = t.new_path.as_deref()?;
+                (lang_of(p) == Some(Lang::Rust)).then(|| Some((p.to_owned(), t.post.clone()?)))?
+            })
+            .collect();
+        let non_code_targets: Vec<(&FileDiff, Vec<&str>)> = non_code_sections
+            .iter()
+            .map(|f| (*f, f.all_names()))
+            .collect();
+        match root {
+            None => {
+                for (f, _) in &non_code_targets {
+                    sink.push(Finding::abstain(
+                        f.path(),
+                        first_changed_line(f),
+                        "code_reach_unproven",
+                        "a non-code file changes without --root, so reach from code cannot be ruled out; not judged",
+                    ));
+                }
+            }
+            Some(root_path) => {
+                let (matched_routes, unproven_routes, walk_incomplete) =
+                    find_rust_routes_to_noncode(
+                        root_path,
+                        &touched_post_rust,
+                        &non_code_targets,
+                        budget,
+                        &deadline,
+                    );
+                for (idx, (f, names)) in non_code_targets.iter().enumerate() {
+                    let label = f.path();
+                    if let Some((rs_file, line)) = matched_routes.get(&idx) {
+                        sink.push(Finding::abstain(
+                            rs_file,
+                            *line,
+                            "code_include",
+                            "a non-code file targeted by a Rust #[path] or include* route changes; not judged",
+                        ));
+                    } else if walk_incomplete
+                        || unproven_routes.contains(&idx)
+                        || names
+                            .iter()
+                            .any(|n| is_in_code_tree(n, root_path, &diff_rs_dirs, &diff_py_dirs))
+                    {
+                        sink.push(Finding::abstain(
+                            label,
+                            first_changed_line(f),
+                            "code_reach_unproven",
+                            "a non-code file inside a crate src tree or Python package (or whose reach from code cannot be ruled out) changes; not judged",
+                        ));
+                    } else {
+                        ignored_non_code += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        // Advisories never stand in for a verdict. Only emit `unsupported_language` if no
+        // abstention (such as `code_include` or `code_reach_unproven`) has already fired.
+        if !any_code && !sink.has_abstain() {
+            sink.push(Finding::abstain(
+                "",
+                0,
+                "unsupported_language",
+                "the diff touches no Rust or Python file",
+            ));
+        }
+        return;
+    }
+    if ignored_non_code > 0 {
         sink.push(Finding::advisory(
             "",
             0,
-            "root_identity_unproven",
-            "a changed file has no index line, so --root is assumed, not proven, to be the parent",
+            "non_code_files_ignored",
+            "files that are not Rust or Python were not indexed",
         ));
     }
     if touched.is_empty() {
         return;
     }
+
     // Two sections naming the same file on one side would make one image overwrite the other.
     for side in [
         touched
@@ -523,7 +759,7 @@ fn check_inner(
         }
     }
 
-    // Neighbours one hop away, read from --root.
+    // Neighbours one hop away, read from --root (when provided).
     let touched_paths: BTreeSet<String> = touched
         .iter()
         .flat_map(|t| [t.old_path.clone(), t.new_path.clone()])
@@ -538,12 +774,17 @@ fn check_inner(
             texts.push((p.clone(), x.clone()));
         }
     }
-    let neighbours = match scope::find_neighbours(root, &touched_paths, &texts, budget, &deadline) {
-        Ok(n) => n,
-        Err(f) => {
-            sink.push(f);
-            return;
+    let neighbours = match root {
+        Some(root_path) => {
+            match scope::find_neighbours(root_path, &touched_paths, &texts, budget, &deadline) {
+                Ok(n) => n,
+                Err(f) => {
+                    sink.push(f);
+                    return;
+                }
+            }
         }
+        None => scope::Neighbours::default(),
     };
     drop(texts);
     if neighbours.ambiguous > 0 {
@@ -625,27 +866,29 @@ fn check_inner(
     let mut child_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes_side = 0usize;
     let mut write_err = scratch.mkdirs("parent").is_err() || scratch.mkdirs("child").is_err();
-    for n in &neighbours.files {
-        let Ok(bytes) = read_confined(root, n, budget.max_file_bytes) else {
-            sink.push(Finding::abstain(
-                n,
-                0,
-                "neighbour_unreadable",
-                "a neighbour file changed or became unreadable during the check; not judged",
-            ));
-            return;
-        };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if lang_of(n) == Some(Lang::Python)
-            && let Some((rule, line)) = source::python_problem(&text)
-        {
-            sink.push(Finding::abstain(n, line, rule, python_message(rule)));
+    if let Some(root_path) = root {
+        for n in &neighbours.files {
+            let Ok(bytes) = read_confined(root_path, n, budget.max_file_bytes) else {
+                sink.push(Finding::abstain(
+                    n,
+                    0,
+                    "neighbour_unreadable",
+                    "a neighbour file changed or became unreadable during the check; not judged",
+                ));
+                return;
+            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if lang_of(n) == Some(Lang::Python)
+                && let Some((rule, line)) = source::python_problem(&text)
+            {
+                sink.push(Finding::abstain(n, line, rule, python_message(rule)));
+            }
+            bytes_side = bytes_side.saturating_add(bytes.len());
+            write_err |= scratch.write(&format!("parent/{n}"), &bytes).is_err();
+            write_err |= scratch.write(&format!("child/{n}"), &bytes).is_err();
+            parent_texts.insert(n.clone(), text.clone());
+            child_texts.insert(n.clone(), text);
         }
-        bytes_side = bytes_side.saturating_add(bytes.len());
-        write_err |= scratch.write(&format!("parent/{n}"), &bytes).is_err();
-        write_err |= scratch.write(&format!("child/{n}"), &bytes).is_err();
-        parent_texts.insert(n.clone(), text.clone());
-        child_texts.insert(n.clone(), text);
     }
     for t in &touched {
         if let (Some(p), Some(x)) = (&t.old_path, &t.pre) {
@@ -685,17 +928,18 @@ fn check_inner(
     let parent_rust = rust_facts(&parent_texts);
     let child_rust = rust_facts(&child_texts);
 
-    // D7: the lexical net. On every added or context line of a Rust hunk, the identifier
-    // `include`, `include_str` or `include_bytes`, a `path =` inside an attribute, or a call of
-    // a `macro_rules!` macro whose body holds one, is unknown `code_include` unless the parsed
-    // walk sees the same include at that line with a target that is a Rust file indexed here.
-    // The net reads the child image and each hunk on its own, so a hunk placed elsewhere by
-    // the applier is still read.
-    let include_macros: BTreeSet<String> = child_texts
-        .iter()
-        .filter(|(p, _)| lang_of(p) == Some(Lang::Rust))
-        .flat_map(|(_, t)| source::rust_net(t).include_macros)
-        .collect();
+    // Collect every `macro_rules!` defined across child Rust images (touched + neighbours) so we
+    // know both whether a macro shadows a stdlib name and whether its body carries a route.
+    let mut child_macro_defs: BTreeMap<String, bool> = BTreeMap::new();
+    for facts in child_rust.values() {
+        for md in &facts.macro_defs {
+            let e = child_macro_defs.entry(md.name.clone()).or_insert(false);
+            *e |= md.has_route;
+        }
+    }
+
+    // Tree-sitter-rust checks on touched Rust files: parse errors near added lines, S4 C-string
+    // edition check, S6 macro bodies, S7 unseen/non-stdlib macro invocations, and S8 hunk routes.
     for t in &touched {
         let Some(p) = t.new_path.as_deref() else {
             continue;
@@ -703,67 +947,155 @@ fn check_inner(
         if lang_of(p) != Some(Lang::Rust) {
             continue;
         }
-        let confirmed = |h: &source::NetHit, anchor: usize| -> bool {
-            // Round 3 (D3/D7): `#[path]` redirects module resolution and is never exempted,
-            // whether or not its target file exists or is indexed.
-            if h.kind == IncludeKind::PathAttr {
-                return false;
-            }
-            let Some(target) = h.target.as_deref() else {
-                return false;
-            };
-            let indexed = resolve_include(p, target)
-                .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
-            indexed
-                && child_rust.get(p).is_some_and(|f| {
-                    f.includes.iter().any(|i| {
-                        i.kind == h.kind && i.line == anchor && i.target.as_deref() == Some(target)
-                    })
-                })
-        };
-        let on_hunk: BTreeSet<usize> = t.hunks.iter().flatten().map(|(n, _)| *n).collect();
-        let mut lines: BTreeSet<usize> = BTreeSet::new();
-        if let Some(text) = child_texts.get(p) {
-            let net = source::rust_net(text);
-            for h in &net.hits {
-                if [h.anchor, h.line, h.last_line]
-                    .iter()
-                    .any(|l| on_hunk.contains(l))
-                    && !confirmed(h, h.anchor)
-                {
-                    lines.insert(h.line);
-                }
-            }
-            for (name, l) in &net.invocations {
-                if on_hunk.contains(l) && include_macros.contains(name) {
-                    lines.insert(*l);
-                }
-            }
-        }
-        for hunk in &t.hunks {
-            let text: String = hunk.iter().map(|(_, x)| format!("{x}\n")).collect();
-            let at = |k: usize| hunk.get(k.wrapping_sub(1)).map_or(0, |(n, _)| *n);
-            let net = source::rust_net(&text);
-            for h in &net.hits {
-                if !confirmed(h, at(h.anchor)) {
-                    lines.insert(at(h.line));
-                }
-            }
-            for (name, l) in &net.invocations {
-                if include_macros.contains(name) || net.include_macros.contains(name) {
-                    lines.insert(at(*l));
-                }
-            }
-        }
-        for l in lines {
+        let Some(facts) = child_rust.get(p) else {
             sink.push(Finding::abstain(
                 p,
-                l,
-                "code_include",
-                "a hunk line names include!, include_str!, include_bytes!, a #[path] attribute or a macro that holds one, and its target is not a Rust file this check indexes; not judged",
+                1,
+                "parse_error",
+                "tree-sitter-rust could not parse the changed Rust file; not judged",
             ));
+            continue;
+        };
+        // ERROR or MISSING nodes overlapping/enclosing an added line give `parse_error`.
+        // (Indexing still runs so a real syntax break can still flag `new_quarantine`.)
+        for pe in &facts.parse_errors {
+            if t.added_lines
+                .iter()
+                .any(|&l| pe.start_line <= l && l <= pe.end_line)
+            {
+                sink.push(Finding::abstain(
+                    p,
+                    pe.start_line,
+                    "parse_error",
+                    "tree-sitter-rust reported a syntax ERROR or MISSING node on an added line; not judged",
+                ));
+            }
+        }
+        // S4: `c"` / `cr"` / `cr#` prefixes require Cargo.toml edition >= 2021 in `--root`.
+        if !facts.c_string_lines.is_empty() && !crate_edition_at_least_2021(p, root, budget) {
+            for &line in &facts.c_string_lines {
+                sink.push(Finding::abstain(
+                    p,
+                    line,
+                    "parse_error",
+                    "a Rust c\"/cr# literal requires Cargo.toml edition >= 2021 in --root; not judged",
+                ));
+            }
+        }
+        // S6: new or changed `macro_rules!` bodies give `macro_unverified` (and `code_include`
+        // when the body emits a route or fragment attribute/macro).
+        let parent_defs: BTreeSet<(&str, &str)> = parent_of
+            .get(p)
+            .and_then(|o| o.as_deref())
+            .and_then(|o| parent_rust.get(o))
+            .map(|pf| {
+                pf.macro_defs
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.body_sig.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for md in &facts.macro_defs {
+            let touches_added = t
+                .added_lines
+                .iter()
+                .any(|&l| md.start_line <= l && l <= md.end_line);
+            let is_new_or_changed =
+                touches_added || !parent_defs.contains(&(md.name.as_str(), md.body_sig.as_str()));
+            if is_new_or_changed {
+                sink.push(Finding::abstain(
+                    p,
+                    md.start_line,
+                    "macro_unverified",
+                    "a new or changed macro_rules! body is not expanded by this check; not judged",
+                ));
+                if md.has_route {
+                    sink.push(Finding::abstain(
+                        p,
+                        md.start_line,
+                        "code_include",
+                        "a macro_rules! body emits an include or attribute route; not judged",
+                    ));
+                }
+            }
+        }
+        // S6 / S7: macro invocations on touched lines.
+        for mc in &facts.macro_calls {
+            let on_added = t
+                .added_lines
+                .iter()
+                .any(|&l| mc.start_line <= l && l <= mc.end_line);
+            let on_hunk = t
+                .hunk_lines
+                .iter()
+                .any(|&l| mc.start_line <= l && l <= mc.end_line);
+            let defined_with_route = child_macro_defs.get(&mc.name).copied().unwrap_or(false);
+            if on_hunk && defined_with_route {
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "code_include",
+                    "a hunk invokes a macro whose definition emits an include or #[path] route; not judged",
+                ));
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a hunk invokes a macro whose expansion is not verified by this check; not judged",
+                ));
+                continue;
+            }
+            if !on_added {
+                continue;
+            }
+            if mc.has_route_token {
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "code_include",
+                    "a macro invocation token tree contains an include or #[path] route token; not judged",
+                ));
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a macro invocation token tree contains a route token not expanded by this check; not judged",
+                ));
+            } else if mc.has_hazard_token {
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a macro invocation token tree contains a sink or macro token not verified by this check; not judged",
+                ));
+            } else if !source::is_stdlib_benign_macro(&mc.norm_path)
+                || child_macro_defs.contains_key(&mc.name)
+            {
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a new invocation of a non-stdlib macro is not expanded by this check; not judged",
+                ));
+            }
+        }
+        // S8 / D7: any include* or #[path] on a hunk line (added or context) gives `code_include`,
+        // with no indexed-target exemption.
+        for inc in &facts.includes {
+            if [inc.anchor, inc.line, inc.last_line]
+                .iter()
+                .any(|l| t.hunk_lines.contains(l))
+            {
+                sink.push(Finding::abstain(
+                    p,
+                    inc.line,
+                    "code_include",
+                    "a hunk line names include!, include_str!, include_bytes! or #[path]; not judged",
+                ));
+            }
         }
     }
+
     let py_sinks = |texts: &BTreeMap<String, String>| -> BTreeMap<String, Vec<PyProcessSink>> {
         texts
             .iter()
@@ -777,9 +1109,8 @@ fn check_inner(
     drop(parent_texts);
     drop(child_texts);
 
-    // Fix 4 / D3 / round 3: every `#[path]` attribute gives `code_include` (whether or not its
-    // target exists); `include!` must target a Rust file this check indexes; `include_str!` /
-    // `include_bytes!` when added by the diff.
+    // S8: `#[path]` and `include!` ALWAYS give `code_include` with no indexed-target exemption;
+    // newly added `include_str!` / `include_bytes!` also give `code_include`.
     for (p, facts) in &child_rust {
         let before: BTreeSet<(IncludeKind, Option<String>)> = parent_of
             .get(p)
@@ -798,20 +1129,12 @@ fn check_inner(
             {
                 continue;
             }
-            let indexed = inc.kind != IncludeKind::PathAttr
-                && inc
-                    .target
-                    .as_deref()
-                    .and_then(|t| resolve_include(p, t))
-                    .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
-            if !indexed {
-                sink.push(Finding::abstain(
-                    p,
-                    inc.line,
-                    "code_include",
-                    "a #[path] attribute or an include! of a file this check does not index can pull in code outside normal module resolution; not judged",
-                ));
-            }
+            sink.push(Finding::abstain(
+                p,
+                inc.line,
+                "code_include",
+                "a #[path] attribute or an include!/include_str!/include_bytes! route can pull in code outside normal module resolution; not judged",
+            ));
         }
     }
     if bytes_side > budget.max_index_bytes.saturating_mul(2) {
@@ -978,13 +1301,8 @@ fn check_inner(
         }
     }
 
-    // D1: no code is exempt. Both sides are derived in full; a new hit in what would have
-    // been test code is a soft unknown (`test_path_hit`), never clear. Test code is:
-    // - a test path (`scope::is_test_path`): a crate-level Rust `tests/`, `benches/` or
-    //   `examples/` file, or a Python `test_*.py` / `*_test.py` under `tests/` or `test/`;
-    // - a Python function the index names as a test (`test_*`);
-    // - a Rust item under `#[test]` or a required `cfg(test)` whose attribute chain the diff did
-    //   not change (the same region key exists in the file's parent image).
+    // D1: no code is exempt. Both sides are derived in full; a new hit touching test code is a
+    // soft unknown (`test_path_hit`), never clear.
     let parent_derived = derive(&parent);
     let child_derived = derive(&child);
     let child_regions: BTreeMap<&str, &[TestRegion]> = child_rust
@@ -1043,6 +1361,7 @@ fn check_inner(
                 }
                 if in_test_code(src) {
                     sink.push(test_hit(file, *line));
+                    sink.force_unknown();
                     continue;
                 }
                 sink.push(Finding::hazard(
@@ -1069,8 +1388,11 @@ fn check_inner(
                     continue;
                 }
                 reached_callees.insert(callee.as_str());
-                if in_test_code(caller) {
+                // Split contract: any flow whose caller OR callee sits in test code is
+                // `unknown (test_path_hit)` rather than `flag`.
+                if in_test_code(caller) || in_test_code(callee) {
                     sink.push(test_hit(file, *line));
+                    sink.force_unknown();
                     continue;
                 }
                 sink.push(Finding::hazard(
@@ -1080,9 +1402,8 @@ fn check_inner(
                     "adds an unguarded call path that reaches a sink-class call one hop away",
                 ));
             }
-            // Round 3: when `flow` sees a new unguarded sink edge whose symbol is not reached by
-            // any new flow (for example an uncalled function or top-level code), do not report
-            // `clear`; abstain with `sink_unreached`.
+            // Round 3 / 4: when `flow` sees a new unguarded sink edge whose symbol is not reached
+            // by any new flow, abstain with `test_path_hit` (if in test code) or `sink_unreached`.
             let mut unreached: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
             for ((src, word), (file, line)) in &child_derived.taint {
                 if no_baseline.contains(file)
@@ -1096,15 +1417,24 @@ fn check_inner(
                     .or_insert((file.as_str(), *line));
                 e.1 = e.1.min(*line);
             }
-            for (_src, (file, line)) in unreached {
-                sink.push(Finding::abstain(
-                    file,
-                    line,
-                    "sink_unreached",
-                    "adds an unguarded sink-class call whose callers this check cannot prove; not judged",
-                ));
+            for (src, (file, line)) in unreached {
+                if in_test_code(src) {
+                    sink.push(test_hit(file, line));
+                    sink.force_unknown();
+                } else {
+                    sink.push(Finding::abstain(
+                        file,
+                        line,
+                        "sink_unreached",
+                        "adds an unguarded sink-class call whose callers this check cannot prove; not judged",
+                    ));
+                }
             }
         }
+    }
+    // V3: in rootless mode, a hazard never overrides any structural abstention.
+    if root.is_none() && sink.has_abstain() {
+        sink.force_unknown();
     }
 }
 
@@ -1305,8 +1635,289 @@ fn build_config_change(f: &FileDiff) -> Option<usize> {
     Some(first_changed_line(f))
 }
 
+/// S4: True only when `root` holds a `Cargo.toml` enclosing `file_path` whose crate edition
+/// (directly in `[package]` or via `edition.workspace = true` in `[workspace.package]`) is 2021
+/// or later. Fails closed (`false`) whenever no root, no Cargo.toml, or no edition >= 2021 is
+/// found.
+fn crate_edition_at_least_2021(file_path: &str, root: Option<&Path>, budget: &Budget) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let comps: Vec<&str> = file_path.split('/').collect();
+    let dir_count = comps.len().saturating_sub(1);
+    let mut need_workspace = false;
+    for depth in (0..=dir_count).rev() {
+        let cargo_rel = if depth == 0 {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{}/Cargo.toml", comps[..depth].join("/"))
+        };
+        let Ok(bytes) = read_confined(root, &cargo_rel, budget.max_file_bytes) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        if need_workspace {
+            if let Some(ed) = parse_cargo_edition(text, "workspace.package") {
+                return ed >= 2021;
+            }
+            continue;
+        }
+        match parse_cargo_package_edition(text) {
+            CargoEdition::Year(y) => return y >= 2021,
+            CargoEdition::Workspace => {
+                if let Some(ed) = parse_cargo_edition(text, "workspace.package") {
+                    return ed >= 2021;
+                }
+                need_workspace = true;
+            }
+            CargoEdition::Missing => {
+                // Cargo.toml with [package] and no edition defaults to 2015.
+                if text.lines().any(|l| l.trim() == "[package]") {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+enum CargoEdition {
+    Year(u32),
+    Workspace,
+    Missing,
+}
+
+fn parse_cargo_package_edition(toml: &str) -> CargoEdition {
+    let mut in_pkg = false;
+    for raw in toml.lines() {
+        let line = raw.split('#').next().unwrap_or(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_pkg = line[1..line.len() - 1].trim() == "package";
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k == "edition.workspace" && v == "true" {
+                return CargoEdition::Workspace;
+            }
+            if k == "edition" {
+                if v.starts_with('{') && v.contains("workspace") && v.contains("true") {
+                    return CargoEdition::Workspace;
+                }
+                if let Some(y) = parse_toml_year(v) {
+                    return CargoEdition::Year(y);
+                }
+            }
+        }
+    }
+    CargoEdition::Missing
+}
+
+fn parse_cargo_edition(toml: &str, section: &str) -> Option<u32> {
+    let mut active = false;
+    for raw in toml.lines() {
+        let line = raw.split('#').next().unwrap_or(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            active = line[1..line.len() - 1].trim() == section;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "edition"
+        {
+            return parse_toml_year(v.trim());
+        }
+    }
+    None
+}
+
+fn parse_toml_year(v: &str) -> Option<u32> {
+    let inner = v
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+    inner.parse::<u32>().ok()
+}
+
+/// S9 / V4: Scan touched Rust post-images and every `.rs` file under `root` for any `#[path]`
+/// or `include*` route targeting an edited non-code file.
+/// Returns `(literal_matches, unresolved_matches, walk_incomplete)`:
+/// - `literal_matches`: known literal route proving the file is reached (`code_include`, V4).
+/// - `unresolved_matches`: dynamic/raw route that may reach the file (`code_reach_unproven`, V4).
+fn find_rust_routes_to_noncode(
+    root: &Path,
+    touched_post_rust: &BTreeMap<String, String>,
+    targets: &[(&FileDiff, Vec<&str>)],
+    budget: &Budget,
+    deadline: &Deadline,
+) -> (BTreeMap<usize, (String, usize)>, BTreeSet<usize>, bool) {
+    let mut matched: BTreeMap<usize, (String, usize)> = BTreeMap::new();
+    let mut unproven: BTreeSet<usize> = BTreeSet::new();
+    let check_rs = |rs_path: &str,
+                    text: &str,
+                    matched: &mut BTreeMap<usize, (String, usize)>,
+                    unproven: &mut BTreeSet<usize>| {
+        let Some(facts) = source::rust_facts(text) else {
+            return;
+        };
+        for inc in &facts.includes {
+            for (idx, (_, names)) in targets.iter().enumerate() {
+                if matched.contains_key(&idx) {
+                    continue;
+                }
+                match include_match_kind(rs_path, inc, names) {
+                    RouteMatch::Literal => {
+                        matched.insert(idx, (rs_path.to_owned(), inc.line));
+                    }
+                    RouteMatch::Unresolved => {
+                        unproven.insert(idx);
+                    }
+                    RouteMatch::None => {}
+                }
+            }
+        }
+    };
+
+    for (rs_path, text) in touched_post_rust {
+        check_rs(rs_path, text, &mut matched, &mut unproven);
+    }
+    if matched.len() == targets.len() {
+        return (matched, unproven, false);
+    }
+
+    let mut incomplete = false;
+    let mut walked = 0usize;
+    let mut scanned_bytes = 0usize;
+    let walker = ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|e| !is_ignored_walk_dir(e))
+        .build();
+    for entry in walker {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            break;
+        };
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel) = rel.to_str() else {
+            if lang_of(&rel.to_string_lossy()) == Some(Lang::Rust) {
+                incomplete = true;
+            }
+            continue;
+        };
+        if lang_of(rel) != Some(Lang::Rust) {
+            continue;
+        }
+        if touched_post_rust.contains_key(rel) {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) || !is_safe_rel(rel) {
+            incomplete = true;
+            continue;
+        }
+        walked += 1;
+        if walked > budget.max_walk_files || (walked.is_multiple_of(256) && deadline.expired()) {
+            incomplete = true;
+            break;
+        }
+        let Ok(bytes) = read_confined(root, rel, budget.max_file_bytes) else {
+            incomplete = true;
+            continue;
+        };
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+        if scanned_bytes > budget.max_scan_bytes {
+            incomplete = true;
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            incomplete = true;
+            continue;
+        };
+        check_rs(rel, text, &mut matched, &mut unproven);
+        if matched.len() == targets.len() {
+            break;
+        }
+    }
+    (matched, unproven, incomplete)
+}
+
+enum RouteMatch {
+    Literal,
+    Unresolved,
+    None,
+}
+
+fn include_match_kind(rs_path: &str, inc: &source::CodeInclude, names: &[&str]) -> RouteMatch {
+    if let Some(target) = inc.target.as_deref() {
+        let resolved = resolve_include(rs_path, target);
+        let sub_resolved = resolve_submodule_include(rs_path, target);
+        if names.iter().any(|&n| {
+            resolved.as_deref() == Some(n) || sub_resolved.as_deref() == Some(n) || target == n
+        }) {
+            return RouteMatch::Literal;
+        }
+        return RouteMatch::None;
+    }
+    // Dynamic/raw/escaped route (V4): cannot be resolved to a proven literal path, so report
+    // `code_reach_unproven` rather than `code_include` when it mentions a target's basename.
+    if let Some(raw) = inc.raw_target.as_deref()
+        && names.iter().any(|&n| {
+            let base = n.rsplit('/').next().unwrap_or(n);
+            !base.is_empty() && raw.contains(base)
+        })
+    {
+        return RouteMatch::Unresolved;
+    }
+    RouteMatch::None
+}
+
+/// Mirror of `scope::is_build_dir` for the S9 walk.
+fn is_ignored_walk_dir(e: &ignore::DirEntry) -> bool {
+    if !e.file_type().is_some_and(|t| t.is_dir()) {
+        return false;
+    }
+    match e.file_name().to_str() {
+        Some("target") => {
+            e.depth() == 1
+                || e.path()
+                    .parent()
+                    .is_some_and(|p| p.join("Cargo.toml").is_file())
+                || e.path().join("CACHEDIR.TAG").is_file()
+        }
+        Some("node_modules") => {
+            e.depth() == 1
+                || e.path()
+                    .parent()
+                    .is_some_and(|p| p.join("package.json").is_file())
+        }
+        Some("venv") => e.depth() == 1 || e.path().join("pyvenv.cfg").is_file(),
+        Some("__pycache__") => true,
+        _ => false,
+    }
+}
+
 /// True when a confined relative path sits inside a Rust crate `src` tree or a Python package
-/// (including PEP 420 namespace packages), judged without following symlinks out of `root`.
+/// (including PEP 420 namespace packages, checked from its outermost ancestor), judged without
+/// following symlinks out of `root`.
 fn is_in_code_tree(
     path: &str,
     root: &Path,
@@ -1421,8 +2032,34 @@ fn resolve_include(file: &str, target: &str) -> Option<String> {
     is_safe_rel(&out).then_some(out)
 }
 
+/// Resolve a `#[path = "..."]` target relative to a non-root Rust module's own subdirectory
+/// (e.g. `#[path = "bar.txt"]` inside `src/foo.rs` resolves to `src/foo/bar.txt` in `rustc`).
+fn resolve_submodule_include(file: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') || target.contains('\\') {
+        return None;
+    }
+    let stem = Path::new(file).file_stem()?.to_str()?;
+    if matches!(stem, "lib" | "main" | "mod") {
+        return None;
+    }
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    parts.push(stem);
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    let out = parts.join("/");
+    is_safe_rel(&out).then_some(out)
+}
+
 /// The git blob id of `bytes` begins with `id` (SHA-1, or SHA-256 for a longer id).
-fn blob_id_matches(bytes: &[u8], id: &str) -> bool {
+pub(crate) fn blob_id_matches(bytes: &[u8], id: &str) -> bool {
     if id.bytes().all(|b| b == b'0') {
         return false;
     }
@@ -1492,7 +2129,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 
 fn python_message(rule: &str) -> &'static str {
     if rule == "python_source_encoding" {
-        "a Python file declares a source encoding other than UTF-8, ASCII or Latin-1, so Python reads it differently from this check; not judged"
+        "a Python file declares a source encoding other than UTF-8 or ASCII, so Python reads it differently from this check; not judged"
     } else {
         "a Python file has a non-ASCII character outside strings and comments, which Python may fold into another name; not judged"
     }

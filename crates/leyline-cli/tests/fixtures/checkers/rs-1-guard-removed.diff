@@ -1,4 +1,5 @@
 diff --git a/src/store.rs b/src/store.rs
+index f0dc8b29712e06bb027a43a00e24cfed1b62d73b..1111111111111111111111111111111111111111 100644
 --- a/src/store.rs
 +++ b/src/store.rs
 @@ -1,7 +1,6 @@

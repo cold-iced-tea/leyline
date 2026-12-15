@@ -93,9 +93,9 @@ fn execute(
     about = "On-demand Rust and Python symbol indexer, dependency graph, and claim verifier"
 )]
 struct Cli {
-    /// Repository root directory to index and query.
-    #[arg(long, global = true, default_value = ".")]
-    root: PathBuf,
+    /// Repository root directory to index and query (defaults to '.' for non-checker commands; `taint` and `flow` have no implicit root and return `unknown` `context_missing` on existing-file edits when omitted).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
     /// Path to the SQLite WAL cache database (defaults to ~/.cache/leyline/<hash>.sqlite).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
@@ -301,7 +301,7 @@ fn main() -> Result<ExitCode> {
         } else {
             leyline_core::checker::CheckerKind::Flow
         };
-        return run_diff_checker(kind, diff, &cli.root, cli.orth);
+        return run_diff_checker(kind, diff, cli.root.as_deref(), cli.orth);
     }
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
@@ -375,8 +375,9 @@ fn main() -> Result<ExitCode> {
     {
         anyhow::bail!("task_id must not be empty or whitespace");
     }
+    let cli_root = cli.root.unwrap_or_else(|| PathBuf::from("."));
     let (root_hash, db) = {
-        let root = cli.root.canonicalize()?;
+        let root = cli_root.canonicalize()?;
         let root_hash = leyline_core::stable_path_hash(&root);
         let db = if let Some(path) = cli.db {
             path
@@ -415,7 +416,7 @@ fn main() -> Result<ExitCode> {
         Command::Mcp { .. } => Some(default_marain_format()?),
         _ => None,
     };
-    let mut engine = Engine::open(&cli.root, &db)?;
+    let mut engine = Engine::open(&cli_root, &db)?;
     let emit_with_orth = |text: &str, orth: bool| -> Result<ExitCode> {
         if orth && let Err(e) = leyline_core::marain_codec::decode_orth(text) {
             eprintln!("{e}");
@@ -615,12 +616,12 @@ fn ensure_no_symlink_dir(path: &Path) -> Result<()> {
 /// scratch tree (default `~/.cache/agent-targets`). The tree is removed when the check ends.
 const SCRATCH_DIR_ENV: &str = "LEYLINE_SCRATCH_DIR";
 
-/// `leyline taint|flow --diff FILE --root CHECKOUT`: one JSON verdict on stdout, exit 0 clear,
-/// 1 flag, 3 unknown, 2 usage error (nothing on stdout).
+/// `leyline taint|flow --diff FILE [--root CHECKOUT]`: one JSON verdict on stdout, exit 0 clear,
+/// 1 flag, 3 unknown, 2 usage error (nothing on stdout). There is no implicit `--root`.
 fn run_diff_checker(
     kind: leyline_core::checker::CheckerKind,
     diff: &str,
-    root: &Path,
+    root: Option<&Path>,
     orth: bool,
 ) -> Result<ExitCode> {
     use leyline_core::checker::{CheckOptions, check_diff_bytes, contract::safe_text};
@@ -631,9 +632,21 @@ fn run_diff_checker(
     if orth {
         return usage("emits the JSON checker verdict and cannot run under --orth");
     }
-    let root = match root.canonicalize() {
-        Ok(r) if r.is_dir() => r,
-        _ => return usage("--root is not a readable directory"),
+    // S12: inspect `symlink_metadata(root)` before canonicalizing. A symlinked `--root` is not a
+    // usage error; it flows into `check_diff_bytes` and produces `unknown` (`root_not_parent`).
+    let (check_root, canon_root_for_scratch): (Option<PathBuf>, Option<PathBuf>) = match root {
+        None => (None, None),
+        Some(r) => match fs::symlink_metadata(r) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let canon = r.canonicalize().ok();
+                (Some(r.to_path_buf()), canon)
+            }
+            Ok(meta) if meta.file_type().is_dir() => match r.canonicalize() {
+                Ok(c) if c.is_dir() => (Some(c.clone()), Some(c)),
+                _ => return usage("--root is not a readable directory"),
+            },
+            _ => return usage("--root is not a readable directory"),
+        },
     };
     let mut opts = CheckOptions::new(PathBuf::new());
     let cap = opts.limits.max_input_bytes;
@@ -669,7 +682,9 @@ fn run_diff_checker(
             Err(e) => return usage(&e.to_string()),
         },
     };
-    if resolve_existing_prefix(&opts.scratch_base).starts_with(&root) {
+    if let Some(ref cr) = canon_root_for_scratch
+        && resolve_existing_prefix(&opts.scratch_base).starts_with(cr)
+    {
         return usage("the scratch directory must not be inside --root");
     }
     if fs::create_dir_all(&opts.scratch_base).is_err() {
@@ -684,7 +699,7 @@ fn run_diff_checker(
         }
         Err(_) => return usage("the scratch directory is not a readable directory"),
     }
-    let report = check_diff_bytes(kind, &bytes, &root, &opts);
+    let report = check_diff_bytes(kind, &bytes, check_root.as_deref(), &opts);
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     let _ = writeln!(
         io::stderr(),

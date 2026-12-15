@@ -1,6 +1,9 @@
 //! Facts read from one source image with tree-sitter, for the diff checkers' own rules (never
-//! the index's): Rust test regions and code includes, and Python source the interpreter would
-//! read differently from the index.
+//! the index's): Rust test regions, code includes, macro definitions/invocations, C-string
+//! edition checks, parse errors, and Python source the interpreter would read differently from
+//! the index.
+//!
+//! All Rust reading uses `tree-sitter-rust` directly; there is no hand-written Rust lexer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
@@ -20,7 +23,7 @@ pub struct TestRegion {
 /// How a Rust image pulls in another file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IncludeKind {
-    /// `#[path = "..."]` on a module.
+    /// `#[path = "..."]` on a module (or inside `cfg_attr` / a macro).
     PathAttr,
     /// `include!`.
     Include,
@@ -31,19 +34,149 @@ pub enum IncludeKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CodeInclude {
     pub kind: IncludeKind,
-    /// The literal target, or `None` when it cannot be read statically (a macro argument, an
-    /// escape, a raw string, `cfg_attr`, a module nested in an inline module).
+    /// The plain literal target, or `None` when it cannot be read statically (a macro argument,
+    /// an escape, a raw string, `cfg_attr`, a module nested in an inline module).
     pub target: Option<String>,
+    /// Line of the route keyword (`include*` or `path`), 1-based.
     pub line: usize,
+    /// First line of the enclosing attribute or macro invocation, 1-based.
+    pub anchor: usize,
+    /// Last line the route spans, 1-based.
+    pub last_line: usize,
+    /// Raw source snippet of the target/route (used only for conservative S9 non-code reach
+    /// checks when `target` is `None`).
+    pub raw_target: Option<String>,
+}
+
+/// A `macro_rules!` definition found by `tree-sitter-rust`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroDef {
+    /// Macro name with any leading `r#` stripped.
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    /// True when the macro body contains a route (`include*`, `path =`, a fragment attribute
+    /// `#[$k ...]`, or a fragment macro call `$m!(...)`).
+    pub has_route: bool,
+    /// Compacted source text of the definition (used to detect changed macro bodies vs parent).
+    pub body_sig: String,
+}
+
+/// A Rust `name!(...)` macro invocation found by `tree-sitter-rust`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroCall {
+    /// Normalized leaf macro name (with `::`, `std::`, `core::`, `alloc::`, `r#` stripped).
+    pub name: String,
+    /// Normalized path segments joined by `::` (leading `::` stripped, `r#` stripped per segment).
+    pub norm_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    /// True when the invocation's token tree contains a route token (`include*`, attribute
+    /// `path =`, fragment attribute, or fragment macro).
+    pub has_route_token: bool,
+    /// True when the invocation's token tree contains a hazard token (sink-word identifier,
+    /// `macro_rules`, or an `ERROR`/`MISSING` node).
+    pub has_hazard_token: bool,
+}
+
+/// An `ERROR` or `MISSING` node in the tree-sitter CST (1-based inclusive line span).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseIssue {
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Default)]
 pub struct RustFacts {
     pub regions: Vec<TestRegion>,
     pub includes: Vec<CodeInclude>,
+    pub macro_defs: Vec<MacroDef>,
+    pub macro_calls: Vec<MacroCall>,
+    /// 1-based lines where `c"..."`, `cr"..."`, or `cr#"..."#` appear (S4).
+    pub c_string_lines: Vec<usize>,
+    /// `ERROR` or `MISSING` nodes anywhere in the CST.
+    pub parse_errors: Vec<ParseIssue>,
 }
 
 const MAX_DEPTH: usize = 256;
+
+/// S1: A Rust post-image starting (after an optional UTF-8 BOM) with `#!` gives unknown
+/// `parse_error`, whatever follows. Do not try to tell a shebang from an inner attribute.
+pub fn rust_starts_with_shebang(text: &str) -> bool {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .starts_with("#!")
+}
+
+/// S2: A bare CR (`\r` not immediately followed by `\n`) anywhere in a code image gives unknown
+/// `encoding_unverified`. Returns the 1-based line number of the first bare CR.
+pub fn bare_cr_line(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut line = 1usize;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'\n' => line += 1,
+            b'\r' if bytes.get(i + 1) != Some(&b'\n') => return Some(line),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// S5: Strip a leading `r#` raw-identifier prefix before matching Rust route keys, attribute
+/// names, and macro names.
+pub fn strip_raw_ident(ident: &str) -> &str {
+    ident.strip_prefix("r#").unwrap_or(ident)
+}
+
+/// Standard-library macros whose expansion cannot introduce hidden file routes or hidden sink
+/// calls when their token tree itself holds no hazard or route token (S6/S7). Note: `write!`
+/// and `writeln!` are deliberately excluded because they can perform I/O writes.
+const STDLIB_BENIGN_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "pin",
+    "print",
+    "println",
+    "stringify",
+    "todo",
+    "try",
+    "unimplemented",
+    "unreachable",
+    "vec",
+];
+
+/// True when `norm_path` names a known standard-library benign macro (bare `name` or
+/// `std::name` / `core::name` / `alloc::name`). Callers must still reject if a local
+/// `macro_rules!` shadows the name or if the token tree holds a hazard/route token.
+pub fn is_stdlib_benign_macro(norm_path: &str) -> bool {
+    let bare = norm_path
+        .strip_prefix("std::")
+        .or_else(|| norm_path.strip_prefix("core::"))
+        .or_else(|| norm_path.strip_prefix("alloc::"))
+        .unwrap_or(norm_path);
+    !bare.contains("::") && STDLIB_BENIGN_MACROS.contains(&bare)
+}
 
 fn parser(rust: bool) -> Option<Parser> {
     let mut p = Parser::new();
@@ -60,13 +193,55 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// Normalize a Rust macro/attribute path node by joining its non-comment leaf tokens and
+/// stripping `r#` on each segment (S5). Returns `(norm_path, leaf)`.
+fn normalize_rust_path(n: Node<'_>, text: &str) -> (String, String) {
+    let mut toks = Vec::new();
+    collect_path_leaves(n, text, 0, &mut toks);
+    let joined = toks.concat();
+    let trimmed = joined.strip_prefix("::").unwrap_or(&joined);
+    let segs: Vec<&str> = trimmed
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .map(strip_raw_ident)
+        .collect();
+    let norm = segs.join("::");
+    let leaf = segs.last().copied().unwrap_or("").to_owned();
+    (norm, leaf)
+}
+
+fn collect_path_leaves<'a>(n: Node<'_>, text: &'a str, depth: usize, out: &mut Vec<&'a str>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if matches!(n.kind(), "line_comment" | "block_comment") {
+        return;
+    }
+    if n.child_count() == 0 {
+        let s = text[n.byte_range()].trim();
+        if !s.is_empty() {
+            out.push(s);
+        }
+        return;
+    }
+    let mut c = n.walk();
+    for ch in n.children(&mut c) {
+        collect_path_leaves(ch, text, depth + 1, out);
+    }
+}
+
 /// `test`, or `all(...)` with `test` as a direct conjunct. `any(...)`, `not(...)` and every
-/// other form can compile outside tests.
+/// other form can compile outside tests. Raw `r#` prefixes are stripped first (S5).
 fn cfg_requires_test(expr: &str) -> bool {
+    let expr = strip_raw_ident(expr);
     if expr == "test" {
         return true;
     }
-    let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) else {
+    let Some(inner) = expr
+        .strip_prefix("all(")
+        .or_else(|| expr.strip_prefix("r#all("))
+        .and_then(|s| s.strip_suffix(')'))
+    else {
         return false;
     };
     let mut depth = 0usize;
@@ -76,7 +251,7 @@ fn cfg_requires_test(expr: &str) -> bool {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
-                if &inner[start..i] == "test" {
+                if strip_raw_ident(&inner[start..i]) == "test" {
                     return true;
                 }
                 start = i + 1;
@@ -84,7 +259,7 @@ fn cfg_requires_test(expr: &str) -> bool {
             _ => {}
         }
     }
-    &inner[start..] == "test"
+    strip_raw_ident(&inner[start..]) == "test"
 }
 
 /// `#[test]` or a required `cfg(test)` (outer or inner attribute), on compacted text.
@@ -96,6 +271,7 @@ pub fn is_strict_test_attr(compacted: &str) -> bool {
     else {
         return false;
     };
+    let inner = strip_raw_ident(inner);
     if inner == "test" {
         return true;
     }
@@ -128,10 +304,9 @@ fn is_item(kind: &str) -> bool {
     )
 }
 
-/// Literal string argument of `include!("x")`-style token text, or a `path = "x"` value.
-fn literal(text: &str) -> Option<String> {
+/// Plain (non-raw, non-escaped, non-empty) string literal value from a single literal token.
+fn plain_string_literal(text: &str) -> Option<String> {
     let t = text.trim();
-    let t = t.strip_suffix(',').unwrap_or(t).trim();
     let inner = t.strip_prefix('"')?.strip_suffix('"')?;
     if inner.is_empty() || inner.contains(['"', '\\']) {
         return None;
@@ -139,8 +314,364 @@ fn literal(text: &str) -> Option<String> {
     Some(inner.to_owned())
 }
 
-/// Rust test regions and code includes of one image. `None` when the text cannot be parsed
-/// at all (the index then quarantines it).
+/// True when a string literal token uses a Rust 2021+ C-string prefix (`c"`, `cr"`, `cr#`).
+fn is_c_string_text(raw: &str) -> bool {
+    raw.starts_with("c\"") || raw.starts_with("cr\"") || raw.starts_with("cr#")
+}
+
+/// Flat CST token extracted from a tree-sitter-rust subtree (comments skipped, strings atomic).
+#[derive(Debug, Clone)]
+struct CstTok<'a> {
+    kind: &'static str,
+    text: &'a str,
+    start_byte: usize,
+    end_byte: usize,
+    start_line: usize,
+    end_line: usize,
+}
+
+impl<'a> CstTok<'a> {
+    fn is_ident_like(&self) -> bool {
+        matches!(
+            self.kind,
+            "identifier" | "type_identifier" | "primitive_type" | "field_identifier"
+        )
+    }
+
+    fn is_string_like(&self) -> bool {
+        matches!(
+            self.kind,
+            "string_literal"
+                | "raw_string_literal"
+                | "byte_string_literal"
+                | "raw_byte_string_literal"
+                | "c_string_literal"
+                | "raw_c_string_literal"
+        )
+    }
+}
+
+/// Collect flat CST leaf tokens from `n` while recording any `ERROR`/`MISSING` nodes and
+/// C-string literals (S4). Comments are skipped; string/char/lifetime/metavariable nodes stay
+/// atomic so literal contents are never misread as code.
+fn collect_cst_tokens<'a>(
+    n: Node<'_>,
+    text: &'a str,
+    depth: usize,
+    toks: &mut Vec<CstTok<'a>>,
+    parse_errors: &mut Vec<ParseIssue>,
+    c_string_lines: &mut Vec<usize>,
+    saw_error: &mut bool,
+) {
+    if depth > MAX_DEPTH {
+        *saw_error = true;
+        parse_errors.push(ParseIssue {
+            start_line: n.start_position().row + 1,
+            end_line: n.end_position().row + 1,
+        });
+        return;
+    }
+    if n.is_error() || n.is_missing() {
+        *saw_error = true;
+        parse_errors.push(ParseIssue {
+            start_line: n.start_position().row + 1,
+            end_line: n.end_position().row + 1,
+        });
+    }
+    let kind = n.kind();
+    if matches!(kind, "line_comment" | "block_comment") {
+        return;
+    }
+    if matches!(
+        kind,
+        "string_literal"
+            | "raw_string_literal"
+            | "byte_string_literal"
+            | "raw_byte_string_literal"
+            | "c_string_literal"
+            | "raw_c_string_literal"
+            | "char_literal"
+            | "lifetime"
+            | "metavariable"
+    ) {
+        let slice = &text[n.byte_range()];
+        let start_line = n.start_position().row + 1;
+        let end_line = n.end_position().row + 1;
+        if is_c_string_text(slice) {
+            c_string_lines.push(start_line);
+        }
+        toks.push(CstTok {
+            kind,
+            text: slice,
+            start_byte: n.start_byte(),
+            end_byte: n.end_byte(),
+            start_line,
+            end_line,
+        });
+        return;
+    }
+    if n.child_count() == 0 {
+        let slice = &text[n.byte_range()];
+        if !slice.is_empty() {
+            toks.push(CstTok {
+                kind,
+                text: slice,
+                start_byte: n.start_byte(),
+                end_byte: n.end_byte(),
+                start_line: n.start_position().row + 1,
+                end_line: n.end_position().row + 1,
+            });
+        }
+        return;
+    }
+    let mut c = n.walk();
+    for ch in n.children(&mut c) {
+        collect_cst_tokens(
+            ch,
+            text,
+            depth + 1,
+            toks,
+            parse_errors,
+            c_string_lines,
+            saw_error,
+        );
+    }
+}
+
+/// Detect `c"` / `cr"` / `cr#` sequences even when tree-sitter-rust splits them into an
+/// identifier followed immediately (zero byte gap) by a quote or `#`.
+fn detect_adjacent_c_strings(toks: &[CstTok<'_>], c_string_lines: &mut Vec<usize>) {
+    for w in toks.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.end_byte != b.start_byte {
+            continue;
+        }
+        if a.is_ident_like()
+            && ((a.text == "c" && b.text.starts_with('"'))
+                || (a.text == "cr" && (b.text.starts_with('"') || b.text.starts_with('#'))))
+        {
+            c_string_lines.push(a.start_line);
+        }
+    }
+}
+
+struct TokenTreeScan {
+    has_route: bool,
+    has_hazard: bool,
+    includes: Vec<CodeInclude>,
+}
+
+/// Scan a `macro_definition` or `macro_invocation` token tree using tree-sitter's own CST
+/// leaves for S4 (C strings), S5 (`r#` raw idents), S6 (routes, fragment attributes/macros,
+/// sink words, nested `macro_rules`, parse errors).
+fn scan_token_tree(
+    n: Node<'_>,
+    text: &str,
+    depth: usize,
+    parse_errors: &mut Vec<ParseIssue>,
+    c_string_lines: &mut Vec<usize>,
+) -> TokenTreeScan {
+    let mut toks = Vec::new();
+    let mut saw_error = false;
+    collect_cst_tokens(
+        n,
+        text,
+        depth,
+        &mut toks,
+        parse_errors,
+        c_string_lines,
+        &mut saw_error,
+    );
+    detect_adjacent_c_strings(&toks, c_string_lines);
+
+    let mut has_route = false;
+    let mut has_hazard = saw_error;
+    let mut includes = Vec::new();
+
+    // Track enclosing delimiter stack to recognize `# [...]` / `#! [...]` attribute contexts
+    // inside token trees (including nested `cfg_attr` and multiline attributes).
+    struct Frame {
+        close: &'static str,
+        attr_line: Option<usize>,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut pending_attr: Option<(usize, usize)> = None;
+
+    for (i, tok) in toks.iter().enumerate() {
+        let next_text = |offset: usize| toks.get(i + offset).map(|t| t.text);
+        match tok.text {
+            "#" => {
+                if next_text(1) == Some("[") {
+                    pending_attr = Some((i + 1, tok.start_line));
+                } else if next_text(1) == Some("!") && next_text(2) == Some("[") {
+                    pending_attr = Some((i + 2, tok.start_line));
+                }
+            }
+            "(" | "[" | "{" => {
+                let close = match tok.text {
+                    "(" => ")",
+                    "[" => "]",
+                    _ => "}",
+                };
+                let attr_line = pending_attr.filter(|(k, _)| *k == i).map(|(_, l)| l);
+                stack.push(Frame { close, attr_line });
+            }
+            ")" | "]" | "}" => {
+                if let Some(pos) = stack.iter().rposition(|f| f.close == tok.text) {
+                    stack.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+
+        let in_attr = stack.iter().rev().find_map(|f| f.attr_line);
+
+        // S6: A macro fragment inside an attribute (`#[$k = ...]`, `#[cfg_attr(..., $k = ...)]`)
+        // or calling a fragment macro (`$m!(...)`) can synthesize `#[path = ...]` or `include!`.
+        if tok.kind == "metavariable"
+            || (tok.text == "$" && toks.get(i + 1).is_some_and(CstTok::is_ident_like))
+        {
+            let after_idx = if tok.kind == "metavariable" {
+                i + 1
+            } else {
+                i + 2
+            };
+            if in_attr.is_some() {
+                has_route = true;
+            }
+            if toks.get(after_idx).is_some_and(|t| t.text == "!") {
+                has_route = true;
+            }
+            continue;
+        }
+
+        if tok.is_ident_like() {
+            let norm = strip_raw_ident(tok.text);
+            if norm == "macro_rules" {
+                has_hazard = true;
+            }
+            if crate::aspect::sink_word(norm).is_some() {
+                has_hazard = true;
+            }
+            match norm {
+                "include" | "include_str" | "include_bytes" => {
+                    has_route = true;
+                    let kind = if norm == "include" {
+                        IncludeKind::Include
+                    } else {
+                        IncludeKind::IncludeData
+                    };
+                    let (target, raw_target, last_line) = if next_text(1) == Some("!")
+                        && matches!(next_text(2), Some("(" | "[" | "{"))
+                    {
+                        match (toks.get(i + 3), next_text(4)) {
+                            (Some(arg), Some(")" | "]" | "}")) if arg.is_string_like() => (
+                                plain_string_literal(arg.text),
+                                Some(arg.text.to_owned()),
+                                arg.end_line,
+                            ),
+                            (Some(arg), _) => (None, Some(arg.text.to_owned()), arg.end_line),
+                            _ => (None, None, tok.end_line),
+                        }
+                    } else {
+                        (None, None, tok.end_line)
+                    };
+                    includes.push(CodeInclude {
+                        kind,
+                        target,
+                        line: tok.start_line,
+                        anchor: tok.start_line,
+                        last_line,
+                        raw_target,
+                    });
+                }
+                "path" if in_attr.is_some() && next_text(1) == Some("=") => {
+                    has_route = true;
+                    let anchor = in_attr.unwrap_or(tok.start_line);
+                    let (target, raw_target, last_line) = match toks.get(i + 2) {
+                        Some(arg) if arg.is_string_like() => (
+                            plain_string_literal(arg.text),
+                            Some(arg.text.to_owned()),
+                            arg.end_line,
+                        ),
+                        Some(arg) => (None, Some(arg.text.to_owned()), arg.end_line),
+                        None => (None, None, tok.end_line),
+                    };
+                    includes.push(CodeInclude {
+                        kind: IncludeKind::PathAttr,
+                        target,
+                        line: tok.start_line,
+                        anchor,
+                        last_line,
+                        raw_target,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    TokenTreeScan {
+        has_route,
+        has_hazard,
+        includes,
+    }
+}
+
+/// Inspect an `attribute_item` or `inner_attribute_item` using its CST leaf tokens for `path =`
+/// (including `#[r#path = ...]`, `#[cfg_attr(..., path = ...)]`, comments, and multiline splits).
+fn scan_attribute_for_path(
+    n: Node<'_>,
+    text: &str,
+    in_inline_mod: bool,
+    depth: usize,
+    out: &mut RustFacts,
+) {
+    let mut toks = Vec::new();
+    let mut saw_error = false;
+    collect_cst_tokens(
+        n,
+        text,
+        depth,
+        &mut toks,
+        &mut out.parse_errors,
+        &mut out.c_string_lines,
+        &mut saw_error,
+    );
+    detect_adjacent_c_strings(&toks, &mut out.c_string_lines);
+    let anchor = n.start_position().row + 1;
+    for (i, tok) in toks.iter().enumerate() {
+        if tok.is_ident_like()
+            && strip_raw_ident(tok.text) == "path"
+            && toks.get(i + 1).is_some_and(|t| t.text == "=")
+        {
+            let (target, raw_target, last_line) = match toks.get(i + 2) {
+                Some(arg) if arg.is_string_like() => (
+                    if in_inline_mod {
+                        None
+                    } else {
+                        plain_string_literal(arg.text)
+                    },
+                    Some(arg.text.to_owned()),
+                    arg.end_line,
+                ),
+                Some(arg) => (None, Some(arg.text.to_owned()), arg.end_line),
+                None => (None, None, tok.end_line),
+            };
+            out.includes.push(CodeInclude {
+                kind: IncludeKind::PathAttr,
+                target,
+                line: tok.start_line,
+                anchor,
+                last_line,
+                raw_target,
+            });
+        }
+    }
+}
+
+/// Rust test regions, code includes, macros, C-string locations, and CST parse errors of one
+/// image, read wholly via `tree-sitter-rust`. `None` when the parser cannot produce a tree.
 pub fn rust_facts(text: &str) -> Option<RustFacts> {
     let tree = parser(true)?.parse(text, None)?;
     let mut out = RustFacts::default();
@@ -163,6 +694,11 @@ pub fn rust_facts(text: &str) -> Option<RustFacts> {
         });
     }
     walk(root, text, &file_key, file_test, false, 0, &mut out);
+    out.c_string_lines.sort_unstable();
+    out.c_string_lines.dedup();
+    out.parse_errors
+        .sort_unstable_by_key(|p| (p.start_line, p.end_line));
+    out.parse_errors.dedup();
     Some(out)
 }
 
@@ -195,74 +731,168 @@ fn walk(
     out: &mut RustFacts,
 ) {
     if depth > MAX_DEPTH {
-        // Too deep to read with confidence: nothing found here may be trusted as test code,
-        // and an include we cannot see is reported as unreadable.
+        let line = n.start_position().row + 1;
+        out.parse_errors.push(ParseIssue {
+            start_line: line,
+            end_line: n.end_position().row + 1,
+        });
         out.includes.push(CodeInclude {
             kind: IncludeKind::Include,
             target: None,
-            line: n.start_position().row + 1,
+            line,
+            anchor: line,
+            last_line: line,
+            raw_target: None,
         });
         return;
     }
+    if n.is_error() || n.is_missing() {
+        out.parse_errors.push(ParseIssue {
+            start_line: n.start_position().row + 1,
+            end_line: n.end_position().row + 1,
+        });
+    }
     let mut c = n.walk();
-    for child in n.named_children(&mut c) {
+    let children: Vec<Node<'_>> = n.children(&mut c).collect();
+    // S4: catch adjacent `c"` / `cr"` / `cr#` sibling tokens outside token trees as well.
+    for w in children.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a.end_byte() == b.start_byte() && a.kind() == "identifier" {
+            let at = &text[a.byte_range()];
+            let bt = &text[b.byte_range()];
+            if (at == "c" && bt.starts_with('"'))
+                || (at == "cr" && (bt.starts_with('"') || bt.starts_with('#')))
+            {
+                out.c_string_lines.push(a.start_position().row + 1);
+            }
+        }
+    }
+
+    for child in children {
         let kind = child.kind();
-        let line = child.start_position().row + 1;
-        let mut child_chain = chain.to_owned();
-        let mut child_test = in_test;
-        let mut child_inline = in_inline_mod;
-        if kind == "attribute_item" {
-            let a = compact(&text[child.byte_range()]);
-            if let Some(rest) = a.strip_prefix("#[path=") {
-                let target = if in_inline_mod {
-                    None
-                } else {
-                    rest.strip_suffix(']').and_then(literal)
-                };
-                out.includes.push(CodeInclude {
-                    kind: IncludeKind::PathAttr,
-                    target,
-                    line,
-                });
-            } else if a.starts_with("#[cfg_attr(") && a.contains("path=") {
-                out.includes.push(CodeInclude {
-                    kind: IncludeKind::PathAttr,
-                    target: None,
-                    line,
-                });
+        if child.is_error() || child.is_missing() {
+            out.parse_errors.push(ParseIssue {
+                start_line: child.start_position().row + 1,
+                end_line: child.end_position().row + 1,
+            });
+        }
+        if matches!(kind, "line_comment" | "block_comment") {
+            continue;
+        }
+        if matches!(
+            kind,
+            "string_literal" | "raw_string_literal" | "c_string_literal" | "raw_c_string_literal"
+        ) {
+            if is_c_string_text(&text[child.byte_range()]) {
+                out.c_string_lines.push(child.start_position().row + 1);
             }
             continue;
         }
-        if kind == "macro_invocation" {
+        if !child.is_named() {
+            continue;
+        }
+
+        let start_line = child.start_position().row + 1;
+        let end_line = child.end_position().row + 1;
+        let mut child_chain = chain.to_owned();
+        let mut child_test = in_test;
+        let mut child_inline = in_inline_mod;
+
+        if matches!(kind, "attribute_item" | "inner_attribute_item") {
+            scan_attribute_for_path(child, text, in_inline_mod, depth + 1, out);
+            continue;
+        }
+
+        if kind == "macro_definition" {
             let name = child
-                .child_by_field_name("macro")
-                .map(|m| compact(&text[m.byte_range()]))
+                .child_by_field_name("name")
+                .map(|m| strip_raw_ident(&text[m.byte_range()]).to_owned())
                 .unwrap_or_default();
-            let leaf = name
-                .strip_prefix("::")
-                .unwrap_or(&name)
-                .trim_start_matches("std::")
-                .trim_start_matches("core::");
-            let ikind = match leaf {
+            let scan = scan_token_tree(
+                child,
+                text,
+                depth + 1,
+                &mut out.parse_errors,
+                &mut out.c_string_lines,
+            );
+            out.includes.extend(scan.includes);
+            out.macro_defs.push(MacroDef {
+                name,
+                start_line,
+                end_line,
+                has_route: scan.has_route,
+                body_sig: compact(&text[child.byte_range()]),
+            });
+            continue;
+        }
+
+        if kind == "macro_invocation" {
+            let (norm_path, leaf) = child
+                .child_by_field_name("macro")
+                .map(|m| normalize_rust_path(m, text))
+                .unwrap_or_default();
+            let tt = child
+                .named_children(&mut child.walk())
+                .find(|t| t.kind() == "token_tree");
+            let ikind = match leaf.as_str() {
                 "include" => Some(IncludeKind::Include),
                 "include_str" | "include_bytes" => Some(IncludeKind::IncludeData),
                 _ => None,
             };
             if let Some(ikind) = ikind {
-                let target = child
-                    .named_children(&mut child.walk())
-                    .find(|t| t.kind() == "token_tree")
-                    .and_then(|t| {
-                        let tt = &text[t.byte_range()];
-                        literal(tt.get(1..tt.len().saturating_sub(1))?)
-                    });
+                let (target, raw_target) = tt
+                    .map(|t| {
+                        let raw = &text[t.byte_range()];
+                        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
+                        let trimmed = inner
+                            .trim()
+                            .strip_suffix(',')
+                            .unwrap_or(inner.trim())
+                            .trim();
+                        (plain_string_literal(trimmed), Some(raw.to_owned()))
+                    })
+                    .unwrap_or((None, None));
                 out.includes.push(CodeInclude {
                     kind: ikind,
                     target,
-                    line,
+                    line: start_line,
+                    anchor: start_line,
+                    last_line: end_line,
+                    raw_target,
                 });
             }
+            if let Some(t) = tt {
+                let scan = scan_token_tree(
+                    t,
+                    text,
+                    depth + 1,
+                    &mut out.parse_errors,
+                    &mut out.c_string_lines,
+                );
+                out.includes.extend(scan.includes);
+                if ikind.is_none() {
+                    out.macro_calls.push(MacroCall {
+                        name: leaf,
+                        norm_path,
+                        start_line,
+                        end_line,
+                        has_route_token: scan.has_route,
+                        has_hazard_token: scan.has_hazard,
+                    });
+                }
+            } else if ikind.is_none() {
+                out.macro_calls.push(MacroCall {
+                    name: leaf,
+                    norm_path,
+                    start_line,
+                    end_line,
+                    has_route_token: false,
+                    has_hazard_token: false,
+                });
+            }
+            continue;
         }
+
         if is_item(kind) {
             let (attrs, first) = attrs_before(child);
             let mut texts: Vec<String> = attrs
@@ -289,7 +919,7 @@ fn walk(
                 // The outermost item that requires `test` defines the region.
                 out.regions.push(TestRegion {
                     start_line: first.start_position().row + 1,
-                    end_line: child.end_position().row + 1,
+                    end_line,
                     key: child_chain.clone(),
                 });
             }
@@ -310,371 +940,8 @@ fn walk(
     }
 }
 
-/// A place where Rust source may pull in another file, found by the lexical net (D7). The net
-/// reads tokens, not syntax, so it also sees token trees (`macro_rules!` bodies, attribute
-/// arguments, `cfg_attr`) the parsed walk cannot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetHit {
-    pub kind: IncludeKind,
-    /// The plain string literal that follows, when there is exactly one.
-    pub target: Option<String>,
-    /// The line of the identifier (`include`, `include_str`, `include_bytes`, `path`).
-    pub line: usize,
-    /// The line the parsed walk would report: the attribute's `#` for `path`, else `line`.
-    pub anchor: usize,
-    /// The last line the hit spans (its literal, or `line`).
-    pub last_line: usize,
-}
-
-/// What the lexical net found in one text.
-#[derive(Debug, Default)]
-pub struct Net {
-    pub hits: Vec<NetHit>,
-    /// Names of `macro_rules!` macros whose body holds a hit.
-    pub include_macros: BTreeSet<String>,
-    /// Every `name!` invocation, as (name, line).
-    pub invocations: Vec<(String, usize)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tk {
-    Ident(String),
-    Punct(char),
-    /// A string literal and its text when it is a plain one (no escape, not raw).
-    Str(Option<String>),
-    Other,
-}
-
-fn ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// Rust tokens with their 1-based lines. Comments are skipped; strings, chars and lifetimes
-/// are single tokens so their text is never read as code.
-fn lex_rust(text: &str) -> Vec<(Tk, usize)> {
-    let cs: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut line = 1usize;
-    let at = |k: usize| cs.get(k).copied();
-    while i < cs.len() {
-        let c = cs[i];
-        if c == '\n' {
-            line += 1;
-            i += 1;
-            continue;
-        }
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '/' && at(i + 1) == Some('/') {
-            while i < cs.len() && cs[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && at(i + 1) == Some('*') {
-            let mut depth = 0usize;
-            while i < cs.len() {
-                if cs[i] == '/' && at(i + 1) == Some('*') {
-                    depth += 1;
-                    i += 2;
-                } else if cs[i] == '*' && at(i + 1) == Some('/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    if cs[i] == '\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        let start_line = line;
-        // String prefixes: r"..", r#".."#, b"..", br"..", c"..", cr"..", b'..'.
-        if ident_char(c) && !c.is_ascii_digit() {
-            let mut j = i;
-            while j < cs.len() && ident_char(cs[j]) {
-                j += 1;
-            }
-            let word: String = cs[i..j].iter().collect();
-            // A string prefix (`r`, `br`, `cr`, `b`, `c`) must be a whole token, never the tail
-            // of a Unicode identifier (e.g. `ǃr"..."`, `Ωr"..."`, or a combining mark
-            // `e\u{0301}r#"..."#`).
-            let whole_prefix = i == 0 || cs[i - 1].is_ascii() || cs[i - 1].is_whitespace();
-            let raw_prefix = whole_prefix && matches!(word.as_str(), "r" | "br" | "cr");
-            if raw_prefix && matches!(at(j), Some('"' | '#')) {
-                let mut k = j;
-                let mut hashes = 0usize;
-                while at(k) == Some('#') {
-                    hashes += 1;
-                    k += 1;
-                }
-                if at(k) == Some('"') {
-                    k += 1;
-                    loop {
-                        match at(k) {
-                            None => break,
-                            Some('"') if (1..=hashes).all(|h| at(k + h) == Some('#')) => {
-                                k += 1 + hashes;
-                                break;
-                            }
-                            Some(ch) => {
-                                if ch == '\n' {
-                                    line += 1;
-                                }
-                                k += 1;
-                            }
-                        }
-                    }
-                    out.push((Tk::Str(None), start_line));
-                    i = k;
-                    continue;
-                }
-                if word == "r" && hashes == 1 && at(k).is_some_and(ident_char) {
-                    // A raw identifier `r#name`.
-                    let mut e = k;
-                    while e < cs.len() && ident_char(cs[e]) {
-                        e += 1;
-                    }
-                    out.push((Tk::Ident(cs[k..e].iter().collect()), start_line));
-                    i = e;
-                    continue;
-                }
-            }
-            if whole_prefix
-                && matches!(word.as_str(), "b" | "c")
-                && matches!(at(j), Some('"' | '\''))
-            {
-                // A byte or C literal: one token, never a target.
-                let (ni, nl) = lex_quoted(&cs, j, line);
-                i = ni;
-                line = nl;
-                out.push((Tk::Str(None), start_line));
-                continue;
-            }
-            out.push((Tk::Ident(word), start_line));
-            i = j;
-            continue;
-        }
-        if c.is_ascii_digit() {
-            while i < cs.len() && (ident_char(cs[i]) || cs[i] == '.') {
-                if cs[i] == '.' && at(i + 1) == Some('.') {
-                    break;
-                }
-                i += 1;
-            }
-            out.push((Tk::Other, start_line));
-            continue;
-        }
-        if c == '"' {
-            let mut k = i + 1;
-            let mut s = String::new();
-            let mut plain = true;
-            while let Some(ch) = at(k) {
-                if ch == '\\' {
-                    plain = false;
-                    if at(k + 1) == Some('\n') {
-                        line += 1;
-                    }
-                    k += 2;
-                    continue;
-                }
-                if ch == '"' {
-                    k += 1;
-                    break;
-                }
-                if ch == '\n' {
-                    line += 1;
-                }
-                s.push(ch);
-                k += 1;
-            }
-            let v = (plain && !s.is_empty()).then_some(s);
-            out.push((Tk::Str(v), start_line));
-            i = k;
-            continue;
-        }
-        if c == '\'' {
-            let (ni, nl) = lex_quoted(&cs, i, line);
-            out.push((Tk::Other, start_line));
-            i = ni;
-            line = nl;
-            continue;
-        }
-        out.push((Tk::Punct(c), start_line));
-        i += 1;
-    }
-    out
-}
-
-/// Skip a char literal, a lifetime, or a `b"..."`/`c"..."` string starting at `i`. Returns the
-/// next index and line.
-fn lex_quoted(cs: &[char], i: usize, mut line: usize) -> (usize, usize) {
-    let at = |k: usize| cs.get(k).copied();
-    let q = cs[i];
-    if q == '"' {
-        let mut k = i + 1;
-        while let Some(ch) = at(k) {
-            if ch == '\\' {
-                if at(k + 1) == Some('\n') {
-                    line += 1;
-                }
-                k += 2;
-                continue;
-            }
-            k += 1;
-            if ch == '"' {
-                break;
-            }
-            if ch == '\n' {
-                line += 1;
-            }
-        }
-        return (k, line);
-    }
-    // `'`: a char literal ('x', '\n', '\u{..}') or a lifetime ('a).
-    if at(i + 1) == Some('\\') {
-        // Skip the escaped character itself, then read to the closing quote.
-        let mut k = i + 3;
-        while let Some(ch) = at(k) {
-            k += 1;
-            if ch == '\'' || ch == '\n' {
-                if ch == '\n' {
-                    line += 1;
-                }
-                break;
-            }
-        }
-        return (k, line);
-    }
-    if at(i + 2) == Some('\'') {
-        return (i + 3, line);
-    }
-    let mut k = i + 1;
-    while at(k).is_some_and(ident_char) {
-        k += 1;
-    }
-    (k.max(i + 1), line)
-}
-
-/// D7: the lexical net over Rust text. Every identifier `include`, `include_str` or
-/// `include_bytes`, and every `path =` inside an attribute (across lines, inside `cfg_attr`,
-/// inside any token tree), is a hit. Strings and comments are never read.
-pub fn rust_net(text: &str) -> Net {
-    let toks = lex_rust(text);
-    let mut net = Net::default();
-    struct Frame {
-        close: char,
-        attr_line: Option<usize>,
-        macro_name: Option<String>,
-    }
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut pending_attr: Option<(usize, usize)> = None;
-    let mut pending_macro: Option<(usize, String)> = None;
-    let tk = |k: usize| toks.get(k).map(|t| &t.0);
-    for (i, (t, line)) in toks.iter().enumerate() {
-        match t {
-            Tk::Punct('#') => {
-                if tk(i + 1) == Some(&Tk::Punct('[')) {
-                    pending_attr = Some((i + 1, *line));
-                } else if tk(i + 1) == Some(&Tk::Punct('!')) && tk(i + 2) == Some(&Tk::Punct('[')) {
-                    pending_attr = Some((i + 2, *line));
-                }
-            }
-            Tk::Punct(o @ ('(' | '[' | '{')) => {
-                let close = match o {
-                    '(' => ')',
-                    '[' => ']',
-                    _ => '}',
-                };
-                let attr_line = pending_attr.filter(|(k, _)| *k == i).map(|(_, l)| l);
-                let macro_name = pending_macro
-                    .as_ref()
-                    .filter(|(k, _)| *k == i)
-                    .map(|(_, n)| n.clone());
-                stack.push(Frame {
-                    close,
-                    attr_line,
-                    macro_name,
-                });
-            }
-            Tk::Punct(c @ (')' | ']' | '}')) => {
-                // Pop to the matching frame; an unbalanced closer pops nothing.
-                if let Some(pos) = stack.iter().rposition(|f| f.close == *c) {
-                    stack.truncate(pos);
-                }
-            }
-            Tk::Ident(w) => {
-                if w == "macro_rules"
-                    && tk(i + 1) == Some(&Tk::Punct('!'))
-                    && let Some(Tk::Ident(name)) = tk(i + 2)
-                {
-                    pending_macro = Some((i + 3, name.clone()));
-                } else if tk(i + 1) == Some(&Tk::Punct('!')) {
-                    net.invocations.push((w.clone(), *line));
-                }
-                let attr = stack.iter().rev().find_map(|f| f.attr_line);
-                let hit = match w.as_str() {
-                    "include" | "include_str" | "include_bytes" => {
-                        let kind = if w == "include" {
-                            IncludeKind::Include
-                        } else {
-                            IncludeKind::IncludeData
-                        };
-                        let lit = (tk(i + 1) == Some(&Tk::Punct('!'))
-                            && matches!(tk(i + 2), Some(Tk::Punct('(' | '[' | '{'))))
-                        .then(|| match (toks.get(i + 3), tk(i + 4)) {
-                            (Some((Tk::Str(Some(v)), l)), Some(Tk::Punct(')' | ']' | '}'))) => {
-                                Some((v.clone(), *l))
-                            }
-                            _ => None,
-                        })
-                        .flatten();
-                        Some(NetHit {
-                            kind,
-                            target: lit.as_ref().map(|x| x.0.clone()),
-                            line: *line,
-                            anchor: *line,
-                            last_line: lit.map_or(*line, |x| x.1),
-                        })
-                    }
-                    "path" if tk(i + 1) == Some(&Tk::Punct('=')) => attr.map(|a| {
-                        let lit = match toks.get(i + 2) {
-                            Some((Tk::Str(Some(v)), l)) => Some((v.clone(), *l)),
-                            _ => None,
-                        };
-                        NetHit {
-                            kind: IncludeKind::PathAttr,
-                            target: lit.as_ref().map(|x| x.0.clone()),
-                            line: *line,
-                            anchor: a,
-                            last_line: lit.map_or(*line, |x| x.1),
-                        }
-                    }),
-                    _ => None,
-                };
-                if let Some(h) = hit {
-                    for f in &stack {
-                        if let Some(n) = &f.macro_name {
-                            net.include_macros.insert(n.clone());
-                        }
-                    }
-                    net.hits.push(h);
-                }
-            }
-            _ => {}
-        }
-    }
-    net
-}
-
-/// A PEP 263 coding cookie in one line (`coding[:=]\s*([-\w.]+)` in a comment), lowercased.
+/// A PEP 263 coding cookie in one line (`^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)`),
+/// lowercased.
 pub fn cookie_in_line(line: &str) -> Option<String> {
     let line = line.trim_end_matches(['\n', '\r']);
     let t = line.trim_start_matches([' ', '\t', '\x0c']);
@@ -686,7 +953,7 @@ pub fn cookie_in_line(line: &str) -> Option<String> {
             let v = v.trim_start_matches([' ', '\t']);
             let name: String = v
                 .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 .collect();
             if !name.is_empty() {
                 return Some(name.to_ascii_lowercase());
@@ -697,13 +964,15 @@ pub fn cookie_in_line(line: &str) -> Option<String> {
     None
 }
 
-/// A cookie naming a codec whose reading differs from the index's UTF-8 reading.
+/// A cookie naming a codec whose reading may differ from the index's UTF-8 reading (S3).
+/// Normalises the name the way CPython's tokenizer does (lower-case, `_` to `-`; `utf-8` or a
+/// `utf-8-` prefix becomes `utf-8`). Accepts a name that normalises to `utf-8`, or exactly
+/// `utf8` or `ascii` (any case). Anything else (`latin-1`, `iso-8859-1`, unknown codecs, etc.)
+/// is foreign.
 pub fn cookie_is_foreign(codec: &str) -> bool {
-    !PY_CODECS.contains(&codec.replace('_', "-").as_str())
+    let norm = codec.to_ascii_lowercase().replace('_', "-");
+    !(norm == "utf-8" || norm.starts_with("utf-8-") || norm == "utf8" || norm == "ascii")
 }
-
-/// Codecs whose reading of a source file agrees with the index's UTF-8 reading of it.
-const PY_CODECS: &[&str] = &["utf-8", "utf8", "ascii", "latin-1", "iso-8859-1"];
 
 /// A PEP 263 coding cookie on line 1 or 2 (`coding[:=]\s*([-\w.]+)` in a comment), lowercased.
 /// Handles LF, CRLF and bare CR line endings (never counting `\r\n` as two lines), and an
@@ -736,8 +1005,7 @@ pub fn python_cookie(text: &str) -> Option<(usize, String)> {
 
 /// Why Python would read this source differently from the index, as (rule, line).
 ///
-/// - `python_source_encoding`: a coding cookie other than utf-8, utf8, ascii, latin-1 or
-///   iso-8859-1 (Python decodes the bytes with that codec; the index reads UTF-8).
+/// - `python_source_encoding`: a coding cookie other than UTF-8 aliases or ASCII (S3).
 /// - `python_non_ascii_code`: a non-ASCII character outside a string's text or a comment
 ///   (Python NFKC-folds identifiers, so `ｗｒｉｔｅ` is `write`).
 pub fn python_problem(text: &str) -> Option<(&'static str, usize)> {
@@ -950,6 +1218,8 @@ mod tests {
         for (a, want) in [
             ("#[cfg(test)]", true),
             ("#[test]", true),
+            ("#[r#test]", true),
+            ("#[r#cfg(r#test)]", true),
             ("#![cfg(test)]", true),
             ("#[cfg(all(test,unix))]", true),
             ("#[cfg(all(unix,test))]", true),
@@ -965,11 +1235,26 @@ mod tests {
     }
 
     #[test]
-    fn regions_and_includes_are_read() {
-        let src = "#[path = \"x.txt\"]\nmod a;\ninclude!(\"y.md\");\n\n/// doc\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn f() { let _ = include_str!(concat!(\"a\", \"b\")); }\n";
+    fn regions_includes_macros_and_raw_idents_are_read_by_tree_sitter() {
+        let src = "\
+#[path = \"x.txt\"]
+mod a;
+#[r#path = \"r.txt\"]
+mod b;
+#[cfg_attr(unix, r#path = \"c.txt\")]
+mod c;
+r#include!(\"y.md\");
+
+/// doc
+#[cfg(test)]
+mod tests {
+    fn t() {}
+}
+fn f() { let _ = include_str!(concat!(\"a\", \"b\")); }
+";
         let f = rust_facts(src).unwrap();
         assert_eq!(f.regions.len(), 1);
-        assert_eq!((f.regions[0].start_line, f.regions[0].end_line), (5, 9));
+        assert_eq!((f.regions[0].start_line, f.regions[0].end_line), (9, 13));
         let inc: Vec<_> = f
             .includes
             .iter()
@@ -979,6 +1264,8 @@ mod tests {
             inc,
             [
                 (IncludeKind::PathAttr, Some("x.txt".to_owned())),
+                (IncludeKind::PathAttr, Some("r.txt".to_owned())),
+                (IncludeKind::PathAttr, Some("c.txt".to_owned())),
                 (IncludeKind::Include, Some("y.md".to_owned())),
                 (IncludeKind::IncludeData, None),
             ]
@@ -986,59 +1273,49 @@ mod tests {
     }
 
     #[test]
-    fn rust_net_reads_tokens_not_text() {
-        let lines = |src: &str| -> Vec<(IncludeKind, Option<String>, usize, usize)> {
-            rust_net(src)
-                .hits
-                .into_iter()
-                .map(|h| (h.kind, h.target, h.line, h.anchor))
-                .collect()
-        };
-        // Comments, strings, raw strings, chars and lifetimes hide nothing and show nothing.
-        assert!(
-            lines("// include!(\"a\")\n/* /* include */ path = */\nfn f<'a>(x: &'a str) { let _ = ('\\'', '\"', \"include!(x)\", r#\"include\"#, b\"path\"); }\n")
-                .is_empty()
-        );
-        // A multi-line attribute inside `cfg_attr` and a `macro_rules!` body.
-        let net = rust_net(
-            "macro_rules! m { () => { #[path = \"x.txt\"] mod x; include_bytes!(\"y\"); }; }\n#[cfg_attr(\n  unix,\n  path = \"z.rs\"\n)]\nmod z;\nm!();\n",
-        );
-        assert_eq!(net.include_macros.into_iter().collect::<Vec<_>>(), ["m"]);
-        assert!(net.invocations.contains(&("m".to_owned(), 7)));
-        assert_eq!(
-            lines(
-                "macro_rules! m { () => { #[path = \"x.txt\"] mod x; include_bytes!(\"y\"); }; }\n#[cfg_attr(\n  unix,\n  path = \"z.rs\"\n)]\nmod z;\n"
-            ),
-            [
-                (IncludeKind::PathAttr, Some("x.txt".to_owned()), 1, 1),
-                (IncludeKind::IncludeData, Some("y".to_owned()), 1, 1),
-                (IncludeKind::PathAttr, Some("z.rs".to_owned()), 4, 2),
-            ]
-        );
-        // `path =` outside an attribute is ordinary code; an escaped or computed target is
-        // unreadable.
-        assert!(lines("fn f() { let path = 1; }\n").is_empty());
-        assert_eq!(
-            lines("include!(concat!(\"a\", \"b\"));\ninclude!(\"a\\x41\");\n")
-                .iter()
-                .map(|h| h.1.clone())
-                .collect::<Vec<_>>(),
-            [None, None]
-        );
-        // A Unicode identifier ending in `r`/`b` (including one with a combining mark) is not a
-        // raw/byte string prefix and cannot swallow a following `include!`.
-        for src in [
-            "macro_rules! m { () => { \u{01c3}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
-            "macro_rules! m { () => { \u{03a9}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
-            "macro_rules! m { () => { e\u{0301}r#\"x\"; include!(\"notes.md\"); /* \"# */ }; }\n",
-            "macro_rules! m { () => { e\u{0301}b\"x\"; include!(\"notes.md\"); /* \" */ }; }\n",
-        ] {
-            assert_eq!(
-                lines(src),
-                [(IncludeKind::Include, Some("notes.md".to_owned()), 1, 1)],
-                "{src:?}"
-            );
-        }
+    fn tree_sitter_macro_and_cstring_detection() {
+        // Comments and plain strings do not produce false includes.
+        let clean = rust_facts(
+            "// include!(\"a\")\n/* /* include */ path = */\nfn f<'a>(x: &'a str) { let _ = ('\\'', '\"', \"include!(x)\", r#\"include\"#, b\"path\"); }\n",
+        )
+        .unwrap();
+        assert!(clean.includes.is_empty());
+        assert!(clean.c_string_lines.is_empty());
+
+        // Macro body with fragment attribute (`#[$i = ...]`) and fragment macro (`$m!(...)`).
+        let frag = rust_facts(
+            "macro_rules! m { ($i:ident) => { #[$i = \"notes.txt\"] pub mod notes; }; }\nm!(path);\n",
+        )
+        .unwrap();
+        assert_eq!(frag.macro_defs.len(), 1);
+        assert!(frag.macro_defs[0].has_route);
+        assert_eq!(frag.macro_calls.len(), 1);
+        assert_eq!(frag.macro_calls[0].name, "m");
+
+        // C-string literals (S4).
+        let cs =
+            rust_facts("pub const A: &str = cr#\"x\"#;\npub const B: &str = c\"y\";\n").unwrap();
+        assert_eq!(cs.c_string_lines, [1, 2]);
+
+        // Stdlib macro with sink token vs benign stdlib macro.
+        let mcall = rust_facts(
+            "fn ok() { println!(\"hi\"); }\nfn bad(p: &str) { println!(\"{:?}\", std::fs::write(p, b\"x\")); }\n",
+        )
+        .unwrap();
+        assert_eq!(mcall.macro_calls.len(), 2);
+        assert!(!mcall.macro_calls[0].has_hazard_token);
+        assert!(mcall.macro_calls[1].has_hazard_token);
+    }
+
+    #[test]
+    fn shebang_and_bare_cr_helpers() {
+        assert!(rust_starts_with_shebang("#!/usr/bin/env /*\nfn a() {}\n"));
+        assert!(rust_starts_with_shebang("\u{feff}#![cfg(test)]\n"));
+        assert!(!rust_starts_with_shebang("fn a() {}\n"));
+
+        assert_eq!(bare_cr_line("a\r\nb\r\n"), None);
+        assert_eq!(bare_cr_line("a\nb\rc\n"), Some(2));
+        assert_eq!(bare_cr_line("a\r"), Some(1));
     }
 
     #[test]
@@ -1047,9 +1324,34 @@ mod tests {
             python_problem("# -*- coding: utf-7 -*-\nx = 1\n").map(|p| p.0),
             Some("python_source_encoding")
         );
+        // S3: latin-1 and iso-8859-1 are now rejected; UTF-8 aliases and ASCII are accepted.
         assert_eq!(
-            python_problem("#!/usr/bin/env python\n# coding=latin-1\nx = 1\n"),
-            None
+            python_problem("#!/usr/bin/env python\n# coding=latin-1\nx = 1\n").map(|p| p.0),
+            Some("python_source_encoding")
+        );
+        assert_eq!(
+            python_problem("#!/usr/bin/env python\n# coding=iso-8859-1\nx = 1\n").map(|p| p.0),
+            Some("python_source_encoding")
+        );
+        for ok in [
+            "utf-8",
+            "UTF8",
+            "utf_8",
+            "utf-8-sig",
+            "UTF_8_SIG",
+            "utf-8-foo",
+            "ascii",
+            "ASCII",
+        ] {
+            assert_eq!(
+                python_problem(&format!("# coding: {ok}\nx = 1\n")),
+                None,
+                "{ok}"
+            );
+        }
+        assert_eq!(
+            python_problem("# coding: utf8-sig\nx = 1\n").map(|p| p.0),
+            Some("python_source_encoding")
         );
         assert_eq!(
             python_problem("x = 1\n# coding: utf-7\n").map(|p| p.0),
@@ -1069,9 +1371,13 @@ mod tests {
             python_problem("t\"{fh.\u{ff57}rite(d)}\"\n").map(|p| p.0),
             Some("python_non_ascii_code")
         );
-        // CRLF on line 1 must not push a line-2 coding cookie past line 2.
+        // CRLF and bare CR on line 1 must not push a line-2 coding cookie past line 2.
         assert_eq!(
             python_problem("#!/usr/bin/env python\r\n# -*- coding: utf-7 -*-\r\nx = 1\r\n"),
+            Some(("python_source_encoding", 2))
+        );
+        assert_eq!(
+            python_problem("x = 1\r# coding: utf-7\nx = 2\n"),
             Some(("python_source_encoding", 2))
         );
         assert_eq!(

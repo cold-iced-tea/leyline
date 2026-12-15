@@ -103,6 +103,10 @@ pub struct CheckReport {
     pub timing_ms: u64,
     /// Version of the `git` used for the cross-check (`None` when it did not run).
     pub git_version: Option<String>,
+    /// V1/V2/V3: when set, the verdict is forced to `unknown` even if a hazard was also found
+    /// (any V1 root reason, any V2 D1 `test_path_hit` / D6 build-config `code_include`, or a
+    /// rootless run with any structural abstention).
+    pub force_unknown: bool,
 }
 
 impl CheckReport {
@@ -117,12 +121,16 @@ impl CheckReport {
             omitted: 0,
             timing_ms: 0,
             git_version: None,
+            force_unknown: false,
         }
     }
 
-    /// `flag` if any hazard, else `unknown` if any abstention, else `clear`.
+    /// `unknown` if forced by V1/V2/V3, else `flag` if any hazard, else `unknown` if any
+    /// abstention, else `clear`.
     pub fn verdict(&self) -> Verdict {
-        if self.findings.iter().any(|f| f.kind == FindingKind::Hazard) {
+        if self.force_unknown {
+            Verdict::Unknown
+        } else if self.findings.iter().any(|f| f.kind == FindingKind::Hazard) {
             Verdict::Flag
         } else if self.findings.iter().any(|f| f.kind == FindingKind::Abstain) {
             Verdict::Unknown
@@ -244,11 +252,17 @@ pub struct FindingSink {
     items: Vec<Finding>,
     per_kind: [usize; 3],
     omitted: usize,
+    force_unknown: bool,
 }
 
 impl FindingSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Force the final report verdict to `unknown` (V1/V2/V3), even if hazards were collected.
+    pub fn force_unknown(&mut self) {
+        self.force_unknown = true;
     }
 
     pub fn push(&mut self, f: Finding) {
@@ -270,6 +284,11 @@ impl FindingSink {
         self.items.is_empty() && self.omitted == 0
     }
 
+    /// True when at least one abstention finding has been collected.
+    pub fn has_abstain(&self) -> bool {
+        self.per_kind[1] > 0
+    }
+
     pub fn extend(&mut self, it: impl IntoIterator<Item = Finding>) {
         for f in it {
             self.push(f);
@@ -279,6 +298,7 @@ impl FindingSink {
     pub fn into_report(self, checker: &'static str) -> CheckReport {
         let mut r = CheckReport::new(checker, self.items);
         r.omitted = self.omitted;
+        r.force_unknown = self.force_unknown;
         r
     }
 }

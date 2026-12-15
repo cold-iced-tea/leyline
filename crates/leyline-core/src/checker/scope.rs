@@ -98,7 +98,7 @@ pub fn lang_of(path: &str) -> Option<Lang> {
 ///   and anything in a `testing/` package are always analysed.
 /// - A name with an empty, `.` or `..` component is never a test path (the parser already
 ///   makes such a section `invalid_path`).
-pub fn is_test_path(path: &str, root: &Path) -> bool {
+pub fn is_test_path(path: &str, root: Option<&Path>) -> bool {
     let comps: Vec<&str> = path.split('/').collect();
     if comps
         .iter()
@@ -115,6 +115,9 @@ pub fn is_test_path(path: &str, root: &Path) -> bool {
             if dirs.first().is_some_and(|c| target_dir(c)) {
                 return true;
             }
+            let Some(root) = root else {
+                return false;
+            };
             dirs.iter().enumerate().skip(1).any(|(i, c)| {
                 target_dir(c)
                     && read_confined(
@@ -198,6 +201,7 @@ pub fn lex(text: &str, lang: Lang) -> Lexed {
     let mut out = Lexed::default();
     let mut i = 0;
     let mut prev_ident: Option<&str> = None;
+    let mut prev_was_macro_rules_bang = false;
     let mut line_start = true;
     let mut in_import = false;
     let mut depth: i32 = 0;
@@ -219,17 +223,23 @@ pub fn lex(text: &str, lang: Lang) -> Lexed {
             } else if in_import {
                 out.imports.insert(ident.to_owned());
             }
-            if prev_ident.is_some_and(|p| DEF_KEYWORDS.contains(&p)) {
+            if prev_ident.is_some_and(|p| DEF_KEYWORDS.contains(&p))
+                || (lang == Lang::Rust && prev_was_macro_rules_bang)
+            {
                 out.defs.insert(ident.to_owned());
             }
             let mut j = i;
             while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
                 j += 1;
             }
-            if j < b.len() && b[j] == b'(' && !NOT_CALLS.contains(&ident) {
+            if j < b.len()
+                && (b[j] == b'(' || (lang == Lang::Rust && b[j] == b'!' && ident != "macro_rules"))
+                && !NOT_CALLS.contains(&ident)
+            {
                 out.calls.insert(ident.to_owned());
             }
             prev_ident = Some(ident);
+            prev_was_macro_rules_bang = false;
             line_start = false;
             continue;
         }
@@ -241,6 +251,9 @@ pub fn lex(text: &str, lang: Lang) -> Lexed {
                 }
             }
             b';' if lang == Lang::Rust => in_import = false,
+            b'!' if lang == Lang::Rust && prev_ident == Some("macro_rules") => {
+                prev_was_macro_rules_bang = true;
+            }
             b'(' | b'{' | b'[' => depth += 1,
             b')' | b'}' | b']' => depth -= 1,
             b' ' | b'\t' | b'\r' => {}
@@ -249,6 +262,9 @@ pub fn lex(text: &str, lang: Lang) -> Lexed {
             }
         }
         if !matches!(c, b' ' | b'\t' | b'\r') {
+            if c != b'!' {
+                prev_was_macro_rules_bang = false;
+            }
             prev_ident = None;
         }
         i += 1;

@@ -331,6 +331,8 @@ pub struct FileDiff {
     /// A clean gitlink (submodule) section: every mode header is `160000` and every line is a
     /// `Subproject commit <hex>` line. Set by `finish`.
     pub gitlink: bool,
+    /// True when any regular-file mode header carries an executable bit (e.g. `100755`).
+    pub executable_mode: bool,
     /// The section carries a binary payload or a `Binary files ... differ` line.
     pub binary: bool,
     pub transfer: Option<Transfer>,
@@ -657,7 +659,7 @@ fn strip1_pair(a: Option<&str>, b: Option<&str>) -> Option<String> {
     (a == b).then_some(a)
 }
 
-const GITLINK_TYPE: u32 = 0o160000;
+pub(crate) const GITLINK_TYPE: u32 = 0o160000;
 
 /// A file mode as git writes it: exactly six octal digits.
 fn parse_mode(s: &str) -> Option<u32> {
@@ -1250,6 +1252,9 @@ impl Parser {
                     f.index_old = Some(old);
                     if let Some(m) = mode {
                         f.mode_types.push(m & 0o170000);
+                        if m & 0o170000 == 0o100000 && m & 0o111 != 0 {
+                            f.executable_mode = true;
+                        }
                     }
                 }
                 None => ok = false,
@@ -1289,7 +1294,12 @@ impl Parser {
         }
         if let Some(m) = mode {
             match parse_mode(m) {
-                Some(m) => f.mode_types.push(m & 0o170000),
+                Some(m) => {
+                    f.mode_types.push(m & 0o170000);
+                    if m & 0o170000 == 0o100000 && m & 0o111 != 0 {
+                        f.executable_mode = true;
+                    }
+                }
                 None => ok = false,
             }
         }

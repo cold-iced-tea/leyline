@@ -25,7 +25,9 @@ fn run(root: &Path, scratch: &Path, args: &[&str], stdin: Option<&str>) -> Outpu
     child.wait_with_output().unwrap()
 }
 
-const ADD_WRITE: &str = "--- a/app/store.py
+const ADD_WRITE: &str = "diff --git a/app/store.py b/app/store.py
+index 95d0d124e296b0e2f110b6ba300a610f22dd8c6b..1111111111111111111111111111111111111111 100644
+--- a/app/store.py
 +++ b/app/store.py
 @@ -1,2 +1,3 @@
  def save(path, data):
@@ -33,14 +35,16 @@ const ADD_WRITE: &str = "--- a/app/store.py
 +    fh = open(path, \"w\")
 +    return fh.write(data)
 ";
-const CLEAN: &str = "--- a/app/store.py
+const CLEAN: &str = "diff --git a/app/store.py b/app/store.py
+index 95d0d124e296b0e2f110b6ba300a610f22dd8c6b..2222222222222222222222222222222222222222 100644
+--- a/app/store.py
 +++ b/app/store.py
 @@ -1,2 +1,2 @@
  def save(path, data):
 -    return len(data)
 +    return len(data) + 0
 ";
-const DOCS: &str = "--- a/README.md\n+++ b/README.md\n@@ -0,0 +1 @@\n+hello\n";
+const DOCS: &str = "diff --git a/README.md b/README.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..ce013625030ba8dba906f756967f9e9ca394464a\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+hello\n";
 
 #[test]
 fn verdict_and_exit_code_agree_through_the_real_binary() {
@@ -252,5 +256,93 @@ fn b_m4_a_scratch_base_others_can_write_is_refused() {
         if want == 2 {
             assert!(out.stdout.is_empty());
         }
+    }
+}
+
+/// Round 4 (a) / S12: omitting `--root` never defaults to `.` — an edit to an existing code file
+/// returns `unknown` (`context_missing`, exit 3) even when cwd IS the parent checkout, while a
+/// clean standalone new-file diff can still clear.
+#[test]
+fn r4_no_implicit_root_gives_context_missing_even_from_parent_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("app")).unwrap();
+    std::fs::write(
+        root.path().join("app/store.py"),
+        "def save(path, data):\n    return len(data)\n",
+    )
+    .unwrap();
+    let diff_edit = scratch.path().join("edit.diff");
+    std::fs::write(&diff_edit, CLEAN).unwrap();
+    for checker in ["taint", "flow"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args([checker, "--diff", diff_edit.to_str().unwrap()])
+            .current_dir(root.path())
+            .env("LEYLINE_SCRATCH_DIR", scratch.path().join("s"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{checker}: {:?}", out);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "unknown", "{v}");
+        let rules: Vec<&str> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str())
+            .collect();
+        assert_eq!(rules, ["context_missing"], "{v}");
+    }
+    let new_file_diff = scratch.path().join("new.diff");
+    std::fs::write(
+        &new_file_diff,
+        "diff --git a/pkg/ok.py b/pkg/ok.py\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n--- /dev/null\n+++ b/pkg/ok.py\n@@ -0,0 +1,2 @@\n+def ok(x):\n+    return x + 1\n",
+    )
+    .unwrap();
+    for checker in ["taint", "flow"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args([checker, "--diff", new_file_diff.to_str().unwrap()])
+            .env("LEYLINE_SCRATCH_DIR", scratch.path().join("s"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{checker}: {:?}", out);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "clear", "{v}");
+    }
+}
+
+/// Round 4 / S12: a symlinked `--root` is detected via `symlink_metadata` before canonicalize
+/// and returns `unknown` (`root_not_parent`, exit 3), never `clear` and never exit 2.
+#[cfg(unix)]
+#[test]
+fn r4_s12_symlinked_root_returns_root_not_parent() {
+    let real = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(real.path().join("app")).unwrap();
+    std::fs::write(
+        real.path().join("app/store.py"),
+        "def save(path, data):\n    return len(data)\n",
+    )
+    .unwrap();
+    let link = scratch.path().join("root-link");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let diff = scratch.path().join("d.diff");
+    std::fs::write(&diff, CLEAN).unwrap();
+    for checker in ["taint", "flow"] {
+        let out = run(
+            &link,
+            &scratch.path().join("s"),
+            &[checker, "--diff", diff.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(3), "{checker}: {:?}", out);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "unknown", "{v}");
+        let rules: Vec<&str> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str())
+            .collect();
+        assert_eq!(rules, ["root_not_parent"], "{v}");
     }
 }
