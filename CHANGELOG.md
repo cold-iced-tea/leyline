@@ -30,6 +30,8 @@
 ### Fixed
 
 - The `marain-v03` report paths (`aspect`, `foil`, `strain`, `writ-match`) build their header with `Header::v03` explicitly, so they keep emitting `@ok/0.3` now that `Header::new` emits `@1.0`.
+- A tremor `aspect_digest` that does not survive secret redaction and v0.3 re-encoding is rejected at ingest (`TremorRecord::from_json`, `save_tremors`). `to_marain_tremor` returns an error instead of silently dropping it.
+- One stored tremor record that fails validation no longer aborts `strain` for every target. `load_tremors` still rejects structurally malformed stores. `compute_strain` skips each invalid stored record, and the `leyline-strain/1` JSON reports the count as `skipped_invalid`, emitted only when non-zero, so normal output is byte-identical.
 
 ### Rollback
 

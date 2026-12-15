@@ -237,11 +237,12 @@ impl TremorRecord {
         Self {
             kind: self.kind,
             subject: truncate_utf8(&redact_secrets(&self.subject), MAX_TREMOR_FIELD_BYTES),
+            // A blank digest is kept (not mapped to None) so it stays invalid after redaction:
+            // `compute_strain` then skips and counts it instead of accepting it digest-less.
             aspect_digest: self
                 .aspect_digest
                 .as_deref()
-                .map(|a| truncate_utf8(&redact_secrets(a), MAX_TREMOR_FIELD_BYTES))
-                .filter(|s| !::marain::atom::is_blank_or_invisible(s)),
+                .map(|a| truncate_utf8(&redact_secrets(a), MAX_TREMOR_FIELD_BYTES)),
             value: self.value,
             weight: self.weight,
             run_id: self
@@ -264,15 +265,15 @@ impl TremorRecord {
     /// never silently dropped.
     pub fn to_marain_tremor(&self) -> Result<Tremor> {
         let safe = self.redacted();
-        let aspect_digest = match (&self.aspect_digest, safe.aspect_digest.as_deref()) {
-            (None, _) => None,
-            (Some(_), None) => {
-                anyhow::bail!("tremor aspect_digest is empty after secret redaction")
-            }
-            (Some(_), Some(redacted)) => Some(project_aspect_digest(redacted).context(
-                "tremor aspect_digest does not survive secret redaction and v0.3 re-encoding",
-            )?),
-        };
+        let aspect_digest = safe
+            .aspect_digest
+            .as_deref()
+            .map(|redacted| {
+                project_aspect_digest(redacted).context(
+                    "tremor aspect_digest does not survive secret redaction and v0.3 re-encoding",
+                )
+            })
+            .transpose()?;
         Ok(Tremor {
             kind: safe.kind,
             subject: safe.subject,
@@ -300,7 +301,17 @@ impl TremorRecord {
         }))
     }
 
+    /// Parse and validate one tremor record at ingest. Rejects any record that fails
+    /// [`TremorRecord::validate`], then applies S7 redaction.
     pub fn from_json(v: &V) -> Result<Self> {
+        let rec = Self::parse_json(v)?;
+        rec.validate()?;
+        Ok(rec.redacted())
+    }
+
+    /// Structural parse only (field presence and JSON types), without semantic validation or
+    /// redaction.
+    fn parse_json(v: &V) -> Result<Self> {
         let kind_str = required(v, "kind")?;
         let kind = TremorKind::parse(kind_str)
             .with_context(|| format!("invalid tremor kind `{kind_str}`"))?;
@@ -369,8 +380,7 @@ impl TremorRecord {
             model,
             baseline,
         };
-        rec.validate()?;
-        Ok(rec.redacted())
+        Ok(rec)
     }
 }
 
@@ -383,6 +393,9 @@ pub struct StrainReport {
     pub total_tremors_scanned: usize,
     pub recent_tremors: Vec<TremorRecord>,
     pub quarantined_count: Option<u64>,
+    /// Stored tremor records skipped because they failed [`TremorRecord::validate`]. Emitted in
+    /// JSON as `skipped_invalid` only when non-zero, so normal output is unchanged.
+    pub skipped_invalid: usize,
 }
 
 impl StrainReport {
@@ -391,7 +404,7 @@ impl StrainReport {
         for t in &self.recent_tremors {
             recent_json.push(t.to_json()?);
         }
-        Ok(json!({
+        let mut out = json!({
             "format": "leyline-strain/1",
             "status": "ok",
             "subject": self.subject,
@@ -404,7 +417,11 @@ impl StrainReport {
             "quarantined_count": self.quarantined_count,
             "total_tremors_scanned": self.total_tremors_scanned,
             "recent_tremors": recent_json,
-        }))
+        });
+        if self.skipped_invalid > 0 {
+            out["skipped_invalid"] = json!(self.skipped_invalid);
+        }
+        Ok(out)
     }
 
     /// Project into a strict bijective Marain v0.3 `@strain` + `@tremor` frame.
@@ -491,7 +508,10 @@ pub fn save_tremors(path: &Path, tremors: &[TremorRecord]) -> Result<()> {
 }
 
 /// Load `TremorRecord` entries from a bounded, symlink-safe JSON sidecar store
-/// (rejecting non-finite floats and S7-redacting on read).
+/// (S7-redacting on read). A structurally malformed store or record (wrong format, missing
+/// field, wrong JSON type) is an error. Records that parse but fail
+/// [`TremorRecord::validate`] are returned as stored; [`compute_strain`] skips and counts them,
+/// so one bad stored record cannot abort `strain` for every target.
 pub fn load_tremors(path: &Path) -> Result<Vec<TremorRecord>> {
     let Some(raw) = read_bounded_regular_file(path, MAX_TREMOR_STORE_BYTES)? else {
         return Ok(Vec::new());
@@ -521,7 +541,7 @@ pub fn load_tremors(path: &Path) -> Result<Vec<TremorRecord>> {
     );
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        out.push(TremorRecord::from_json(item)?);
+        out.push(TremorRecord::parse_json(item)?.redacted());
     }
     Ok(out)
 }
@@ -568,8 +588,15 @@ pub fn compute_strain(
         .and_then(|a| decode_aspect_line(&a.compact_wire).ok());
 
     let mut matched_timed: Vec<(i128, usize, TremorRecord)> = Vec::new();
+    let mut skipped_invalid = 0usize;
     for (orig_idx, raw) in tremors.iter().enumerate() {
-        raw.validate()?;
+        // A stored record that fails validation (for example an aspect_digest that does not
+        // survive redaction and v0.3 re-encoding) is skipped and counted, never fatal: one bad
+        // record must not abort strain for every target. Ingest (`from_json`) still rejects it.
+        if raw.validate().is_err() {
+            skipped_invalid += 1;
+            continue;
+        }
         let observed_ns = parse_observed_at_utc_nanos(&raw.observed_at)?;
         let t = raw.redacted();
         let subject_hit = threshold_matches(&safe_subject, &t.subject)
@@ -684,6 +711,7 @@ pub fn compute_strain(
         total_tremors_scanned: tremors.len(),
         recent_tremors: windowed.to_vec(),
         quarantined_count,
+        skipped_invalid,
     })
 }
 

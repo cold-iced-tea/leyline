@@ -6,7 +6,9 @@ use leyline_core::marain_codec::{
     AspectDigest, Frame, FrameBody, Header, TremorKind, decode_aspect_line, encode_aspect_compact,
     try_encode,
 };
-use leyline_core::{AspectReport, TremorRecord, Writ, WritRuling, compute_strain, match_writs};
+use leyline_core::{
+    AspectReport, TremorRecord, Writ, WritRuling, compute_strain, load_tremors, match_writs,
+};
 
 fn digest(sigil: &str) -> AspectDigest {
     AspectDigest {
@@ -175,7 +177,10 @@ fn tremor_aspect_that_cannot_be_projected_is_rejected_not_dropped() {
             "aspect_digest": r.aspect_digest,
         });
         assert!(TremorRecord::from_json(&json).is_err());
-        assert!(compute_strain("src/lib.rs", None, std::slice::from_ref(r), 20).is_err());
+        // A stored record that slips past ingest is skipped and counted, never fatal (N1).
+        let rep = compute_strain("src/lib.rs", None, std::slice::from_ref(r), 20).unwrap();
+        assert_eq!(rep.skipped_invalid, 1);
+        assert_eq!(rep.strain.tremor_count, 0);
         assert!(
             r.to_marain_tremor().is_err(),
             "projection must not drop {:?} silently",
@@ -213,4 +218,73 @@ fn tremor_aspect_that_cannot_be_projected_is_rejected_not_dropped() {
         decode_aspect_line(&line).expect("raw line decodes");
         assert_rejected(&rec(line));
     }
+}
+
+/// Bandit Bob round 2 N1: one stored tremor that fails validation (here an aspect_digest whose
+/// redacted copy no longer decodes) used to abort `strain` for every target. `load_tremors`
+/// still rejects structurally malformed stores, but `compute_strain` now skips the invalid
+/// record and reports `skipped_invalid`; the other records and the JSON are unchanged.
+#[test]
+fn strain_skips_invalid_stored_tremor_and_reports_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = |run: &str, value: f64, aspect: Option<&str>| {
+        serde_json::json!({"kind": "retry_pressure", "subject": "src/lib.rs", "value": value,
+            "weight": 1.0, "aspect_digest": aspect, "run_id": run,
+            "observed_at": format!("2026-12-14T00:0{}:00Z", &run[1..]), "model": "m",
+            "baseline": 1.0})
+    };
+    let good = [
+        record("r1", 1.5, None),
+        record("r2", 2.5, None),
+        record("r3", 4.0, None),
+    ];
+    let bad_line = v03_line(&digest("fn:ghp_0123456789abcdefghijABCDEFGHIJ012345"));
+    let bad = record("r4", 3.0, Some(&bad_line));
+    assert!(
+        TremorRecord::from_json(&bad).is_err(),
+        "ingest still rejects it"
+    );
+    let blank = record("r5", 3.0, Some("   "));
+    assert!(
+        TremorRecord::from_json(&blank).is_err(),
+        "ingest still rejects it"
+    );
+
+    let write = |name: &str, recs: &[serde_json::Value]| {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            serde_json::json!({"format": "leyline-tremors/1", "tremors": recs}).to_string(),
+        )
+        .unwrap();
+        load_tremors(&path).expect("sidecar with an invalid record still loads")
+    };
+    let clean = write("clean.json", &good);
+    let mut mixed_recs = good.to_vec();
+    mixed_recs.insert(1, bad);
+    mixed_recs.push(blank);
+    let mixed = write("mixed.json", &mixed_recs);
+
+    let clean_rep = compute_strain("src/lib.rs", None, &clean, 20).unwrap();
+    let mixed_rep = compute_strain("src/lib.rs", None, &mixed, 20).expect("strain succeeds");
+    assert_eq!(clean_rep.skipped_invalid, 0);
+    assert_eq!(mixed_rep.skipped_invalid, 2);
+    assert_eq!(mixed_rep.recent_tremors, clean_rep.recent_tremors);
+    assert_eq!(mixed_rep.strain, clean_rep.strain);
+    assert_eq!(mixed_rep.total_tremors_scanned, 5);
+
+    let clean_json = clean_rep.to_json().unwrap();
+    assert!(
+        clean_json.get("skipped_invalid").is_none(),
+        "absent when zero"
+    );
+    let mut mixed_json = mixed_rep.to_json().unwrap();
+    assert_eq!(mixed_json["skipped_invalid"], 2);
+    let obj = mixed_json.as_object_mut().unwrap();
+    obj.remove("skipped_invalid");
+    obj.insert("total_tremors_scanned".into(), serde_json::json!(3));
+    assert_eq!(mixed_json, clean_json, "everything else is unchanged");
+    // The strain frames still encode.
+    mixed_rep.to_marain_v03("n1").unwrap();
+    mixed_rep.to_marain_v1("n1").unwrap();
 }

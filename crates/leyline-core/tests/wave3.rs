@@ -579,7 +579,10 @@ fn pitch4_threat3_and_exp20_baseline_centered_rolling_strain() {
             baseline: None,
         }];
         assert!(save_tremors(&dir.path().join("bad.json"), &bad).is_err());
-        assert!(compute_strain("src/auth.rs", None, &bad, 10).is_err());
+        // Ingest-time rejection lives in from_json/save_tremors; a stored invalid record is
+        // skipped and counted by compute_strain instead of aborting strain (Bandit Bob N1).
+        let rep = compute_strain("src/auth.rs", None, &bad, 10).unwrap();
+        assert_eq!((rep.skipped_invalid, rep.strain.tremor_count), (1, 0));
     }
 }
 
@@ -2103,7 +2106,8 @@ diff --git \"a/src/caf\\303\\251.rs\" \"b/src/caf\\303\\251.rs\"
 }
 
 /// Regression for leyline-wave3-r19-0001:
-/// `TremorRecord::validate` rejects non-`@aspect` `aspect_digest` strings fail-closed, and
+/// `TremorRecord::validate` rejects non-`@aspect` `aspect_digest` strings fail-closed
+/// (`compute_strain` skips and counts such stored records), and
 /// `TremorRecord::to_marain_tremor` checks `aspect_digest` via `decode_aspect_line` so
 /// `StrainReport::to_marain_v03` never fails with `E_ORTH_VIOLATION`. Since Bandit Bob Stage 3
 /// L2 it returns an error for an invalid digest instead of silently dropping it.
@@ -2124,10 +2128,13 @@ fn regression_r19_0001_tremor_aspect_digest_validation_and_marain_projection() {
         bad.validate().is_err(),
         "TremorRecord::validate must reject non-@aspect aspect_digest"
     );
-    assert!(
-        compute_strain("src/auth.rs", None, std::slice::from_ref(&bad), 20).is_err(),
-        "compute_strain must reject invalid tremor aspect_digest"
+    // compute_strain skips and counts it rather than aborting (Bandit Bob N1).
+    let skipped = compute_strain("src/auth.rs", None, std::slice::from_ref(&bad), 20).unwrap();
+    assert_eq!(
+        skipped.skipped_invalid, 1,
+        "compute_strain must not use the invalid record"
     );
+    assert_eq!(skipped.strain.tremor_count, 0);
     // Even if to_marain_tremor is invoked directly on an unvalidated/redacted record, an
     // invalid aspect_digest is a clear error, never a silent drop or an encode_orth failure.
     assert!(bad.to_marain_tremor().is_err());
@@ -2918,6 +2925,7 @@ fn regression_r26_0002_foil_strain_writ_quarantined_count_undercount() {
         total_tremors_scanned: 0,
         recent_tremors: vec![],
         quarantined_count: Some(1),
+        skipped_invalid: 0,
     };
     let ws = strain_rep.to_marain_v03("t").unwrap();
     let fs_frame = decode_orth(&ws).unwrap();
