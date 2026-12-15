@@ -18,6 +18,9 @@ pub struct TestRegion {
     /// counts when the parent image has a region with the same key: an exemption never rests on
     /// an attribute (or an enclosing item) the diff changed.
     pub key: String,
+    /// True when this region rests solely on a bare `#[test]` attribute (not `#[cfg(test)]`),
+    /// so R5 can invalidate it when the file imports or defines an item named `test`.
+    pub from_bare_test_attr: bool,
 }
 
 /// How a Rust image pulls in another file.
@@ -34,8 +37,8 @@ pub enum IncludeKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CodeInclude {
     pub kind: IncludeKind,
-    /// The plain literal target, or `None` when it cannot be read statically (a macro argument,
-    /// an escape, a raw string, `cfg_attr`, a module nested in an inline module).
+    /// The plain or raw literal target (R18), or `None` when it cannot be read statically (a macro
+    /// argument, an escape, `concat!`, etc.).
     pub target: Option<String>,
     /// Line of the route keyword (`include*` or `path`), 1-based.
     pub line: usize,
@@ -46,6 +49,18 @@ pub struct CodeInclude {
     /// Raw source snippet of the target/route (used only for conservative S9 non-code reach
     /// checks when `target` is `None`).
     pub raw_target: Option<String>,
+    /// Enclosing inline `mod <name> { ... }` segments at the site of this route (R22).
+    pub inline_mod_prefix: Vec<String>,
+}
+
+/// An out-of-line `mod <name>;` declaration without `#[path]` (R21 module-tree walk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModDecl {
+    pub name: String,
+    /// Enclosing inline `mod <name> { ... }` segments at the site of this declaration.
+    pub inline_mod_prefix: Vec<String>,
+    /// True when the `mod` item carries a `#[cfg(...)]` or `#[cfg_attr(...)]` attribute.
+    pub is_cfg_gated: bool,
 }
 
 /// A `macro_rules!` or proc-macro definition found by `tree-sitter-rust`.
@@ -79,8 +94,36 @@ pub struct MacroCall {
     /// True when the invocation's token tree contains a hazard token (sink-word identifier,
     /// `macro_rules`, or an `ERROR`/`MISSING` node).
     pub has_hazard_token: bool,
+    /// True when the token tree contains a `macro_rules` token or a syntax `ERROR`/`MISSING` node
+    /// (R3: these stay `macro_unverified`, whereas sink calls inside std/pinned macro arguments
+    /// become normal rule hits).
+    pub has_macro_def_or_error: bool,
+    /// Sink-word call expressions `(sink_word, 1-based line)` inside the macro argument token tree
+    /// (R3).
+    pub sink_calls: Vec<(&'static str, usize)>,
+    /// True when the invocation sits in item position (file or module scope, not inside a function
+    /// body), where an unverified macro could emit item/macro definitions (R2).
+    pub is_item_position: bool,
+    /// True when the invocation sits inside an inline `mod { ... }` block.
+    pub in_inline_mod: bool,
+    /// True when the invocation's token tree has any argument that is not a plain relative literal
+    /// (non-string ident/expr, escape sequence, `$VAR`, `{`, absolute `/`, `..`) (R10).
+    pub has_unresolvable_arg: bool,
+    /// True when written with a leading `::` path (e.g. `::std::println!`, R14).
+    pub has_leading_colons: bool,
     /// Decoded string literal arguments (including concatenated `concat!(...)` strings) for S7/S9.
     pub arg_strings: Vec<String>,
+}
+
+/// A Rust glob import `use <path>::*;` (R2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobImport {
+    /// Normalized path segments preceding `*` (e.g. `["super"]`, `["crate", "m"]`, `["serde_json"]`).
+    pub path: Vec<String>,
+    /// True when declared with `pub` visibility (`pub use ...::*;`).
+    pub is_pub: bool,
+    /// True when declared inside an inline `mod { ... }` block.
+    pub in_inline_mod: bool,
 }
 
 /// A non-builtin Rust attribute or `#[derive(...)]` entry found by `tree-sitter-rust` (S7/S9).
@@ -103,6 +146,8 @@ pub struct ExternalAttr {
     pub has_hazard_token: bool,
     /// Decoded string literal arguments inside the attribute (including `concat!`).
     pub arg_strings: Vec<String>,
+    /// True when written with a leading `::` path (e.g. `::core::...`, R14).
+    pub has_leading_colons: bool,
     /// Non-builtin derive paths attached to the enclosing item (so helper attributes like
     /// `#[serde(...)]` or `#[arg(...)]` can be linked to their governing pinned derive).
     pub enclosing_derives: Vec<String>,
@@ -119,16 +164,31 @@ pub struct ParseIssue {
 pub struct RustFacts {
     pub regions: Vec<TestRegion>,
     pub includes: Vec<CodeInclude>,
+    /// Out-of-line `mod <name>;` declarations without `#[path]` (R21).
+    pub mod_decls: Vec<ModDecl>,
     pub macro_defs: Vec<MacroDef>,
     pub macro_calls: Vec<MacroCall>,
     /// Non-builtin derives and attributes (S7 / S9).
     pub external_attrs: Vec<ExternalAttr>,
-    /// Explicit non-glob `use` imports in this file: local name -> `Some(root_crate)` when
-    /// unambiguously imported from an external crate path, `None` when local (`self`/`super`/`crate`)
-    /// or ambiguous.
-    pub explicit_imports: BTreeMap<String, Option<String>>,
+    /// Explicit non-glob `use` imports in this file: local name -> `Some(full_path_segments)`
+    /// when unambiguous (e.g. `use m::evil as println;` -> `"println" -> Some(["m", "evil"])`),
+    /// `None` when ambiguous (R9).
+    pub explicit_imports: BTreeMap<String, Option<Vec<String>>>,
+    /// Non-glob `pub use` re-exports in this file: exported local name -> normalized source path
+    /// segments (R2).
+    pub pub_reexports: BTreeMap<String, Vec<String>>,
+    /// Glob imports (`use ...::*;`) in this file (R2).
+    pub glob_imports: Vec<GlobImport>,
     /// True when this file contains any glob `use ...::*;` or `#[macro_use]`.
     pub has_glob_or_macro_use: bool,
+    /// True when `#[macro_use]` is applied to a `mod` item or non-`extern crate` item (R2).
+    pub has_workspace_macro_use: bool,
+    /// Crate names from `#[macro_use] extern crate <name>;` (R2).
+    pub macro_use_extern_crates: Vec<String>,
+    /// True when this file declares a `#[cfg(...)]` or `#[cfg_attr(...)]` `mod` item (R2).
+    pub has_cfg_mod: bool,
+    /// True when this file imports or defines an item named `test` (R5: invalidates bare `#[test]`).
+    pub shadows_test_attr: bool,
     /// 1-based lines where `c"..."`, `cr"..."`, or `cr#"..."#` appear (S4).
     pub c_string_lines: Vec<usize>,
     /// `ERROR` or `MISSING` nodes anywhere in the CST.
@@ -460,11 +520,23 @@ fn is_item(kind: &str) -> bool {
     )
 }
 
-/// Plain (non-raw, non-escaped, non-empty) string literal value from a single literal token.
+/// Plain (no escapes, non-empty) string or raw-string literal value from a single literal token
+/// (R18: `r"x.rs"` and `r#"..."#` are exact literals).
 fn plain_string_literal(text: &str) -> Option<String> {
     let t = text.trim();
+    if let Some(after_r) = t.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let rest = &after_r[hashes..];
+        let inner = rest.strip_prefix('"')?;
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        let val = inner.strip_suffix(&suffix)?;
+        if val.is_empty() || val.contains(['\0', '\n', '\r', '\\']) {
+            return None;
+        }
+        return Some(val.to_owned());
+    }
     let inner = t.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.is_empty() || inner.contains(['"', '\\']) {
+    if inner.is_empty() || inner.contains(['"', '\\', '\0', '\n', '\r']) {
         return None;
     }
     Some(inner.to_owned())
@@ -762,8 +834,69 @@ fn detect_adjacent_c_strings(toks: &[CstTok<'_>], c_string_lines: &mut Vec<usize
 struct TokenTreeScan {
     has_route: bool,
     has_hazard: bool,
+    has_macro_def_or_error: bool,
+    has_unresolvable_arg: bool,
+    sink_calls: Vec<(&'static str, usize)>,
     includes: Vec<CodeInclude>,
     arg_strings: Vec<String>,
+}
+
+/// R10 / R22: True when the inner tokens of a macro invocation contain any argument that is not a
+/// plain literal (any non-string token other than `,`, or any string literal containing an escape
+/// sequence, `$`, `{`, leading `/`, or `\`). Relative `..` segments are normalized lexically by
+/// callers per R22 rather than rejected here.
+fn token_tree_has_unresolvable_arg(toks: &[CstTok<'_>]) -> bool {
+    let inner = if toks.len() >= 2
+        && matches!(toks.first().map(|t| t.text), Some("(" | "[" | "{"))
+        && matches!(toks.last().map(|t| t.text), Some(")" | "]" | "}"))
+    {
+        &toks[1..toks.len() - 1]
+    } else {
+        toks
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    for tok in inner {
+        if tok.text == "," {
+            continue;
+        }
+        if !tok.is_string_like() {
+            return true;
+        }
+        let Some(val) = plain_string_literal(tok.text) else {
+            return true;
+        };
+        if val.starts_with('/') || val.contains('$') || val.contains('{') || val.contains('\\') {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the token at `idx` is immediately followed by a call `(` or turbofish `::<...>(...)`.
+fn is_followed_by_call_paren(toks: &[CstTok<'_>], idx: usize) -> bool {
+    let Some(next) = toks.get(idx + 1) else {
+        return false;
+    };
+    if next.text == "(" {
+        return true;
+    }
+    if next.text == "::" && toks.get(idx + 2).is_some_and(|t| t.text == "<") {
+        let mut depth = 1usize;
+        let mut j = idx + 3;
+        while j < toks.len() && depth > 0 {
+            match toks[j].text {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                ">>" => depth = depth.saturating_sub(2),
+                _ => {}
+            }
+            j += 1;
+        }
+        return toks.get(j).is_some_and(|t| t.text == "(");
+    }
+    false
 }
 
 /// Scan a `macro_definition` or `macro_invocation` token tree using tree-sitter's own CST
@@ -791,6 +924,8 @@ fn scan_token_tree(
 
     let mut has_route = false;
     let mut has_hazard = saw_error;
+    let mut has_macro_def_or_error = saw_error;
+    let mut sink_calls: Vec<(&'static str, usize)> = Vec::new();
     let mut includes = Vec::new();
 
     // Track enclosing delimiter stack to recognize `# [...]` / `#! [...]` attribute contexts
@@ -854,9 +989,13 @@ fn scan_token_tree(
             let norm = strip_raw_ident(tok.text);
             if norm == "macro_rules" {
                 has_hazard = true;
+                has_macro_def_or_error = true;
             }
-            if crate::aspect::sink_word(norm).is_some() {
+            if let Some(sw) = crate::aspect::sink_word(norm) {
                 has_hazard = true;
+                if is_followed_by_call_paren(&toks, i) {
+                    sink_calls.push((sw, tok.start_line));
+                }
             }
             match norm {
                 "include" | "include_str" | "include_bytes" => {
@@ -888,6 +1027,7 @@ fn scan_token_tree(
                         anchor: tok.start_line,
                         last_line,
                         raw_target,
+                        inline_mod_prefix: Vec::new(),
                     });
                 }
                 "path" if in_attr.is_some() && next_text(1) == Some("=") => {
@@ -909,6 +1049,7 @@ fn scan_token_tree(
                         anchor,
                         last_line,
                         raw_target,
+                        inline_mod_prefix: Vec::new(),
                     });
                 }
                 _ => {}
@@ -917,17 +1058,22 @@ fn scan_token_tree(
     }
 
     let arg_strings = extract_arg_strings(&toks);
+    let has_unresolvable_arg = token_tree_has_unresolvable_arg(&toks);
     TokenTreeScan {
         has_route,
         has_hazard,
+        has_macro_def_or_error,
+        has_unresolvable_arg,
+        sink_calls,
         includes,
         arg_strings,
     }
 }
 
 /// Extract the outer attribute's leading path tokens from CST tokens of an `attribute_item` or
-/// `inner_attribute_item` (skipping `#`, optional `!`, and `[`). Returns `(norm_path, leaf, body_start_idx)`.
-fn parse_attr_header(toks: &[CstTok<'_>]) -> (String, String, usize) {
+/// `inner_attribute_item` (skipping `#`, optional `!`, and `[`).
+/// Returns `(norm_path, leaf, body_start_idx, has_leading_colons)`.
+fn parse_attr_header(toks: &[CstTok<'_>]) -> (String, String, usize, bool) {
     let mut i = 0usize;
     if toks.get(i).is_some_and(|t| t.text == "#") {
         i += 1;
@@ -938,9 +1084,12 @@ fn parse_attr_header(toks: &[CstTok<'_>]) -> (String, String, usize) {
     if toks.get(i).is_some_and(|t| t.text == "[") {
         i += 1;
     }
-    if toks.get(i).is_some_and(|t| t.text == "::") {
+    let has_leading_colons = if toks.get(i).is_some_and(|t| t.text == "::") {
         i += 1;
-    }
+        true
+    } else {
+        false
+    };
     let mut segs: Vec<&str> = Vec::new();
     while let Some(tok) = toks.get(i) {
         if tok.is_ident_like() {
@@ -957,11 +1106,12 @@ fn parse_attr_header(toks: &[CstTok<'_>]) -> (String, String, usize) {
     }
     let norm = segs.join("::");
     let leaf = segs.last().copied().unwrap_or("").to_owned();
-    (norm, leaf, i)
+    (norm, leaf, i, has_leading_colons)
 }
 
 /// Parse comma-separated path entries inside `#[derive(A, B::C, ...)]`.
-fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, String)> {
+/// Returns `(norm_path, leaf, has_leading_colons)`.
+fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     let mut i = start;
     if toks.get(i).is_none_or(|t| t.text != "(") {
@@ -969,6 +1119,7 @@ fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, Strin
     }
     i += 1;
     let mut segs: Vec<&str> = Vec::new();
+    let mut leading_colons = false;
     let mut depth = 0usize;
     while let Some(tok) = toks.get(i) {
         match tok.text {
@@ -977,7 +1128,7 @@ fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, Strin
                 if !segs.is_empty() {
                     let norm = segs.join("::");
                     let leaf = segs.last().copied().unwrap_or("").to_owned();
-                    out.push((norm, leaf));
+                    out.push((norm, leaf, leading_colons));
                 }
                 break;
             }
@@ -986,11 +1137,16 @@ fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, Strin
                 if !segs.is_empty() {
                     let norm = segs.join("::");
                     let leaf = segs.last().copied().unwrap_or("").to_owned();
-                    out.push((norm, leaf));
+                    out.push((norm, leaf, leading_colons));
                     segs.clear();
+                    leading_colons = false;
                 }
             }
-            "::" if depth == 0 => {}
+            "::" if depth == 0 => {
+                if segs.is_empty() {
+                    leading_colons = true;
+                }
+            }
             _ if depth == 0 && tok.is_ident_like() => {
                 segs.push(strip_raw_ident(tok.text));
             }
@@ -1009,7 +1165,7 @@ fn parse_derive_entries(toks: &[CstTok<'_>], start: usize) -> Vec<(String, Strin
 fn scan_attribute(
     n: Node<'_>,
     text: &str,
-    in_inline_mod: bool,
+    inline_mods: &[String],
     enclosing_derives: &[String],
     depth: usize,
     out: &mut RustFacts,
@@ -1028,10 +1184,13 @@ fn scan_attribute(
     detect_adjacent_c_strings(&toks, &mut out.c_string_lines);
     let anchor = n.start_position().row + 1;
     let end_line = n.end_position().row + 1;
-    let (attr_norm, attr_leaf, body_idx) = parse_attr_header(&toks);
+    let (attr_norm, attr_leaf, body_idx, attr_leading_colons) = parse_attr_header(&toks);
 
     if attr_leaf == "macro_use" {
         out.has_glob_or_macro_use = true;
+        if n.kind() == "inner_attribute_item" {
+            out.has_workspace_macro_use = true;
+        }
     }
 
     let is_rustc_path_or_cfg = matches!(attr_leaf.as_str(), "path" | "cfg_attr");
@@ -1043,11 +1202,7 @@ fn scan_attribute(
             {
                 let (target, raw_target, last_line) = match toks.get(i + 2) {
                     Some(arg) if arg.is_string_like() => (
-                        if in_inline_mod {
-                            None
-                        } else {
-                            plain_string_literal(arg.text)
-                        },
+                        plain_string_literal(arg.text),
                         Some(arg.text.to_owned()),
                         arg.end_line,
                     ),
@@ -1061,6 +1216,7 @@ fn scan_attribute(
                     anchor,
                     last_line,
                     raw_target,
+                    inline_mod_prefix: inline_mods.to_vec(),
                 });
             }
         }
@@ -1083,7 +1239,7 @@ fn scan_attribute(
     }
 
     if attr_leaf == "derive" {
-        for (d_norm, d_leaf) in parse_derive_entries(&toks, body_idx) {
+        for (d_norm, d_leaf, d_leading) in parse_derive_entries(&toks, body_idx) {
             if !is_builtin_derive(&d_norm) {
                 out.external_attrs.push(ExternalAttr {
                     norm_path: d_norm,
@@ -1095,6 +1251,7 @@ fn scan_attribute(
                     has_route_token: false,
                     has_hazard_token: saw_error,
                     arg_strings: Vec::new(),
+                    has_leading_colons: d_leading,
                     enclosing_derives: Vec::new(),
                 });
             }
@@ -1125,6 +1282,7 @@ fn scan_attribute(
             has_route_token: scan.has_route,
             has_hazard_token: scan.has_hazard || saw_error,
             arg_strings: scan.arg_strings,
+            has_leading_colons: attr_leading_colons,
             enclosing_derives: enclosing_derives.to_vec(),
         });
     }
@@ -1147,9 +1305,9 @@ fn extract_item_derives(attrs: &[Node<'_>], text: &str) -> Vec<String> {
             &mut dummy_cs,
             &mut saw_err,
         );
-        let (_, leaf, body_idx) = parse_attr_header(&toks);
+        let (_, leaf, body_idx, _) = parse_attr_header(&toks);
         if leaf == "derive" {
-            for (d_norm, _) in parse_derive_entries(&toks, body_idx) {
+            for (d_norm, _, _) in parse_derive_entries(&toks, body_idx) {
                 if !is_builtin_derive(&d_norm) {
                     out.push(d_norm);
                 }
@@ -1183,101 +1341,96 @@ fn collect_proc_macro_defs(attrs: &[Node<'_>], func: Node<'_>, text: &str, out: 
             &mut dummy_cs,
             &mut saw_err,
         );
-        let (_, leaf, body_idx) = parse_attr_header(&toks);
-        match leaf.as_str() {
-            "proc_macro" | "proc_macro_attribute" if !fn_name.is_empty() => {
-                out.macro_defs.push(MacroDef {
-                    name: fn_name.clone(),
-                    start_line,
-                    end_line,
-                    has_route: false,
-                    is_proc_macro: true,
-                    body_sig: sig.clone(),
-                });
+        // Scan both direct `#[proc_macro*]` and `#[cfg_attr(..., proc_macro*)]` (R13 / Bob H7).
+        for (pos, tok) in toks.iter().enumerate() {
+            if !tok.is_ident_like() {
+                continue;
             }
-            "proc_macro_derive" => {
-                // `#[proc_macro_derive(TraitName, attributes(a, b))]`
-                let mut i = body_idx;
-                if toks.get(i).is_some_and(|t| t.text == "(") {
-                    i += 1;
-                    if let Some(tok) = toks.get(i)
-                        && tok.is_ident_like()
-                    {
-                        out.macro_defs.push(MacroDef {
-                            name: strip_raw_ident(tok.text).to_owned(),
-                            start_line,
-                            end_line,
-                            has_route: false,
-                            is_proc_macro: true,
-                            body_sig: sig.clone(),
-                        });
-                    }
-                    // Also record helper attributes named in `attributes(...)`.
-                    while i < toks.len() {
-                        if toks[i].is_ident_like()
-                            && strip_raw_ident(toks[i].text) == "attributes"
-                            && toks.get(i + 1).is_some_and(|t| t.text == "(")
-                        {
-                            i += 2;
-                            while i < toks.len() && toks[i].text != ")" {
-                                if toks[i].is_ident_like() {
-                                    out.macro_defs.push(MacroDef {
-                                        name: strip_raw_ident(toks[i].text).to_owned(),
-                                        start_line,
-                                        end_line,
-                                        has_route: false,
-                                        is_proc_macro: true,
-                                        body_sig: sig.clone(),
-                                    });
-                                }
-                                i += 1;
-                            }
-                        }
+            let ident = strip_raw_ident(tok.text);
+            match ident {
+                "proc_macro" | "proc_macro_attribute" if !fn_name.is_empty() => {
+                    out.macro_defs.push(MacroDef {
+                        name: fn_name.clone(),
+                        start_line,
+                        end_line,
+                        has_route: false,
+                        is_proc_macro: true,
+                        body_sig: sig.clone(),
+                    });
+                }
+                "proc_macro_derive" => {
+                    // `#[proc_macro_derive(TraitName, attributes(a, b))]`
+                    let mut i = pos + 1;
+                    if toks.get(i).is_some_and(|t| t.text == "(") {
                         i += 1;
+                        if let Some(t) = toks.get(i)
+                            && t.is_ident_like()
+                        {
+                            out.macro_defs.push(MacroDef {
+                                name: strip_raw_ident(t.text).to_owned(),
+                                start_line,
+                                end_line,
+                                has_route: false,
+                                is_proc_macro: true,
+                                body_sig: sig.clone(),
+                            });
+                        }
+                        while i < toks.len() && toks[i].text != ")" {
+                            if toks[i].is_ident_like()
+                                && strip_raw_ident(toks[i].text) == "attributes"
+                                && toks.get(i + 1).is_some_and(|t| t.text == "(")
+                            {
+                                i += 2;
+                                while i < toks.len() && toks[i].text != ")" {
+                                    if toks[i].is_ident_like() {
+                                        out.macro_defs.push(MacroDef {
+                                            name: strip_raw_ident(toks[i].text).to_owned(),
+                                            start_line,
+                                            end_line,
+                                            has_route: false,
+                                            is_proc_macro: true,
+                                            body_sig: sig.clone(),
+                                        });
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            i += 1;
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
 
-/// Record explicit non-glob `use` imports and detect glob `use ...::*;` (S7).
+/// Record explicit non-glob `use` imports with full normalized path segments (R9).
 fn record_import(
-    imports: &mut BTreeMap<String, Option<String>>,
+    imports: &mut BTreeMap<String, Option<Vec<String>>>,
     local: String,
-    root_crate: Option<String>,
+    full_path: Vec<String>,
 ) {
     match imports.get_mut(&local) {
         None => {
-            imports.insert(local, root_crate);
+            imports.insert(local, Some(full_path));
         }
         Some(existing) => {
-            if *existing != root_crate {
+            if existing.as_ref() != Some(&full_path) {
                 *existing = None;
             }
         }
     }
 }
 
-fn external_root_crate(segs: &[String]) -> Option<String> {
-    let first = segs.first()?;
-    if matches!(
-        first.as_str(),
-        "self" | "super" | "crate" | "std" | "core" | "alloc"
-    ) {
-        None
-    } else {
-        Some(first.clone())
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn collect_use_tree(
     n: Node<'_>,
     text: &str,
     prefix: &[String],
-    imports: &mut BTreeMap<String, Option<String>>,
-    has_glob: &mut bool,
+    is_pub: bool,
+    in_inline_mod: bool,
+    out: &mut RustFacts,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
@@ -1285,19 +1438,44 @@ fn collect_use_tree(
     }
     match n.kind() {
         "use_wildcard" => {
-            *has_glob = true;
+            out.has_glob_or_macro_use = true;
+            let mut full = prefix.to_vec();
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                let (norm, _) = normalize_rust_path(ch, text);
+                if !norm.is_empty() {
+                    full.extend(norm.split("::").map(str::to_owned));
+                }
+            }
+            out.glob_imports.push(GlobImport {
+                path: full,
+                is_pub,
+                in_inline_mod,
+            });
         }
         "identifier" | "crate" | "self" | "super" => {
             let seg = strip_raw_ident(text[n.byte_range()].trim()).to_owned();
             if seg == "self" {
                 if let Some(last) = prefix.last() {
-                    record_import(imports, last.clone(), external_root_crate(prefix));
+                    record_import(&mut out.explicit_imports, last.clone(), prefix.to_vec());
+                    if is_pub {
+                        out.pub_reexports.insert(last.clone(), prefix.to_vec());
+                    }
+                    if last == "test" {
+                        out.shadows_test_attr = true;
+                    }
                 }
                 return;
             }
             let mut full = prefix.to_vec();
             full.push(seg.clone());
-            record_import(imports, seg, external_root_crate(&full));
+            record_import(&mut out.explicit_imports, seg.clone(), full.clone());
+            if is_pub {
+                out.pub_reexports.insert(seg.clone(), full);
+            }
+            if seg == "test" {
+                out.shadows_test_attr = true;
+            }
         }
         "scoped_identifier" => {
             let (norm, leaf) = normalize_rust_path(n, text);
@@ -1306,7 +1484,13 @@ fn collect_use_tree(
             }
             let mut full = prefix.to_vec();
             full.extend(norm.split("::").map(str::to_owned));
-            record_import(imports, leaf, external_root_crate(&full));
+            record_import(&mut out.explicit_imports, leaf.clone(), full.clone());
+            if is_pub {
+                out.pub_reexports.insert(leaf.clone(), full);
+            }
+            if leaf == "test" {
+                out.shadows_test_attr = true;
+            }
         }
         "use_as_clause" => {
             let alias = n
@@ -1320,7 +1504,13 @@ fn collect_use_tree(
             if !alias.is_empty() && alias != "_" && !path.is_empty() {
                 let mut full = prefix.to_vec();
                 full.extend(path.split("::").map(str::to_owned));
-                record_import(imports, alias, external_root_crate(&full));
+                record_import(&mut out.explicit_imports, alias.clone(), full.clone());
+                if is_pub {
+                    out.pub_reexports.insert(alias.clone(), full);
+                }
+                if alias == "test" {
+                    out.shadows_test_attr = true;
+                }
             }
         }
         "scoped_use_list" => {
@@ -1332,19 +1522,19 @@ fn collect_use_tree(
                 }
             }
             if let Some(list) = n.child_by_field_name("list") {
-                collect_use_tree(list, text, &full, imports, has_glob, depth + 1);
+                collect_use_tree(list, text, &full, is_pub, in_inline_mod, out, depth + 1);
             }
         }
         "use_list" => {
             let mut c = n.walk();
             for ch in n.named_children(&mut c) {
-                collect_use_tree(ch, text, prefix, imports, has_glob, depth + 1);
+                collect_use_tree(ch, text, prefix, is_pub, in_inline_mod, out, depth + 1);
             }
         }
         _ => {
             let mut c = n.walk();
             for ch in n.named_children(&mut c) {
-                collect_use_tree(ch, text, prefix, imports, has_glob, depth + 1);
+                collect_use_tree(ch, text, prefix, is_pub, in_inline_mod, out, depth + 1);
             }
         }
     }
@@ -1378,7 +1568,7 @@ pub fn rust_facts(text: &str) -> Option<RustFacts> {
                 &mut dummy_cs,
                 &mut saw_err,
             );
-            let (_, leaf, _) = parse_attr_header(&toks);
+            let (_, leaf, _, _) = parse_attr_header(&toks);
             if matches!(leaf.as_str(), "cfg" | "cfg_attr") {
                 out.file_level_cfg_lines.push(n.start_position().row + 1);
             }
@@ -1391,9 +1581,15 @@ pub fn rust_facts(text: &str) -> Option<RustFacts> {
             start_line: 1,
             end_line: usize::MAX,
             key: file_key.clone(),
+            from_bare_test_attr: false,
         });
     }
-    walk(root, text, &file_key, file_test, false, &[], 0, &mut out);
+    walk(root, text, &file_key, file_test, &[], &[], 0, &mut out);
+    // R5: if any item named `test` is imported or defined in this file, a bare `#[test]` attribute
+    // is shadowed and does NOT prove test-only status.
+    if out.shadows_test_attr {
+        out.regions.retain(|r| !r.from_bare_test_attr);
+    }
     out.c_string_lines.sort_unstable();
     out.c_string_lines.dedup();
     out.parse_errors
@@ -1427,7 +1623,7 @@ fn walk(
     text: &str,
     chain: &str,
     in_test: bool,
-    in_inline_mod: bool,
+    inline_mods: &[String],
     enclosing_derives: &[String],
     depth: usize,
     out: &mut RustFacts,
@@ -1445,9 +1641,11 @@ fn walk(
             anchor: line,
             last_line: line,
             raw_target: None,
+            inline_mod_prefix: inline_mods.to_vec(),
         });
         return;
     }
+    let in_inline_mod = !inline_mods.is_empty();
     if n.is_error() || n.is_missing() {
         out.parse_errors.push(ParseIssue {
             start_line: n.start_position().row + 1,
@@ -1472,6 +1670,11 @@ fn walk(
 
     for child in children {
         let kind = child.kind();
+        // Tightened S1: a `shebang` node anywhere in the tree gives `parse_error`.
+        if kind == "shebang" {
+            out.has_shebang_node = true;
+            continue;
+        }
         if child.is_error() || child.is_missing() {
             out.parse_errors.push(ParseIssue {
                 start_line: child.start_position().row + 1,
@@ -1498,7 +1701,7 @@ fn walk(
         let end_line = child.end_position().row + 1;
         let mut child_chain = chain.to_owned();
         let mut child_test = in_test;
-        let mut child_inline = in_inline_mod;
+        let mut child_inline_mods: Vec<String> = inline_mods.to_vec();
 
         if matches!(kind, "attribute_item" | "inner_attribute_item") {
             // Find derives on the item this outer attribute is attached to (or enclosing struct/enum).
@@ -1519,20 +1722,19 @@ fn walk(
                     }
                 }
             }
-            scan_attribute(child, text, in_inline_mod, &item_derives, depth + 1, out);
+            scan_attribute(child, text, inline_mods, &item_derives, depth + 1, out);
             continue;
         }
 
         if kind == "use_declaration" {
+            let is_pub = {
+                let mut uc = child.walk();
+                child
+                    .named_children(&mut uc)
+                    .any(|ch| ch.kind() == "visibility_modifier")
+            };
             if let Some(arg) = child.child_by_field_name("argument") {
-                collect_use_tree(
-                    arg,
-                    text,
-                    &[],
-                    &mut out.explicit_imports,
-                    &mut out.has_glob_or_macro_use,
-                    depth + 1,
-                );
+                collect_use_tree(arg, text, &[], is_pub, in_inline_mod, out, depth + 1);
             }
             continue;
         }
@@ -1542,6 +1744,9 @@ fn walk(
                 .child_by_field_name("name")
                 .map(|m| strip_raw_ident(&text[m.byte_range()]).to_owned())
                 .unwrap_or_default();
+            if name == "test" {
+                out.shadows_test_attr = true;
+            }
             let scan = scan_token_tree(
                 child,
                 text,
@@ -1562,8 +1767,14 @@ fn walk(
         }
 
         if kind == "macro_invocation" {
-            let (norm_path, leaf) = child
-                .child_by_field_name("macro")
+            let is_item_position = matches!(n.kind(), "source_file" | "declaration_list")
+                || (n.kind() == "expression_statement"
+                    && n.parent()
+                        .is_some_and(|p| matches!(p.kind(), "source_file" | "declaration_list")));
+            let macro_node = child.child_by_field_name("macro");
+            let has_leading_colons =
+                macro_node.is_some_and(|m| text[m.byte_range()].trim_start().starts_with("::"));
+            let (norm_path, leaf) = macro_node
                 .map(|m| normalize_rust_path(m, text))
                 .unwrap_or_default();
             let tt = child
@@ -1594,6 +1805,7 @@ fn walk(
                     anchor: start_line,
                     last_line: end_line,
                     raw_target,
+                    inline_mod_prefix: inline_mods.to_vec(),
                 });
             }
             if let Some(t) = tt {
@@ -1613,6 +1825,12 @@ fn walk(
                         end_line,
                         has_route_token: scan.has_route,
                         has_hazard_token: scan.has_hazard,
+                        has_macro_def_or_error: scan.has_macro_def_or_error,
+                        sink_calls: scan.sink_calls,
+                        is_item_position,
+                        in_inline_mod,
+                        has_unresolvable_arg: scan.has_unresolvable_arg,
+                        has_leading_colons,
                         arg_strings: scan.arg_strings,
                     });
                 }
@@ -1624,6 +1842,12 @@ fn walk(
                     end_line,
                     has_route_token: false,
                     has_hazard_token: false,
+                    has_macro_def_or_error: false,
+                    sink_calls: Vec::new(),
+                    is_item_position,
+                    in_inline_mod,
+                    has_unresolvable_arg: false,
+                    has_leading_colons,
                     arg_strings: Vec::new(),
                 });
             }
@@ -1643,6 +1867,43 @@ fn walk(
                 .iter()
                 .map(|a| compact(&text[a.byte_range()]))
                 .collect();
+            // R2: distinguish `#[macro_use]` on `extern crate` vs workspace `mod`, and detect
+            // non-`#[cfg(test)]` cfg-gated `mod` items.
+            for t_attr in &texts {
+                let inner = t_attr
+                    .strip_prefix("#[")
+                    .or_else(|| t_attr.strip_prefix("#!["))
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or("");
+                let head = strip_raw_ident(
+                    inner
+                        .split(['(', '='])
+                        .next()
+                        .unwrap_or("")
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(""),
+                );
+                if head == "macro_use" {
+                    if kind == "extern_crate_declaration" {
+                        if let Some(cname) = child
+                            .child_by_field_name("name")
+                            .map(|m| strip_raw_ident(text[m.byte_range()].trim()).to_owned())
+                            && !cname.is_empty()
+                        {
+                            out.macro_use_extern_crates.push(cname);
+                        }
+                    } else {
+                        out.has_workspace_macro_use = true;
+                    }
+                }
+                if kind == "mod_item"
+                    && matches!(head, "cfg" | "cfg_attr")
+                    && !is_strict_test_attr(t_attr)
+                {
+                    out.has_cfg_mod = true;
+                }
+            }
             // Inner attributes inside an item body apply to the item.
             if let Some(body) = child.child_by_field_name("body") {
                 let mut bc = body.walk();
@@ -1657,19 +1918,91 @@ fn walk(
                 .or_else(|| child.child_by_field_name("type"))
                 .map(|x| compact(&text[x.byte_range()]))
                 .unwrap_or_default();
+            if strip_raw_ident(&name) == "test" {
+                out.shadows_test_attr = true;
+            }
             child_chain = format!("{chain} / {kind} {name} [{}]", texts.join(" "));
-            let strict = texts.iter().any(|t| is_strict_test_attr(t));
+            let has_cfg_test = texts.iter().any(|t| {
+                let inner = t
+                    .strip_prefix("#[")
+                    .or_else(|| t.strip_prefix("#!["))
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or("");
+                strip_raw_ident(inner)
+                    .strip_prefix("cfg(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .is_some_and(cfg_requires_test)
+            });
+            let has_bare_test = texts.iter().any(|t| {
+                let inner = t
+                    .strip_prefix("#[")
+                    .or_else(|| t.strip_prefix("#!["))
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or("");
+                strip_raw_ident(inner) == "test"
+            });
+            let strict = has_cfg_test || has_bare_test;
             if strict && !in_test {
                 // The outermost item that requires `test` defines the region.
                 out.regions.push(TestRegion {
                     start_line: first.start_position().row + 1,
                     end_line,
                     key: child_chain.clone(),
+                    from_bare_test_attr: has_bare_test && !has_cfg_test,
                 });
             }
             child_test = in_test || strict;
-            if kind == "mod_item" && child.child_by_field_name("body").is_some() {
-                child_inline = true;
+            if kind == "mod_item" {
+                let mod_name = strip_raw_ident(&name).to_owned();
+                if child.child_by_field_name("body").is_some() {
+                    if !mod_name.is_empty() {
+                        child_inline_mods.push(mod_name);
+                    }
+                } else if !mod_name.is_empty() {
+                    // R21: out-of-line `mod foo;` declaration; record unless it carries `#[path]`
+                    // (which is already tracked in `out.includes`).
+                    let has_path_attr = texts.iter().any(|t_attr| {
+                        let inner = t_attr
+                            .strip_prefix("#[")
+                            .or_else(|| t_attr.strip_prefix("#!["))
+                            .and_then(|s| s.strip_suffix(']'))
+                            .unwrap_or("");
+                        let head = strip_raw_ident(
+                            inner
+                                .split(['(', '='])
+                                .next()
+                                .unwrap_or("")
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(""),
+                        );
+                        head == "path" || (head == "cfg_attr" && inner.contains("path="))
+                    });
+                    let is_cfg_gated = texts.iter().any(|t_attr| {
+                        let inner = t_attr
+                            .strip_prefix("#[")
+                            .or_else(|| t_attr.strip_prefix("#!["))
+                            .and_then(|s| s.strip_suffix(']'))
+                            .unwrap_or("");
+                        let head = strip_raw_ident(
+                            inner
+                                .split(['(', '='])
+                                .next()
+                                .unwrap_or("")
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(""),
+                        );
+                        matches!(head, "cfg" | "cfg_attr")
+                    });
+                    if !has_path_attr {
+                        out.mod_decls.push(ModDecl {
+                            name: mod_name,
+                            inline_mod_prefix: inline_mods.to_vec(),
+                            is_cfg_gated,
+                        });
+                    }
+                }
             }
         }
         walk(
@@ -1677,7 +2010,7 @@ fn walk(
             text,
             &child_chain,
             child_test,
-            child_inline,
+            &child_inline_mods,
             &next_derives,
             depth + 1,
             out,
@@ -1947,6 +2280,284 @@ pub fn python_process_sinks(text: &str) -> Vec<PyProcessSink> {
         }
     }
     out
+}
+
+/// True when `n` is a plain single Python string literal (no interpolation, no concatenation).
+fn is_plain_py_string_literal(n: Node<'_>, text: &str) -> bool {
+    if n.kind() != "string" {
+        return false;
+    }
+    let raw = &text[n.byte_range()];
+    let prefix = raw
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if prefix.contains('f') || prefix.contains('t') {
+        return false;
+    }
+    let mut stack = vec![n];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "interpolation" {
+            return false;
+        }
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    true
+}
+
+/// Return the first positional argument (or named path/module keyword argument) of a Python call.
+fn py_call_target_arg<'a>(call: Node<'a>, text: &str) -> Option<Node<'a>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let mut first_pos = None;
+    for ch in args.named_children(&mut c) {
+        if ch.kind() == "keyword_argument" {
+            if let (Some(k), Some(v)) = (
+                ch.child_by_field_name("name"),
+                ch.child_by_field_name("value"),
+            ) && matches!(
+                &text[k.byte_range()],
+                "file" | "path" | "name" | "module" | "archivepath" | "source"
+            ) {
+                return Some(v);
+            }
+        } else if first_pos.is_none() {
+            first_pos = Some(ch);
+        }
+    }
+    first_pos
+}
+
+/// True when a `yaml.load(...)` / `yaml.load_all(...)` call passes an explicit safe `Loader=`
+/// keyword argument (`SafeLoader`, `CSafeLoader`, `BaseLoader`, `CBaseLoader`).
+fn yaml_call_has_safe_loader(call: Node<'_>, text: &str) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut c = args.walk();
+    for ch in args.named_children(&mut c) {
+        if ch.kind() == "keyword_argument"
+            && let (Some(k), Some(v)) = (
+                ch.child_by_field_name("name"),
+                ch.child_by_field_name("value"),
+            )
+            && &text[k.byte_range()] == "Loader"
+        {
+            let vtext = text[v.byte_range()].trim();
+            let leaf = vtext.rsplit('.').next().unwrap_or(vtext);
+            return matches!(
+                leaf,
+                "SafeLoader" | "CSafeLoader" | "BaseLoader" | "CBaseLoader"
+            );
+        }
+    }
+    false
+}
+
+/// R16 / R23: True when a Python file passes any non-literal argument to a code-loading sink
+/// (`exec`, `eval`, `compile`, `runpy.*`, `importlib.*`, `__import__`, `zipimport.*`, `pkgutil.*`,
+/// `pickle.load`/`loads`, `marshal.load`/`loads`, `yaml.load`/`unsafe_load` without a safe
+/// loader), or mutates `sys.path`. Plain data reads (`open`, `pathlib`) never count (R23).
+pub fn python_has_computed_route(text: &str) -> bool {
+    let Some(tree) = parser(false).and_then(|mut p| p.parse(text, None)) else {
+        return true;
+    };
+    let mut mod_aliases: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut sys_path_aliases: BTreeSet<&str> = BTreeSet::new();
+    let mut route_fn_aliases: BTreeSet<&str> = BTreeSet::new();
+    let mut yaml_load_aliases: BTreeSet<&str> = BTreeSet::new();
+    for builtin in ["exec", "eval", "compile", "__import__"] {
+        route_fn_aliases.insert(builtin);
+    }
+
+    let route_root = |m: &str| -> Option<&'static str> {
+        let top = m.split('.').next().unwrap_or(m);
+        match top {
+            "sys" => Some("sys"),
+            "runpy" => Some("runpy"),
+            "importlib" => Some("importlib"),
+            "zipimport" => Some("zipimport"),
+            "pkgutil" => Some("pkgutil"),
+            "builtins" => Some("builtins"),
+            "pickle" | "_pickle" | "cPickle" => Some("pickle"),
+            "marshal" => Some("marshal"),
+            "yaml" => Some("yaml"),
+            _ => None,
+        }
+    };
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "import_statement" => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    if ch.kind() == "aliased_import"
+                        && let (Some(name), Some(alias)) = (
+                            ch.child_by_field_name("name"),
+                            ch.child_by_field_name("alias"),
+                        )
+                        && let Some(root) = route_root(&text[name.byte_range()])
+                    {
+                        mod_aliases.insert(&text[alias.byte_range()], root);
+                    }
+                }
+            }
+            "import_from_statement" => {
+                if let Some(m) = n.child_by_field_name("module_name")
+                    && let Some(root) = route_root(&text[m.byte_range()])
+                {
+                    let mut c = n.walk();
+                    for ch in n.named_children(&mut c) {
+                        if ch.id() == m.id() {
+                            continue;
+                        }
+                        let (orig, local) = match ch.kind() {
+                            "dotted_name" | "identifier" => {
+                                let s = &text[ch.byte_range()];
+                                (s, s)
+                            }
+                            "aliased_import" => {
+                                if let (Some(o), Some(a)) = (
+                                    ch.child_by_field_name("name"),
+                                    ch.child_by_field_name("alias"),
+                                ) {
+                                    (&text[o.byte_range()], &text[a.byte_range()])
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if root == "sys" && orig == "path" {
+                            sys_path_aliases.insert(local);
+                        } else if matches!(root, "runpy" | "importlib" | "zipimport" | "pkgutil")
+                            || (root == "builtins"
+                                && matches!(orig, "exec" | "eval" | "compile" | "__import__"))
+                            || (matches!(root, "pickle" | "marshal")
+                                && matches!(orig, "load" | "loads"))
+                            || (root == "yaml" && matches!(orig, "unsafe_load" | "unsafe_load_all"))
+                        {
+                            route_fn_aliases.insert(local);
+                        } else if root == "yaml" && matches!(orig, "load" | "load_all") {
+                            yaml_load_aliases.insert(local);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    let is_sys_path = |node: Node<'_>| -> bool {
+        match node.kind() {
+            "identifier" => sys_path_aliases.contains(&text[node.byte_range()]),
+            "attribute" => {
+                if let (Some(obj), Some(attr)) = (
+                    node.child_by_field_name("object"),
+                    node.child_by_field_name("attribute"),
+                ) && obj.kind() == "identifier"
+                {
+                    let o = &text[obj.byte_range()];
+                    let resolved = mod_aliases.get(o).copied().unwrap_or(o);
+                    resolved == "sys" && &text[attr.byte_range()] == "path"
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "assignment" | "augmented_assignment" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    if is_sys_path(left) {
+                        return true;
+                    }
+                    if left.kind() == "subscript"
+                        && let Some(val) = left.child_by_field_name("value")
+                        && is_sys_path(val)
+                    {
+                        return true;
+                    }
+                }
+            }
+            "call" => {
+                if let Some(func) = n.child_by_field_name("function") {
+                    match func.kind() {
+                        "identifier" => {
+                            let fname = &text[func.byte_range()];
+                            if route_fn_aliases.contains(fname)
+                                || (yaml_load_aliases.contains(fname)
+                                    && !yaml_call_has_safe_loader(n, text))
+                            {
+                                let arg = py_call_target_arg(n, text);
+                                if arg.is_none_or(|a| !is_plain_py_string_literal(a, text)) {
+                                    return true;
+                                }
+                            }
+                        }
+                        "attribute" => {
+                            if let (Some(obj), Some(attr)) = (
+                                func.child_by_field_name("object"),
+                                func.child_by_field_name("attribute"),
+                            ) {
+                                // `sys.path.insert(...)`, `sys.path.append(...)`, etc.
+                                if is_sys_path(obj) {
+                                    return true;
+                                }
+                                let obj_text = &text[obj.byte_range()];
+                                let first_seg = obj_text.split('.').next().unwrap_or(obj_text);
+                                let resolved =
+                                    mod_aliases.get(first_seg).copied().unwrap_or(first_seg);
+                                let attr_s = &text[attr.byte_range()];
+                                let is_route_call = matches!(
+                                    resolved,
+                                    "runpy" | "importlib" | "zipimport" | "pkgutil"
+                                ) || (resolved == "builtins"
+                                    && matches!(
+                                        attr_s,
+                                        "exec" | "eval" | "compile" | "__import__"
+                                    ))
+                                    || (matches!(
+                                        resolved,
+                                        "pickle" | "_pickle" | "cPickle" | "marshal"
+                                    ) && matches!(attr_s, "load" | "loads"))
+                                    || (resolved == "yaml"
+                                        && (matches!(attr_s, "unsafe_load" | "unsafe_load_all")
+                                            || (matches!(attr_s, "load" | "load_all")
+                                                && !yaml_call_has_safe_loader(n, text))));
+                                if is_route_call {
+                                    let arg = py_call_target_arg(n, text);
+                                    if arg.is_none_or(|a| !is_plain_py_string_literal(a, text)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
 }
 
 /// Region keys of an image, for comparing a child region with the parent's.

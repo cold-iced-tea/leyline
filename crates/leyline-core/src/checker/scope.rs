@@ -92,11 +92,11 @@ pub fn lang_of(path: &str) -> Option<Lang> {
     }
 }
 
-/// Test status from where a file sits (scry PR 7, stage 4 round 2):
+/// Test status from where a file sits (D1 / R5):
 ///
-/// - Rust: only a crate-level `tests/`, `benches/` or `examples/` directory, which cargo builds
-///   as separate targets: the first path component, or the component directly under a
-///   directory of `root` that holds a `Cargo.toml`. Nothing under `src/` is exempt by path.
+/// - Rust: only a crate-level `tests/` directory proven to be an auto-discovered test-only target
+///   (not named by `[lib]`, `[[bin]]`, `[[example]]` or `[[bench]]`, and `autotests` not `false`).
+///   `examples/` and `benches/` are NOT test-only (R5). Nothing under `src/` is exempt by path.
 /// - Python: `test_*.py` and `*_test.py` under a `tests/` or `test/` directory. `conftest.py`
 ///   and anything in a `testing/` package are always analysed.
 /// - A name with an empty, `.` or `..` component is never a test path (the parser already
@@ -114,22 +114,10 @@ pub fn is_test_path(path: &str, root: Option<&Path>) -> bool {
     };
     match lang_of(path) {
         Some(Lang::Rust) => {
-            let target_dir = |c: &str| matches!(c, "tests" | "benches" | "examples");
-            if dirs.first().is_some_and(|c| target_dir(c)) {
-                return true;
-            }
-            let Some(root) = root else {
+            if !dirs.contains(&"tests") {
                 return false;
-            };
-            dirs.iter().enumerate().skip(1).any(|(i, c)| {
-                target_dir(c)
-                    && read_confined(
-                        root,
-                        &format!("{}/Cargo.toml", dirs[..i].join("/")),
-                        1 << 20,
-                    )
-                    .is_ok()
-            })
+            }
+            super::cargo_s7::is_proven_auto_test_file(root, path, &Budget::default())
         }
         Some(Lang::Python) => {
             if *base == "conftest.py" || dirs.contains(&"testing") {
@@ -342,10 +330,11 @@ pub fn find_neighbours(
     let mut out = Neighbours::default();
     let mut scanned_bytes = 0usize;
 
+    let root_owned = root.to_path_buf();
     let walker = ignore::WalkBuilder::new(root)
-        .require_git(false)
+        .standard_filters(false)
         .follow_links(false)
-        .filter_entry(|e| !is_build_dir(e))
+        .filter_entry(move |e| !super::cargo_s7::is_skipped_walk_dir(e, &root_owned))
         .build();
     for entry in walker {
         let Ok(entry) = entry else {
@@ -453,29 +442,4 @@ pub fn find_neighbours(
         }
     }
     Ok(out)
-}
-
-/// The build trees the index skips (kept in step with `db::index::is_ignored_build_dir`).
-fn is_build_dir(e: &ignore::DirEntry) -> bool {
-    if !e.file_type().is_some_and(|t| t.is_dir()) {
-        return false;
-    }
-    match e.file_name().to_str() {
-        Some("target") => {
-            e.depth() == 1
-                || e.path()
-                    .parent()
-                    .is_some_and(|p| p.join("Cargo.toml").is_file())
-                || e.path().join("CACHEDIR.TAG").is_file()
-        }
-        Some("node_modules") => {
-            e.depth() == 1
-                || e.path()
-                    .parent()
-                    .is_some_and(|p| p.join("package.json").is_file())
-        }
-        Some("venv") => e.depth() == 1 || e.path().join("pyvenv.cfg").is_file(),
-        Some("__pycache__") => true,
-        _ => false,
-    }
 }

@@ -260,12 +260,24 @@ enum Command {
         /// Unified diff file to score, or '-' to read it from stdin.
         #[arg(long)]
         diff: String,
+        /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
+        #[arg(long)]
+        root_manifest: Option<PathBuf>,
+        /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
+        #[arg(long)]
+        external_macros_noread: Option<PathBuf>,
     },
     /// Score a unified diff for new quarantines or tainted call flows one hop through neighbours, against the checkout at --root (the parent). Prints one JSON verdict; exits 0 clear, 1 flag, 3 unknown, 2 usage error.
     Flow {
         /// Unified diff file to score, or '-' to read it from stdin.
         #[arg(long)]
         diff: String,
+        /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
+        #[arg(long)]
+        root_manifest: Option<PathBuf>,
+        /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
+        #[arg(long)]
+        external_macros_noread: Option<PathBuf>,
     },
     /// Run the Leyline MCP server over stdio.
     Mcp {
@@ -295,13 +307,30 @@ fn main() -> Result<ExitCode> {
         }
         Err(e) => e.exit(),
     };
-    if let Command::Taint { diff } | Command::Flow { diff } = &cli.command {
+    if let Command::Taint {
+        diff,
+        root_manifest,
+        external_macros_noread,
+    }
+    | Command::Flow {
+        diff,
+        root_manifest,
+        external_macros_noread,
+    } = &cli.command
+    {
         let kind = if matches!(cli.command, Command::Taint { .. }) {
             leyline_core::checker::CheckerKind::Taint
         } else {
             leyline_core::checker::CheckerKind::Flow
         };
-        return run_diff_checker(kind, diff, cli.root.as_deref(), cli.orth);
+        return run_diff_checker(
+            kind,
+            diff,
+            cli.root.as_deref(),
+            root_manifest.as_deref(),
+            external_macros_noread.as_deref(),
+            cli.orth,
+        );
     }
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
@@ -616,12 +645,14 @@ fn ensure_no_symlink_dir(path: &Path) -> Result<()> {
 /// scratch tree (default `~/.cache/agent-targets`). The tree is removed when the check ends.
 const SCRATCH_DIR_ENV: &str = "LEYLINE_SCRATCH_DIR";
 
-/// `leyline taint|flow --diff FILE [--root CHECKOUT]`: one JSON verdict on stdout, exit 0 clear,
+/// `leyline taint|flow --diff FILE [--root CHECKOUT] [--root-manifest MANIFEST]`: one JSON verdict on stdout, exit 0 clear,
 /// 1 flag, 3 unknown, 2 usage error (nothing on stdout). There is no implicit `--root`.
 fn run_diff_checker(
     kind: leyline_core::checker::CheckerKind,
     diff: &str,
     root: Option<&Path>,
+    root_manifest: Option<&Path>,
+    external_macros_noread: Option<&Path>,
     orth: bool,
 ) -> Result<ExitCode> {
     use leyline_core::checker::{CheckOptions, check_diff_bytes, contract::safe_text};
@@ -654,6 +685,12 @@ fn run_diff_checker(
         },
     };
     let mut opts = CheckOptions::new(PathBuf::new());
+    opts.root_manifest = root_manifest.map(Path::to_path_buf);
+    opts.external_macros_noread = external_macros_noread.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("LEYLINE_EXTERNAL_MACROS_NOREAD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     let cap = opts.limits.max_input_bytes;
     let bytes = if diff == "-" {
         let mut buf = Vec::new();

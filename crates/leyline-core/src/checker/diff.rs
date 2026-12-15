@@ -187,6 +187,8 @@ pub enum Anomaly {
     HeaderConflict { line: usize },
     /// A hunk header declares more lines than the per-hunk cap (threat T4).
     HunkTooLarge { line: usize },
+    /// Code hunk line exceeds `Limits::max_line_bytes` (R19: keeps C3 section inventory intact).
+    LineTooLong { line: usize },
 }
 
 impl Anomaly {
@@ -207,6 +209,7 @@ impl Anomaly {
             Anomaly::GitlinkContent => "gitlink_content",
             Anomaly::HeaderConflict { .. } => "header_conflict",
             Anomaly::HunkTooLarge { .. } => "hunk_too_large",
+            Anomaly::LineTooLong { .. } => "line_too_long",
             Anomaly::NewFileHunkShape => "new_file_hunk_shape",
         }
     }
@@ -235,6 +238,7 @@ impl Anomaly {
             }
             Anomaly::HeaderConflict { .. } => "extended headers conflict or repeat",
             Anomaly::HunkTooLarge { .. } => "hunk header declares more lines than the cap",
+            Anomaly::LineTooLong { .. } => "code diff line exceeds the line length cap; not judged",
             Anomaly::NewFileHunkShape => {
                 "a new file is not exactly one hunk from line 1 (-0,0 +1,N); not read"
             }
@@ -265,7 +269,8 @@ impl Anomaly {
             | Anomaly::UnexpectedLine { line }
             | Anomaly::HeaderConflict { line }
             | Anomaly::MisplacedMarker { line }
-            | Anomaly::HunkTooLarge { line } => *line,
+            | Anomaly::HunkTooLarge { line }
+            | Anomaly::LineTooLong { line } => *line,
         }
     }
 
@@ -1700,7 +1705,25 @@ pub fn parse_unified_diff(
             return Err(Abort::TooManyLines);
         }
         if raw_line.len() > limits.max_line_bytes {
-            return Err(Abort::LineTooLong { line: line_no });
+            // R19: the line cap applies only to bytes scanned as code (and diff headers/framing).
+            // A hunk body line inside a non-code section is bounded by `max_input_bytes`, and S9
+            // decides whether it is unreachable or gives `code_reach_unproven`. A hunk body line
+            // inside a code section records a structural `LineTooLong` anomaly on that section so
+            // C3 section inventory and Stage 1 precedence remain intact.
+            let in_hunk_body = matches!(p.state, State::Hunk)
+                && matches!(raw_line.as_bytes().first(), Some(b'+' | b'-' | b' '))
+                && p.cur.is_some();
+            if in_hunk_body {
+                let is_noncode = p.cur.as_ref().is_some_and(|c| {
+                    let names = c.all_names();
+                    !names.is_empty() && names.iter().all(|n| super::scope::lang_of(n).is_none())
+                });
+                if !is_noncode {
+                    p.anomaly(Anomaly::LineTooLong { line: line_no });
+                }
+            } else {
+                return Err(Abort::LineTooLong { line: line_no });
+            }
         }
         if line_no.is_multiple_of(4096) && deadline.expired() {
             return Err(Abort::Timeout);

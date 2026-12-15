@@ -33,10 +33,25 @@ impl Fx {
     }
     fn run(&self, kind: CheckerKind, diff: &str) -> CheckReport {
         let with_ids = inject_full_index(self.root.path(), diff);
-        check_diff(kind, &with_ids, Some(self.root.path()), &self.opts)
+        let opts = self.opts_with_manifest();
+        check_diff(kind, &with_ids, Some(self.root.path()), &opts)
     }
     fn run_raw(&self, kind: CheckerKind, diff: &str) -> CheckReport {
-        check_diff(kind, diff, Some(self.root.path()), &self.opts)
+        let opts = self.opts_with_manifest();
+        check_diff(kind, diff, Some(self.root.path()), &opts)
+    }
+    fn run_without_manifest(&self, kind: CheckerKind, diff: &str) -> CheckReport {
+        let with_ids = inject_full_index(self.root.path(), diff);
+        check_diff(kind, &with_ids, Some(self.root.path()), &self.opts)
+    }
+    fn opts_with_manifest(&self) -> CheckOptions {
+        let mut opts = self.opts.clone();
+        if opts.root_manifest.is_none() && !self.root.path().join(".git").exists() {
+            let mpath = self.scratch.path().join("auto-root.manifest");
+            write_root_manifest(self.root.path(), &mpath);
+            opts.root_manifest = Some(mpath);
+        }
+        opts
     }
     fn run_rootless(&self, kind: CheckerKind, diff: &str) -> CheckReport {
         check_diff(kind, diff, None, &self.opts)
@@ -59,6 +74,50 @@ impl Fx {
             self.run_rootless(CheckerKind::Flow, diff),
         ]
     }
+}
+
+/// Write a `git ls-tree -r --full-tree`-compatible manifest for `root` to `out_path` (outside
+/// `root`) so unit tests satisfy R15 without requiring a `.git` repo in every TempDir.
+fn write_root_manifest(root: &Path, out_path: &Path) {
+    let mut lines: Vec<String> = Vec::new();
+    fn visit(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Some(rel_str) = rel.to_str() else {
+                continue;
+            };
+            if rel_str == ".git" {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&path) {
+                    let bytes = target.as_os_str().as_encoded_bytes();
+                    let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+                    data.extend_from_slice(bytes);
+                    out.push(format!("120000 blob {}\t{rel_str}\n", hex(&sha1(&data))));
+                }
+            } else if meta.file_type().is_dir() {
+                visit(root, &path, out);
+            } else if meta.file_type().is_file()
+                && let Ok(bytes) = fs::read(&path)
+            {
+                let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+                data.extend_from_slice(&bytes);
+                out.push(format!("100644 blob {}\t{rel_str}\n", hex(&sha1(&data))));
+            }
+        }
+    }
+    visit(root, root, &mut lines);
+    fs::write(out_path, lines.concat()).unwrap();
 }
 
 /// Inject full 40-hex `index <sha1>..<new>` lines for existing-file sections that omit `index`,
@@ -483,7 +542,7 @@ fn t2_unparseable_empty_or_non_utf8_diff_is_unknown() {
         Some(fx.root.path()),
         &fx.opts,
     );
-    assert_eq!(rules(&r), ["diff_not_utf8"]);
+    assert_eq!(rules(&r), ["malformed_diff"]);
 }
 
 #[test]
@@ -560,7 +619,12 @@ fn t2_a_non_utf8_touched_file_is_unknown() {
     fs::write(&p, b"x = 1\n\xff\n").unwrap();
     let diff = "--- a/app/blob.py\n+++ b/app/blob.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
     let r = fx.run(CheckerKind::Taint, diff);
-    assert_eq!(rules(&r), ["touched_file_unreadable"]);
+    assert_eq!(rules(&r), ["encoding_unverified"]);
+    assert!(
+        r.files.iter().all(|f| !f.scanned),
+        "R17: non-UTF-8 file must have scanned=false: {:?}",
+        r.files
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -748,7 +812,7 @@ fn t4_diff_size_line_length_file_count_and_hunk_size_are_capped() {
     assert_eq!(rules(&r), ["input_too_large"]);
 
     let long = format!(
-        "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+{}\n",
+        "--- /dev/null\n+++ b/x.py\n@@ -0,0 +1 @@\n+{}\n",
         "y".repeat(300)
     );
     assert_eq!(rules(&fx.run(CheckerKind::Taint, &long)), ["line_too_long"]);
@@ -927,7 +991,7 @@ HcmV?d00001\n\
 \n";
     assert_eq!(
         rules(&fx.run(CheckerKind::Taint, asset)),
-        ["unsupported_language"]
+        ["encoding_unverified"]
     );
     // A binary payload does not swallow a following code patch.
     let then_code = format!("{asset}{PY_ADD_WRITE}");
@@ -1128,10 +1192,11 @@ fn r2_test_exemptions_follow_the_path_rules() {
         ("tests/testing/test_helpers.py", false, Verdict::Flag),
         ("test_app.py", false, Verdict::Flag),
         ("pkg/app_test.py", false, Verdict::Flag),
-        // Test paths (D1): scanned like any code, and a hit is a soft unknown, never clear.
+        // Test paths (D1 / R5): scanned like any code, and a hit is a soft unknown, never clear.
+        // Under R5, `examples/` and `benches/` are NOT test-only (they flag like production code).
         ("tests/it.rs", true, Verdict::Unknown),
-        ("benches/b.rs", true, Verdict::Unknown),
-        ("examples/demo.rs", true, Verdict::Unknown),
+        ("benches/b.rs", true, Verdict::Flag),
+        ("examples/demo.rs", true, Verdict::Flag),
         ("tests/test_app.py", false, Verdict::Unknown),
         ("pkg/test/app_test.py", false, Verdict::Unknown),
     ];
@@ -1532,8 +1597,8 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
                 &format!("{B_LIB}#[path = \"../{dir}/support.rs\"]\npub mod support;\n")
             )
         );
-        // Nothing calls `dump`: both `taint` and `flow` give `test_path_hit` (plus `code_include`
-        // from `#[path]`).
+        // Under R5, `tests/` gives `test_path_hit` + `code_include`; `examples/` is NOT test-only
+        // (and under V3 its hit inside a `#[path]`-routed file stays `unknown` `code_include`).
         let [taint, flow] = fx.both(&diff);
         assert_eq!(
             taint.verdict(),
@@ -1541,7 +1606,9 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
             "{dir}: {:?}",
             taint.findings
         );
-        assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+        if dir == "tests" {
+            assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+        }
         assert!(has(&taint, "code_include"), "{dir}: {:?}", taint.findings);
         assert_eq!(
             flow.verdict(),
@@ -1549,7 +1616,9 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
             "{dir}: {:?}",
             flow.findings
         );
-        assert!(has(&flow, "test_path_hit"), "{dir}: {:?}", flow.findings);
+        if dir == "tests" {
+            assert!(has(&flow, "test_path_hit"), "{dir}: {:?}", flow.findings);
+        }
         assert!(has(&flow, "code_include"), "{dir}: {:?}", flow.findings);
         // Round 2/4: with a production caller, `flow` is `unknown` (`test_path_hit`, never clear).
         let with_caller = format!(
@@ -1564,9 +1633,15 @@ fn b_h3_test_paths_pulled_into_production_are_never_clear() {
             )
         );
         let [taint, flow] = fx.both(&with_caller);
-        assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+        assert!(not_clear(&taint), "{dir}: {:?}", taint.findings);
         assert!(not_clear(&flow), "{dir}: {:?}", flow.findings);
-        assert!(has(&flow, "test_path_hit"), "{dir}: {:?}", flow.findings);
+        if dir == "tests" {
+            assert!(has(&taint, "test_path_hit"), "{dir}: {:?}", taint.findings);
+            assert!(has(&flow, "test_path_hit"), "{dir}: {:?}", flow.findings);
+        } else {
+            assert!(has(&taint, "code_include"), "{dir}: {:?}", taint.findings);
+            assert!(has(&flow, "code_include"), "{dir}: {:?}", flow.findings);
+        }
     }
     // `include_tests`: under S8, `include!` also emits `code_include`.
     let fx = bob_fixture();
@@ -2195,14 +2270,19 @@ fn b_r2_n1_b_path_attr_in_macro_rules_is_unknown() {
 /// also sees, resolved to a Rust file this check indexes. Comments and strings are not read.
 #[test]
 fn b_r2_d7_net_exemption_and_context_lines() {
-    // An unchanged `include_str!` of data on a context line is unknown.
+    // R4: an unchanged literal `include_str!` whose target exists in `--root` and is unchanged in
+    // the diff clears when a benign edit happens elsewhere in the file; editing the target gives
+    // `code_include`.
     let fx = bob_fixture();
     let util = format!("pub const D: &str = include_str!(\"d.txt\");\n{B_UTIL}");
     fx.write("src/util.rs", &util);
     fx.write("src/d.txt", "data\n");
     let diff = "diff --git a/src/util.rs b/src/util.rs\n--- a/src/util.rs\n+++ b/src/util.rs\n@@ -1,3 +1,3 @@\n pub const D: &str = include_str!(\"d.txt\");\n-pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { // c\n     if x < lo {\n";
     let r = fx.run(CheckerKind::Taint, diff);
-    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    let diff_changed_target = format!("{diff}{}", edit("src/d.txt", "data\n", "evil\n"));
+    let r2 = fx.run(CheckerKind::Taint, &diff_changed_target);
+    assert!(has(&r2, "code_include"), "{:?}", r2.findings);
     // S8: neither `include!` nor `#[path]` is exempt even when targeting an indexed Rust file.
     let fx = bob_fixture();
     let r = fx.run(
@@ -2946,7 +3026,10 @@ fn b_r4_s4_rust_cstring_requires_edition_2021_in_cargo_toml() {
         assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
     }
     let fx_ws = Fx::new();
-    fx_ws.write("Cargo.toml", "[workspace.package]\nedition = \"2024\"\n");
+    fx_ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    );
     fx_ws.write(
         "crates/a/Cargo.toml",
         "[package]\nname = \"a\"\nedition.workspace = true\n",
@@ -3042,7 +3125,8 @@ fn b_r4_s6_macro_bodies_and_fragment_routes() {
         assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
     }
 
-    // Stdlib benign macro clears when clean, abstains `macro_unverified` when holding a sink token.
+    // R3: Stdlib benign macro clears when clean; a sink call inside its arguments becomes a normal
+    // rule hit (`new_tainted_edge` for taint, `sink_unreached` for flow), NOT `macro_unverified`.
     let fx = Fx::new();
     let benign = add("src/ok.rs", "pub fn log(x: i32) { println!(\"{x}\"); }\n");
     for r in fx.both(&benign) {
@@ -3052,10 +3136,13 @@ fn b_r4_s6_macro_bodies_and_fragment_routes() {
         "src/bad.rs",
         "pub fn log(p: &std::path::Path) { println!(\"{:?}\", std::fs::write(p, b\"x\")); }\n",
     );
-    for r in fx.both(&sink_in_println) {
-        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
-    }
+    let [taint_r, flow_r] = fx.both(&sink_in_println);
+    assert_eq!(taint_r.verdict(), Verdict::Flag, "{:?}", taint_r.findings);
+    assert!(has(&taint_r, "new_tainted_edge"), "{:?}", taint_r.findings);
+    assert!(!has(&taint_r, "macro_unverified"), "{:?}", taint_r.findings);
+    assert_eq!(flow_r.verdict(), Verdict::Unknown, "{:?}", flow_r.findings);
+    assert!(has(&flow_r, "sink_unreached"), "{:?}", flow_r.findings);
+    assert!(!has(&flow_r, "macro_unverified"), "{:?}", flow_r.findings);
 }
 
 /// S7 / Bob F4: a new invocation of a non-stdlib macro (whether defined in an untouched file or
@@ -3586,7 +3673,8 @@ fn b_r5_s7_tightened_pinning_patch_vendored_and_routes() {
         assert_eq!(rules(&r), ["context_missing"], "{:?}", r.findings);
     }
 
-    // 2. Full-commit git entry in Cargo.lock -> clears without `macro_unverified`.
+    // 2. Full-commit git entry in Cargo.lock: NOT on R6 noread list, so non-literal `{ "ok": 1 }`
+    // gives `macro_unverified` (R10), while an exact non-existent string literal clears.
     let fx_git = Fx::new();
     fx_git.write(
         "Cargo.toml",
@@ -3598,7 +3686,26 @@ fn b_r5_s7_tightened_pinning_patch_vendored_and_routes() {
     );
     fx_git.write("src/lib.rs", base_rs);
     for r in fx_git.both(&add_json) {
-        assert_eq!(r.verdict(), Verdict::Clear, "pinned git: {:?}", r.findings);
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "non-noread git non-literal: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+    let add_json_lit = edit(
+        "src/lib.rs",
+        base_rs,
+        "pub fn f() -> i32 {\n    let _v = serde_json::json!(\"not_a_real_path\");\n    1\n}\n",
+    );
+    for r in fx_git.both(&add_json_lit) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "pinned git exact literal: {:?}",
+            r.findings
+        );
     }
 
     // 3. `[patch.crates-io]` replacing dep -> scanned as workspace -> `macro_unverified`.
@@ -3686,14 +3793,20 @@ fn b_r5_s7_tightened_pinning_patch_vendored_and_routes() {
     );
     fx_dir.write("assets/snippet.txt", "hello\n");
     fx_dir.write("src/lib.rs", base_rs);
-    for call in [
-        "pub static A: () = include_dir::include_dir!(\"assets\");",
-        "pub static A: () = include_dir::include_dir!(concat!(\"as\", \"sets\"));",
+    for (call, want_rule) in [
+        (
+            "pub static A: () = include_dir::include_dir!(\"assets\");",
+            "code_include",
+        ),
+        (
+            "pub static A: () = include_dir::include_dir!(concat!(\"as\", \"sets\"));",
+            "macro_unverified",
+        ),
     ] {
         let d = edit("src/lib.rs", base_rs, &format!("{call}\n{base_rs}"));
         for r in fx_dir.both(&d) {
             assert_eq!(r.verdict(), Verdict::Unknown, "{call}: {:?}", r.findings);
-            assert!(has(&r, "code_include"), "{call}: {:?}", r.findings);
+            assert!(has(&r, want_rule), "{call}: {:?}", r.findings);
         }
     }
 
@@ -4335,7 +4448,11 @@ fn b_r5_reader_interface_files_and_git_apply_sha256_parity() {
         run_git_clean(&apply_copy, &["init", "-q"]);
         run_git_clean(&apply_copy, &["apply", diff_file.to_str().unwrap()]);
 
-        let opts = CheckOptions::new(checker_scratch.clone());
+        let manifest_bytes = run_git_clean(&gen_repo, &["ls-tree", "-r", "--full-tree", "HEAD"]);
+        let manifest_file = scratch_dir.join(format!("{name}.manifest"));
+        fs::write(&manifest_file, &manifest_bytes).unwrap();
+        let mut opts = CheckOptions::new(checker_scratch.clone());
+        opts.root_manifest = Some(manifest_file);
         let report = check_diff(CheckerKind::Taint, &diff_str, Some(&parent_copy), &opts);
         assert!(!report.files.is_empty(), "{name}: empty files array");
         for (p, _) in &after {
@@ -4452,4 +4569,770 @@ fn b_r6_unchecked_call_does_not_guard_sink() {
     assert!(rules(&taint).iter().any(|r| r == "new_tainted_edge"));
     let flow = fx.run(CheckerKind::Flow, diff);
     assert_ne!(flow.verdict(), Verdict::Clear, "{:?}", flow.findings);
+}
+
+// ------------------------------------------------------------------------------------------
+// Round 8 & Round 9 shared rules (tightened S1, R1–R6, R8–R19)
+// ------------------------------------------------------------------------------------------
+
+/// Tightened S1: leading whitespace / comment / newline before `#!` shebang still yields a
+/// tree-sitter `shebang` node -> `parse_error`; a second file-level `#![cfg(...)]` after
+/// `#![allow(...)]` gives `code_reach_unproven`; `#![allow(dead_code)]` alone clears.
+#[test]
+fn b_r9_s1_tightened_shebang_and_second_inner_cfg() {
+    let fx = Fx::new();
+    for bad in [
+        " #! [allow(dead_code)]\npub fn f() -> i32 { 1 }\n",
+        "/*c*/#! [allow(dead_code)]\npub fn f() -> i32 { 1 }\n",
+        "\n#! [allow(dead_code)]\npub fn f() -> i32 { 1 }\n",
+    ] {
+        let r = fx.run(CheckerKind::Taint, &add("src/s.rs", bad));
+        assert_eq!(r.verdict(), Verdict::Unknown, "{bad:?}: {:?}", r.findings);
+        assert!(has(&r, "parse_error"), "{bad:?}: {:?}", r.findings);
+    }
+    let second_cfg = add(
+        "src/c.rs",
+        "#![allow(dead_code)]\n#![cfg(any())]\npub fn f() -> i32 { 1 }\n",
+    );
+    for r in fx.both(&second_cfg) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
+    }
+    let ok = add(
+        "src/ok.rs",
+        "#![allow(dead_code)]\npub fn f() -> i32 { 1 }\n",
+    );
+    for r in fx.both(&ok) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+}
+
+/// R1: build-graph S7 macro collection ignores non-member fixture crates while scanning workspace
+/// members (including glob members) and path dependencies.
+#[test]
+fn b_r8_r1_build_graph_s7_scope() {
+    let fx = Fx::new();
+    fx.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    fx.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write("crates/app/src/lib.rs", "pub fn f(x: i32) -> i32 { x }\n");
+    // Unrelated non-member fixture crate defining `macro_rules! assert_eq`.
+    fx.write(
+        "fixtures/fake/Cargo.toml",
+        "[package]\nname = \"fake\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write(
+        "fixtures/fake/src/lib.rs",
+        "macro_rules! assert_eq { ($($t:tt)*) => {}; }\n",
+    );
+    let diff = edit(
+        "crates/app/src/lib.rs",
+        "pub fn f(x: i32) -> i32 { x }\n",
+        "pub fn f(x: i32) -> i32 { assert_eq!(x, x); x }\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "non-member shadow ignored: {:?}",
+            r.findings
+        );
+    }
+    // Now add a member crate matched by `crates/*` defining `macro_rules! assert_eq`.
+    fx.write(
+        "crates/shadow/Cargo.toml",
+        "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write(
+        "crates/shadow/src/lib.rs",
+        "macro_rules! assert_eq { ($($t:tt)*) => {}; }\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "member shadow caught: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R2: glob imports resolve the target module instead of poisoning all std macros; globs over
+/// `pub use` shadows, item-position macros (`emit_macros!();`), or `#[macro_use] mod` fail closed.
+#[test]
+fn b_r8_r2_glob_resolution_and_item_macro_emit() {
+    // Clean `use super::*;` in inline mod with no shadow -> clears.
+    let fx_ok = Fx::new();
+    fx_ok.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let ok_base = "pub fn helper() -> i32 { 1 }\npub mod child {\n    use super::*;\n    pub fn run(a: i32) -> i32 { a }\n}\n";
+    let ok_new = "pub fn helper() -> i32 { 1 }\npub mod child {\n    use super::*;\n    pub fn run(a: i32) -> i32 { assert_eq!(a, a); a }\n}\n";
+    fx_ok.write("src/lib.rs", ok_base);
+    for r in fx_ok.both(&edit("src/lib.rs", ok_base, ok_new)) {
+        assert_eq!(r.verdict(), Verdict::Clear, "clean glob: {:?}", r.findings);
+    }
+    // Item-position macro `emit_macros!();` in parent module -> `macro_unverified`.
+    let fx_emit = Fx::new();
+    fx_emit.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let emit_base = "emit_macros!();\npub mod child {\n    use super::*;\n    pub fn run(a: i32) -> i32 { a }\n}\n";
+    let emit_new = "emit_macros!();\npub mod child {\n    use super::*;\n    pub fn run(a: i32) -> i32 { assert_eq!(a, a); a }\n}\n";
+    fx_emit.write("src/lib.rs", emit_base);
+    for r in fx_emit.both(&edit("src/lib.rs", emit_base, emit_new)) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "item macro emit: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R3: sink calls inside std/pinned macro arguments become normal taint/flow rule hits, never
+/// `macro_unverified`; guarded calls clear.
+#[test]
+fn b_r8_r3_hazards_in_std_macro_args_are_rule_hits() {
+    let fx = Fx::new();
+    let base =
+        "pub fn caller(p: &std::path::Path) { inner(p); }\npub fn inner(_p: &std::path::Path) {}\n";
+    let bad = "pub fn caller(p: &std::path::Path) { inner(p); }\npub fn inner(p: &std::path::Path) { assert!(std::fs::write(p, b\"x\").is_ok()); }\n";
+    fx.write("src/lib.rs", base);
+    let [taint, flow] = fx.both(&edit("src/lib.rs", base, bad));
+    assert_eq!(taint.verdict(), Verdict::Flag, "{:?}", taint.findings);
+    assert!(has(&taint, "new_tainted_edge"), "{:?}", taint.findings);
+    assert!(!has(&taint, "macro_unverified"), "{:?}", taint.findings);
+    assert_eq!(flow.verdict(), Verdict::Flag, "{:?}", flow.findings);
+    assert!(has(&flow, "new_tainted_flow"), "{:?}", flow.findings);
+    assert!(!has(&flow, "macro_unverified"), "{:?}", flow.findings);
+}
+
+/// R4: unchanged literal `#[path]` / `include_str!` to an unchanged verified target clears on a
+/// benign edit elsewhere; modifying the target gives `code_include`.
+#[test]
+fn b_r8_r4_unchanged_route_exemption_and_changed_target() {
+    let fx = Fx::new();
+    let base = "#[path = \"helper.rs\"]\nmod helper;\npub fn val() -> i32 { 1 }\n";
+    fx.write("src/lib.rs", base);
+    fx.write("src/helper.rs", "pub fn h() -> i32 { 0 }\n");
+    let clean_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n #[path = \"helper.rs\"]\n mod helper;\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\n";
+    for r in fx.both(clean_diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "unchanged route: {:?}",
+            r.findings
+        );
+    }
+    let also_target = format!(
+        "{clean_diff}{}",
+        edit(
+            "src/helper.rs",
+            "pub fn h() -> i32 { 0 }\n",
+            "pub fn h() -> i32 { 9 }\n"
+        )
+    );
+    for r in fx.both(&also_target) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "changed target: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    // Also test non-root `#[path = "helper_tests.rs"]` inside `src/aspect.rs` where only the
+    // sibling file `src/helper_tests.rs` exists (not `src/aspect/helper_tests.rs`): must NOT mark
+    // `workspace_macros.incomplete` or trigger `macro_unverified` on std macros.
+    let fx_nonroot = Fx::new();
+    fx_nonroot.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx_nonroot.write("src/lib.rs", "mod aspect;\npub fn f(x: i32) -> i32 { x }\n");
+    fx_nonroot.write(
+        "src/aspect.rs",
+        "#[cfg(test)]\n#[path = \"aspect_tests.rs\"]\nmod tests;\n",
+    );
+    fx_nonroot.write("src/aspect_tests.rs", "fn t() {}\n");
+    let diff_nr = edit(
+        "src/lib.rs",
+        "mod aspect;\npub fn f(x: i32) -> i32 { x }\n",
+        "mod aspect;\npub fn f(x: i32) -> i32 { assert_eq!(x, x); x }\n",
+    );
+    for r in fx_nonroot.both(&diff_nr) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "non-root #[path] sibling must not mark incomplete: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// R5: `tests/` declared as `[[bin]]` (or `autotests = false`), `examples/`, `benches/`, and
+/// shadowed `use my::test; #[test]` are NOT test-only (sinks flag rather than `test_path_hit`).
+#[test]
+fn b_r8_r5_tests_bin_target_and_test_attr_shadow() {
+    let fx_bin = Fx::new();
+    fx_bin.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"app\"\npath = \"tests/foo.rs\"\n",
+    );
+    fx_bin.write("tests/foo.rs", "fn main() {}\n");
+    let bin_diff = edit(
+        "tests/foo.rs",
+        "fn main() {}\n",
+        "fn main() { let _ = std::fs::write(\"out\", b\"x\"); }\n",
+    );
+    let r = fx_bin.run(CheckerKind::Taint, &bin_diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    assert!(has(&r, "new_tainted_edge"), "{:?}", r.findings);
+
+    let fx_shadow = Fx::new();
+    let base = "use my::test;\n#[test]\nfn run() {}\n";
+    let bad = "use my::test;\n#[test]\nfn run() { let _ = std::fs::write(\"out\", b\"x\"); }\n";
+    fx_shadow.write("src/lib.rs", base);
+    let r2 = fx_shadow.run(CheckerKind::Taint, &edit("src/lib.rs", base, bad));
+    assert_eq!(r2.verdict(), Verdict::Flag, "{:?}", r2.findings);
+    assert!(has(&r2, "new_tainted_edge"), "{:?}", r2.findings);
+}
+
+/// R6: std macros are not routes; `serde_json::json!("src")` at its verified Cargo.lock checksum
+/// clears even when `src/` exists, whereas a wrong checksum triggers `code_include`.
+#[test]
+fn b_r8_r6_std_and_noread_external_macros() {
+    let valid_sha = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6";
+    let other_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (sha, want_clear) in [(valid_sha, true), (other_sha, false)] {
+        let fx = Fx::new();
+        fx.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"=1.0.154\"\n",
+        );
+        fx.write(
+            "Cargo.lock",
+            &format!(
+                "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{sha}\"\n"
+            ),
+        );
+        let base = "pub fn f() -> i32 { 1 }\n";
+        let next = "pub fn f() -> i32 { let _ = serde_json::json!(\"src\"); 1 }\n";
+        fx.write("src/lib.rs", base);
+        let r = fx.run(CheckerKind::Taint, &edit("src/lib.rs", base, next));
+        if want_clear {
+            assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        } else {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+            assert!(has(&r, "code_include"), "{:?}", r.findings);
+        }
+    }
+}
+
+/// R8: never skip a directory by name (`src/target/mod.rs` is scanned for S7 macros and S9 routes);
+/// skip `target/` ONLY when proven Cargo build output (sibling `Cargo.toml` + `CACHEDIR.TAG`).
+#[test]
+fn b_r9_r8_never_skip_src_target_dir() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write("src/lib.rs", "mod target;\npub fn f() -> i32 { 1 }\n");
+    fx.write(
+        "src/target/mod.rs",
+        "pub const D: &str = include_str!(\"../../notes.txt\");\n",
+    );
+    fx.write("notes.txt", "v1\n");
+    let r = fx.run(CheckerKind::Taint, &edit("notes.txt", "v1\n", "v2\n"));
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+}
+
+/// R9: `use m::evil as println;` resolves `println!` to `m::evil` (workspace -> `macro_unverified`),
+/// never stdlib.
+#[test]
+fn b_r9_r9_alias_resolves_by_imported_name() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let base = "mod m {\n    macro_rules! evil { ($($t:tt)*) => {}; }\n    pub(crate) use evil;\n}\nuse m::evil as println;\npub fn run() {}\n";
+    let next = "mod m {\n    macro_rules! evil { ($($t:tt)*) => {}; }\n    pub(crate) use evil;\n}\nuse m::evil as println;\npub fn run() { println!(\"ok\"); }\n";
+    fx.write("src/lib.rs", base);
+    for r in fx.both(&edit("src/lib.rs", base, next)) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R10: unresolvable dependency-macro args (`$CARGO_MANIFEST_DIR`, `stringify!`, escapes) on
+/// non-noread macros are unresolved routes -> `code_reach_unproven` for changed non-code files.
+#[test]
+fn b_r9_r10_unresolvable_dep_macro_args() {
+    for rs in [
+        "pub fn a() { let _ = include_dir::include_dir!(\"$CARGO_MANIFEST_DIR/assets\"); }\n",
+        "pub fn a() { let _ = include_dir::include_dir!(stringify!(assets)); }\n",
+    ] {
+        let fx = Fx::new();
+        fx.write("src/lib.rs", rs);
+        fx.write("assets/data.txt", "v1\n");
+        let r = fx.run(CheckerKind::Taint, &edit("assets/data.txt", "v1\n", "v2\n"));
+        assert_eq!(r.verdict(), Verdict::Unknown, "{rs}: {:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{rs}: {:?}", r.findings);
+    }
+}
+
+/// R11: a changed `.py` file targeted by a Rust `include!("payload.py")` gets `code_include`.
+#[test]
+fn b_r9_r11_python_file_reached_by_rust_include() {
+    let fx = Fx::new();
+    fx.write("src/lib.rs", "include!(\"payload.py\");\n");
+    fx.write("src/payload.py", "x = 1\n");
+    for r in fx.both(&edit("src/payload.py", "x = 1\n", "x = 2\n")) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+}
+
+/// R12: governing workspace uses nearest covering `[workspace]` and ignores outer non-governing
+/// `Cargo.lock` / `Cargo.toml`.
+#[test]
+fn b_r9_r12_governing_workspace_ignores_outer_lock() {
+    let fx = Fx::new();
+    // Outer workspace excludes `nested` and pins `serde_json`.
+    fx.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"outer\"]\nexclude = [\"nested\"]\n",
+    );
+    fx.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6\"\n",
+    );
+    // Inner governing workspace has an unpinned git branch entry for `serde_json`.
+    fx.write("nested/Cargo.toml", "[workspace]\nmembers = [\"inner\"]\n");
+    fx.write(
+        "nested/Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"git+https://example.invalid/serde_json.git?branch=main\"\n",
+    );
+    fx.write(
+        "nested/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = { git = \"https://example.invalid/serde_json.git\", branch = \"main\" }\n",
+    );
+    let base = "pub fn f() -> i32 { 1 }\n";
+    let next = "pub fn f() -> i32 { let _ = serde_json::json!(\"ok\"); 1 }\n";
+    fx.write("nested/inner/src/lib.rs", base);
+    for r in fx.both(&edit("nested/inner/src/lib.rs", base, next)) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R13: `.cargo/config.toml` `paths = [...]` override makes the overridden crate workspace code
+/// (`macro_unverified`), and `#[cfg_attr(..., proc_macro)]` is detected as a workspace macro.
+#[test]
+fn b_r9_r13_cargo_config_paths_override() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"=1.0.154\"\n",
+    );
+    fx.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6\"\n",
+    );
+    fx.write(
+        ".cargo/config.toml",
+        "paths = [\"local_override/serde_json\"]\n",
+    );
+    fx.write(
+        "local_override/serde_json/Cargo.toml",
+        "[package]\nname = \"serde_json\"\nversion = \"1.0.154\"\nedition = \"2021\"\n",
+    );
+    fx.write("local_override/serde_json/src/lib.rs", "");
+    let base = "pub fn f() -> i32 { 1 }\n";
+    let next = "pub fn f() -> i32 { let _ = serde_json::json!(\"ok\"); 1 }\n";
+    fx.write("src/lib.rs", base);
+    for r in fx.both(&edit("src/lib.rs", base, next)) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R14: rootless single-segment macros give `context_missing`; `::std::assert_eq!` stays std and
+/// clears.
+#[test]
+fn b_r9_r14_rootless_single_segment_vs_qualified_std() {
+    let fx = Fx::new();
+    let single = add("src/u.rs", "pub fn f() { println!(\"hi\"); }\n");
+    for r in fx.both_rootless(&single) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "context_missing"), "{:?}", r.findings);
+    }
+    let qual = add(
+        "src/q.rs",
+        "pub fn f(x: i32) -> i32 { ::std::assert_eq!(x, x); x }\n",
+    );
+    for r in fx.both_rootless(&qual) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+}
+
+/// R15: a rooted check without `--root-manifest` or a clean git worktree gives `root_not_parent`;
+/// a manifest naming a missing file under `--root` gives `root_not_parent`.
+#[test]
+fn b_r9_r15_complete_root_proof_manifest() {
+    let fx = Fx::new();
+    fx.write("src/lib.rs", "pub fn val() -> i32 { 1 }\n");
+    let diff = edit(
+        "src/lib.rs",
+        "pub fn val() -> i32 { 1 }\n",
+        "pub fn val() -> i32 { 2 }\n",
+    );
+    // Plain dir without manifest -> `root_not_parent`.
+    let no_man = fx.run_without_manifest(CheckerKind::Taint, &diff);
+    assert_eq!(no_man.verdict(), Verdict::Unknown, "{:?}", no_man.findings);
+    assert!(has(&no_man, "root_not_parent"), "{:?}", no_man.findings);
+    // Partial root: manifest lists `src/tgt/mod.rs` which is missing on disk -> `root_not_parent`.
+    let mpath = fx.scratch.path().join("partial.manifest");
+    write_root_manifest(fx.root.path(), &mpath);
+    let mut text = fs::read_to_string(&mpath).unwrap();
+    text.push_str("100644 blob 1111111111111111111111111111111111111111\tsrc/tgt/mod.rs\n");
+    fs::write(&mpath, text).unwrap();
+    let mut opts = fx.opts.clone();
+    opts.root_manifest = Some(mpath);
+    let with_ids = inject_full_index(fx.root.path(), &diff);
+    let partial = check_diff(CheckerKind::Taint, &with_ids, Some(fx.root.path()), &opts);
+    assert_eq!(
+        partial.verdict(),
+        Verdict::Unknown,
+        "{:?}",
+        partial.findings
+    );
+    assert!(has(&partial, "root_not_parent"), "{:?}", partial.findings);
+    // Complete manifest -> `Clear`.
+    let ok = fx.run(CheckerKind::Taint, &diff);
+    assert_eq!(ok.verdict(), Verdict::Clear, "{:?}", ok.findings);
+}
+
+/// R16 / R23: Python code-loading sinks (`exec(open(...).read())`, `runpy.run_path(var)`,
+/// `pickle.load(fh)`, `yaml.load(var)`, `sys.path.append(...)`) in any `.py` under `--root` make
+/// a changed non-code file `code_reach_unproven`, whereas plain `open(var)` data reads do NOT.
+#[test]
+fn b_r9_r16_python_computed_path_blocks_noncode() {
+    let fx_open = Fx::new();
+    fx_open.write(
+        "app/loader.py",
+        "import os\ndef load(name):\n    return open(os.path.join('data', name)).read()\n",
+    );
+    fx_open.write("data/cfg.txt", "safe=1\n");
+    fx_open.write("src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    let diff = format!(
+        "{}{}",
+        edit("data/cfg.txt", "safe=1\n", "safe=0\n"),
+        edit(
+            "src/lib.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            "pub fn ok() -> i32 { 2 }\n"
+        )
+    );
+    // R23 positive: plain `open(os.path.join(...))` is NOT a code-loading route -> Clear.
+    for r in fx_open.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+
+    // R16 / R23 hostile: code-loading sinks make the non-code edit `code_reach_unproven`.
+    for py in [
+        "import runpy\ndef go(p):\n    return runpy.run_path(p)\n",
+        "def go(p):\n    exec(open(p).read())\n",
+        "import pickle\ndef go(f):\n    return pickle.load(f)\n",
+        "import yaml\ndef go(s):\n    return yaml.load(s)\n",
+        "import sys\nsys.path.append('extra')\n",
+    ] {
+        let fx = Fx::new();
+        fx.write("app/loader.py", py);
+        fx.write("data/cfg.txt", "safe=1\n");
+        let r = fx.run(
+            CheckerKind::Taint,
+            &edit("data/cfg.txt", "safe=1\n", "safe=0\n"),
+        );
+        assert_eq!(r.verdict(), Verdict::Unknown, "{py}: {:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{py}: {:?}", r.findings);
+    }
+
+    // R23 control: `yaml.load(s, Loader=yaml.SafeLoader)` and `yaml.safe_load(s)` are safe.
+    let fx_safe_yaml = Fx::new();
+    fx_safe_yaml.write(
+        "app/loader.py",
+        "import yaml\ndef load(s):\n    return yaml.load(s, Loader=yaml.SafeLoader)\n",
+    );
+    fx_safe_yaml.write("data/cfg.txt", "safe=1\n");
+    fx_safe_yaml.write("src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    for r in fx_safe_yaml.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    }
+}
+
+/// R17: invalid UTF-8 byte `0xff` in a diff hunk gives `encoding_unverified`, `scanned=false`,
+/// and exact raw-byte `post_image_sha256` without lossy scanning.
+#[test]
+fn b_r9_r17_invalid_utf8_hunk_exact_hash_and_unscanned() {
+    let fx = Fx::new();
+    let parent = b"pub fn ok() -> i32 { 1 }\n";
+    fx.write("src/lib.rs", std::str::from_utf8(parent).unwrap());
+    let mut data = format!("blob {}\0", parent.len()).into_bytes();
+    data.extend_from_slice(parent);
+    let old_oid = hex(&sha1(&data));
+    let mut raw_diff = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex {old_oid}..1111111111111111111111111111111111111111 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-pub fn ok() -> i32 {{ 1 }}\n+// bad byte: "
+    )
+    .into_bytes();
+    raw_diff.push(0xff);
+    raw_diff.extend_from_slice(b"\n+pub fn ok() -> i32 { 2 }\n");
+    let mut expected_post = b"// bad byte: ".to_vec();
+    expected_post.push(0xff);
+    expected_post.extend_from_slice(b"\npub fn ok() -> i32 { 2 }\n");
+    let expected_sha = sha256_hex(&expected_post);
+
+    let opts = fx.opts_with_manifest();
+    let r = check_diff_bytes(CheckerKind::Taint, &raw_diff, Some(fx.root.path()), &opts);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "encoding_unverified"), "{:?}", r.findings);
+    assert_eq!(r.files.len(), 1, "{:?}", r.files);
+    assert_eq!(r.files[0].path, "src/lib.rs");
+    assert!(!r.files[0].scanned);
+    assert_eq!(
+        r.files[0].post_image_sha256.as_deref(),
+        Some(expected_sha.as_str())
+    );
+    // Rootless gives `context_missing` with exact C3 inventory.
+    let rl = check_diff_bytes(CheckerKind::Taint, &raw_diff, None, &fx.opts);
+    assert_eq!(rules(&rl), ["context_missing"]);
+    assert_eq!(rl.files.len(), 1);
+    assert_eq!(rl.files[0].path, "src/lib.rs");
+}
+
+/// R18: raw string literals `r"..."` and `r#"..."#` in `include!` / `#[path]` are exact literals
+/// (`code_include`), not unresolved.
+#[test]
+fn b_r9_r18_raw_string_route_literal() {
+    let fx = Fx::new();
+    fx.write("src/lib.rs", "include!(r#\"extra.txt\"#);\n");
+    fx.write("src/extra.txt", "a\n");
+    let r = fx.run(CheckerKind::Taint, &edit("src/extra.txt", "a\n", "b\n"));
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+}
+
+/// R19: line cap applies only to bytes scanned as code; an unreachable >64 KiB single-line JSON
+/// clears with a clean Rust edit, while the same file with an unresolved route gives
+/// `code_reach_unproven` and a >64 KiB Rust line gives `line_too_long` with full C3 inventory.
+#[test]
+fn b_r9_r19_line_cap_code_only_and_unreachable_noncode() {
+    let big_json_line = format!("{{\"items\":[\"{}\"]}}\n", "x".repeat(70_000));
+    let json_diff = edit("docs/metrics.json", "{\"items\":[]}\n", &big_json_line);
+    let rs_diff = edit(
+        "src/lib.rs",
+        "pub fn ok() -> i32 { 1 }\n",
+        "pub fn ok() -> i32 { 2 }\n",
+    );
+    let combined = format!("{json_diff}{rs_diff}");
+
+    // 1. Unreachable large non-code file + clean Rust edit -> Clear (R19a: `docs/metrics.json`
+    //    has `scanned=false` with non-null exact hash; `src/lib.rs` has `scanned=true`).
+    let fx_ok = Fx::new();
+    fx_ok.write("docs/metrics.json", "{\"items\":[]}\n");
+    fx_ok.write("src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    let expected_json_sha = sha256_hex(big_json_line.as_bytes());
+    for r in fx_ok.both(&combined) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        assert_eq!(r.files.len(), 2, "{:?}", r.files);
+        let jf = r
+            .files
+            .iter()
+            .find(|f| f.path == "docs/metrics.json")
+            .unwrap();
+        assert!(!jf.scanned, "R19a unscanned non-code: {:?}", r.files);
+        assert_eq!(
+            jf.post_image_sha256.as_deref(),
+            Some(expected_json_sha.as_str())
+        );
+        let rf = r.files.iter().find(|f| f.path == "src/lib.rs").unwrap();
+        assert!(rf.scanned, "code file must be scanned: {:?}", r.files);
+        assert!(rf.post_image_sha256.is_some());
+    }
+
+    // 2. Same large non-code file with an unresolved route in Rust -> `code_reach_unproven`.
+    let fx_unres = Fx::new();
+    fx_unres.write("docs/metrics.json", "{\"items\":[]}\n");
+    fx_unres.write("src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    fx_unres.write(
+        "src/other.rs",
+        "pub fn p() { let _ = include_str!(concat!(\"docs/\", \"metrics.json\")); }\n",
+    );
+    for r in fx_unres.both(&combined) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
+    }
+
+    // 3. Large >64 KiB code line -> `line_too_long` AND retains both files in C3 `files` inventory.
+    let big_rs = format!("pub fn ok() -> i32 {{ /* {} */ 2 }}\n", "a".repeat(70_000));
+    let big_rs_diff = format!(
+        "{json_diff}{}",
+        edit("src/lib.rs", "pub fn ok() -> i32 { 1 }\n", &big_rs)
+    );
+    let r_code = fx_ok.run(CheckerKind::Taint, &big_rs_diff);
+    assert_eq!(r_code.verdict(), Verdict::Unknown, "{:?}", r_code.findings);
+    assert!(has(&r_code, "line_too_long"), "{:?}", r_code.findings);
+    let paths: Vec<&str> = r_code.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["docs/metrics.json", "src/lib.rs"]);
+}
+
+/// R21: A build-graph crate's files are only those reached from its Cargo target roots via `mod`,
+/// `#[path]`, and `include!`. An unreached non-UTF-8 fixture under `examples/x/fixtures/` cannot
+/// poison S7, whereas the same file reached by `#[path]` makes S7 incomplete (`macro_unverified`).
+#[test]
+fn b_r10_r21_module_tree_unreached_vs_reached_nonutf8_fixture() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx.write("src/lib.rs", "pub fn ok(x: i32) -> i32 { x }\n");
+    let bad_path = fx
+        .root
+        .path()
+        .join("examples/10-bughunt/fixtures/target/src/binary.rs");
+    fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+    fs::write(&bad_path, b"// bad \xff byte\n").unwrap();
+
+    let diff = edit(
+        "src/lib.rs",
+        "pub fn ok(x: i32) -> i32 { x }\n",
+        "pub fn ok(x: i32) -> i32 { assert_eq!(x, x); x }\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "unreached non-UTF-8 fixture must not poison S7: {:?}",
+            r.findings
+        );
+    }
+
+    // Hostile twin: wire the non-UTF-8 fixture into `examples/x/main.rs` via `#[path]`, and edit
+    // `src/lib.rs` with NO macro call at all -> must still fail closed (`encoding_unverified`).
+    fx.write(
+        "examples/x/main.rs",
+        "#[path = \"../10-bughunt/fixtures/target/src/binary.rs\"]\nmod bad;\nfn main() {}\n",
+    );
+    let plain_edit = edit(
+        "src/lib.rs",
+        "pub fn ok(x: i32) -> i32 { x }\n",
+        "pub fn ok(x: i32) -> i32 { x + 1 }\n",
+    );
+    for r in fx.both(&plain_edit) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "encoding_unverified"), "{:?}", r.findings);
+    }
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "{:?}", r.findings);
+        assert!(has(&r, "encoding_unverified"), "{:?}", r.findings);
+    }
+}
+
+/// R22: Route paths are normalized lexically relative to Cargo's base directory before any check:
+/// `../d.txt` inside `src/sub/a.rs` normalizes cleanly inside `--root`, while `../../../escape`
+/// leaves `--root` and is unresolved (`code_reach_unproven`).
+#[test]
+fn b_r10_r22_lexical_route_normalization() {
+    let fx = Fx::new();
+    fx.write("src/d.txt", "data\n");
+    fx.write(
+        "src/sub/a.rs",
+        "pub const D: &str = include_str!(\"../d.txt\");\npub fn v() -> i32 { 1 }\n",
+    );
+    let clean_diff = "diff --git a/src/sub/a.rs b/src/sub/a.rs\n--- a/src/sub/a.rs\n+++ b/src/sub/a.rs\n@@ -1,2 +1,2 @@\n pub const D: &str = include_str!(\"../d.txt\");\n-pub fn v() -> i32 { 1 }\n+pub fn v() -> i32 { 2 }\n";
+    for r in fx.both(clean_diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "unchanged normalized ../d.txt clears under R4+R22: {:?}",
+            r.findings
+        );
+    }
+
+    // Escaping root (`../../../outside.txt`) is unresolved -> non-code edit gives `code_reach_unproven`.
+    let fx_esc = Fx::new();
+    fx_esc.write(
+        "src/sub/a.rs",
+        "pub const X: &str = include_str!(\"../../../outside.txt\");\n",
+    );
+    fx_esc.write("docs/notes.txt", "a\n");
+    let r = fx_esc.run(CheckerKind::Taint, &edit("docs/notes.txt", "a\n", "b\n"));
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "code_reach_unproven"), "{:?}", r.findings);
+}
+
+/// R23: `rusqlite::params!` and `wgpu::vertex_attr_array!` at their locked checksums are no-read
+/// macros (non-literal args do NOT block clear on a changed non-code file), while an unlisted
+/// pinned external macro with an ident argument gives `code_reach_unproven` / `macro_unverified`.
+/// Also verifies runtime TSV loading via `CheckOptions::external_macros_noread`.
+#[test]
+fn b_r10_r23_noread_params_and_runtime_tsv() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrusqlite = \"0.32.1\"\n",
+    );
+    fx.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"rusqlite\"\nversion = \"0.32.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e\"\n",
+    );
+    fx.write("docs/notes.txt", "v1\n");
+    fx.write(
+        "src/lib.rs",
+        "pub fn q(a: i32, b: i32) { let _ = rusqlite::params![a, b]; }\n",
+    );
+    let diff = format!(
+        "{}{}",
+        edit("docs/notes.txt", "v1\n", "v2\n"),
+        edit(
+            "src/lib.rs",
+            "pub fn q(a: i32, b: i32) { let _ = rusqlite::params![a, b]; }\n",
+            "pub fn q(a: i32, b: i32) { let _ = rusqlite::params![a, b, 1]; }\n"
+        )
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "rusqlite::params! noread must clear: {:?}",
+            r.findings
+        );
+    }
+
+    // Runtime TSV override without `rusqlite::params` fails closed (`macro_unverified`).
+    let empty_tsv = fx.scratch.path().join("empty-noread.tsv");
+    fs::write(&empty_tsv, "crate\tmacro\tchecksum\n").unwrap();
+    let mut opts = fx.opts_with_manifest();
+    opts.external_macros_noread = Some(empty_tsv);
+    let with_ids = inject_full_index(fx.root.path(), &diff);
+    let r_empty = check_diff(CheckerKind::Taint, &with_ids, Some(fx.root.path()), &opts);
+    assert_eq!(
+        r_empty.verdict(),
+        Verdict::Unknown,
+        "runtime empty TSV must reject params!: {:?}",
+        r_empty.findings
+    );
+    assert!(has(&r_empty, "macro_unverified"), "{:?}", r_empty.findings);
 }

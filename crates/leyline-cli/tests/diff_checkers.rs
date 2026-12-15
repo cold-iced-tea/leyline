@@ -5,7 +5,77 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+fn write_manifest(root: &Path, out_path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    let tmp_git = out_path.with_extension("git-tmp");
+    let _ = std::fs::remove_dir_all(&tmp_git);
+    let _ = std::fs::create_dir_all(&tmp_git);
+    let ok = Command::new("git")
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/nonexistent")
+        .env("LC_ALL", "C")
+        .args(["init", "-q", "--bare"])
+        .arg(&tmp_git)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        let _ = std::fs::remove_dir_all(&tmp_git);
+        return false;
+    }
+    let _ = Command::new("git")
+        .env_clear()
+        .env("GIT_DIR", &tmp_git)
+        .env("GIT_WORK_TREE", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/nonexistent")
+        .env("LC_ALL", "C")
+        .args(["add", "-A"])
+        .status();
+    let tree = Command::new("git")
+        .env_clear()
+        .env("GIT_DIR", &tmp_git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/nonexistent")
+        .env("LC_ALL", "C")
+        .arg("write-tree")
+        .output();
+    let ls = tree.ok().and_then(|t| {
+        if !t.status.success() {
+            return None;
+        }
+        let tid = String::from_utf8(t.stdout).ok()?.trim().to_owned();
+        let o = Command::new("git")
+            .env_clear()
+            .env("GIT_DIR", &tmp_git)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", "/nonexistent")
+            .env("LC_ALL", "C")
+            .args(["ls-tree", "-r", "--full-tree", &tid])
+            .output()
+            .ok()?;
+        o.status.success().then_some(o.stdout)
+    });
+    let _ = std::fs::remove_dir_all(&tmp_git);
+    if let Some(bytes) = ls {
+        std::fs::write(out_path, bytes).is_ok()
+    } else {
+        false
+    }
+}
+
 fn run(root: &Path, scratch: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let manifest_holder = tempfile::tempdir().unwrap();
+    let manifest_path = manifest_holder.path().join("root.manifest");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
     cmd.args(args)
         .arg("--root")
@@ -14,6 +84,22 @@ fn run(root: &Path, scratch: &Path, args: &[&str], stdin: Option<&str>) -> Outpu
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let is_checker_cmd = args.first().is_some_and(|&a| a == "taint" || a == "flow");
+    let has_manifest_flag = args.contains(&"--root-manifest");
+    let has_usage_error_flag = args.contains(&"--bogus")
+        || args.contains(&"--help")
+        || args.contains(&"-h")
+        || args.contains(&"--version")
+        || args.contains(&"-V")
+        || args.len() < 3;
+    if is_checker_cmd
+        && !has_manifest_flag
+        && !has_usage_error_flag
+        && !root.join(".git").exists()
+        && write_manifest(root, &manifest_path)
+    {
+        cmd.arg("--root-manifest").arg(&manifest_path);
+    }
     let mut child = cmd.spawn().unwrap();
     {
         use std::io::Write;

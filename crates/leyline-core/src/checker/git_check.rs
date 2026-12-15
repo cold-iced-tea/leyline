@@ -139,7 +139,7 @@ fn git_command(program: &Path) -> Command {
 /// run.
 pub fn git_version(program: Option<&str>, deadline: &Deadline) -> Option<String> {
     let exe = resolve_git(program?)?;
-    let GitRun::Ok(out) = run_git(&exe, &["--version"], "", deadline) else {
+    let GitRun::Ok(out) = run_git(&exe, &["--version"], b"", deadline) else {
         return None;
     };
     let text = String::from_utf8_lossy(&out);
@@ -151,7 +151,7 @@ pub fn git_version(program: Option<&str>, deadline: &Deadline) -> Option<String>
     (!v.is_empty()).then(|| super::contract::safe_label(&v))
 }
 
-fn run_git(program: &Path, args: &[&str], stdin_text: &str, deadline: &Deadline) -> GitRun {
+fn run_git(program: &Path, args: &[&str], stdin_bytes: &[u8], deadline: &Deadline) -> GitRun {
     let mut cmd = git_command(program);
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -169,7 +169,7 @@ fn run_git(program: &Path, args: &[&str], stdin_text: &str, deadline: &Deadline)
         Err(_) => return GitRun::Missing,
     };
     let mut stdin = child.stdin.take();
-    let input = stdin_text.as_bytes().to_vec();
+    let input = stdin_bytes.to_vec();
     let writer = std::thread::spawn(move || {
         if let Some(s) = stdin.as_mut() {
             // git may stop reading early when it refuses the diff; a broken pipe is fine.
@@ -233,6 +233,16 @@ pub fn cross_check(
     git: Option<&str>,
     deadline: &Deadline,
 ) -> Vec<Finding> {
+    cross_check_bytes(diff_text.as_bytes(), parsed, git, deadline)
+}
+
+/// Compare the parse with git's using exact raw diff bytes (supports R17 non-UTF-8 hunks).
+pub fn cross_check_bytes(
+    diff_bytes: &[u8],
+    parsed: &ParsedDiff,
+    git: Option<&str>,
+    deadline: &Deadline,
+) -> Vec<Finding> {
     let skipped = |why: &str| vec![Finding::advisory("", 0, RULE_SKIPPED, why)];
     let Some(program) = git else {
         return skipped("git cross-check disabled; the parse was not compared with git apply");
@@ -242,7 +252,7 @@ pub fn cross_check(
         Some(exe) => run_git(
             &exe,
             &["apply", "--numstat", "-z", "-"],
-            diff_text,
+            diff_bytes,
             deadline,
         ),
         None => GitRun::Missing,
