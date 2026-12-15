@@ -1,0 +1,10 @@
+diff --git a/src/shared.rs b/src/shared.rs
+index da0f5d925d1078ed68c271eb7a378a34f77d7d2e..4115f4fb5ca0cce8bc20c751ad7c008b9f0604d3 100644
+--- a/src/shared.rs
++++ b/src/shared.rs
+@@ -1 +1,4 @@
+-pub fn main() {}
++pub fn main() {
++    let _s = c"hello";
++    unsafe { std::hint::unreachable_unchecked(); }
++}

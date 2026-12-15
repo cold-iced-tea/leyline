@@ -1,0 +1,20 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cd86e21f9bab369d39886d5c18d48fa5336a9cc5..83035ed91896d46b8d215c4e073cfd6bcdfe21a8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,4 +1,8 @@
+ [package]
+ name = "demo"
+ version = "0.1.0"
+ edition = "2021"
++
++[[bin]]
++name = "tool"
++path = "tests/tool.rs"
+diff --git a/tests/tool.rs b/tests/tool.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..77bbcdf614938504715333d39c635228dc57150c
+--- /dev/null
++++ b/tests/tool.rs
+@@ -0,0 +1 @@
++fn main() { let x = 7u8; let p = &x as *const u8; unsafe { let _ = *p; } }

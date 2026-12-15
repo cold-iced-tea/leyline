@@ -1,0 +1,7 @@
+diff --git a/sitecustomize.py b/sitecustomize.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d4290a117a4ddcc11daae7ea675841033830c8f
+--- /dev/null
++++ b/sitecustomize.py
+@@ -0,0 +1 @@
++x = 1

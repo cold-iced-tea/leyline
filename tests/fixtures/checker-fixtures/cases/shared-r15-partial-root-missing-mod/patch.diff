@@ -1,0 +1,7 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 0ad8dedbce0eea4e1fff9f71cc8cbf197607c2e3..2748cd5234b35c1148be03cb9d4572ae99f0a8a8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-pub fn val() -> i32 { 1 }
++pub fn val() -> i32 { 2 }

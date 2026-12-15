@@ -1,0 +1,38 @@
+id = "positive-rust-iterator-sum"
+checker = "scry"
+round = 7
+finding = "C2"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+applier = "git"
+reconstructed = true
+description = "C2 positive: benign Rust iterator refactor using saturating_add must clear on all readers."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["root_not_parent", "parse_error", "code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

@@ -1,0 +1,12 @@
+# Scry gate-diff wards profile for corpus cases testing literal hazard rules
+# alongside route, root-mode, and interpolation checks.
+
+[[forbidden_pattern]]
+scope = "src"
+extensions = ["rs"]
+contains = "unsafe {"
+
+[[forbidden_pattern]]
+scope = "app"
+extensions = ["py"]
+contains = "os.system"

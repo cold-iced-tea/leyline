@@ -1,0 +1,9 @@
+diff --git a/app/run.py b/app/run.py
+index 21b405d8c2dac873e9063b1dff87e46c3876aa58..1dc64782b68fac196657d1c3f4594d52508d6d20 100644
+--- a/app/run.py
++++ b/app/run.py
+@@ -1,1 +1,3 @@
+ import os
++os.sys
+\ No newline at end of file
++tem(cmd)

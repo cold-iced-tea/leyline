@@ -1,0 +1,7 @@
+diff --git c/src/tests.rs i/src/tests.rs
+index f7a33e851e761068c0a0cabbf8817ac59775dd93..9cde8cc532f1d54a531009ed111a36b54aae5a7d 100644
+--- c/src/tests.rs
++++ i/src/tests.rs
+@@ -1 +1 @@
+-pub fn ran_bin(x: Option<u8>, _p: *const u8) -> u8 { x.map(|v| v + 1).unwrap_or(0) }
++pub fn ran_bin(x: Option<u8>, p: *const u8) -> u8 { let _ = std::fs::write("out", b"x"); unsafe { *p } + x.unwrap() }

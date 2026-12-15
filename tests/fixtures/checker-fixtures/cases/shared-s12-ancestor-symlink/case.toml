@@ -1,0 +1,25 @@
+id = "shared-s12-ancestor-symlink"
+checker = "scry"
+round = 6
+finding = "S12"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+root_has_ancestor_symlink = true
+applier = "git"
+reconstructed = true
+description = "S12: root path with a symlinked ancestor directory component must return root_not_parent."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

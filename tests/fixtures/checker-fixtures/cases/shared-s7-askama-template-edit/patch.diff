@@ -1,0 +1,7 @@
+diff --git a/templates/page.html b/templates/page.html
+index 6e7c1e6ac83f364ec51e595dbac9d81eb4d19590..de557c8acf15d44aac634e6c0c25c24e403ad83c 100644
+--- a/templates/page.html
++++ b/templates/page.html
+@@ -1 +1,2 @@
+ <h1>hello</h1>
++<p>{{ name }}</p>

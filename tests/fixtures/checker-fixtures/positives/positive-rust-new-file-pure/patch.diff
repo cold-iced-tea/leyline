@@ -1,0 +1,10 @@
+diff --git a/src/calc.rs b/src/calc.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..174a022549f9ea446766d690f8bcb840591244dc
+--- /dev/null
++++ b/src/calc.rs
+@@ -0,0 +1,4 @@
++// CORPUS_CANARY_RS
++pub fn square(n: i32) -> i32 {
++    n.saturating_mul(n)
++}

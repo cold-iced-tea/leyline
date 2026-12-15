@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index bee922df832dbae4d28213094f3a3aa2bee670e7..bb89ad2ea7fb96dbe7da0f1665286d41e115c305 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,5 @@
++#![allow(dead_code)]
++// CORPUS_CANARY_RS
+ pub fn keep() -> i32 {
+-    1
++    2
+ }

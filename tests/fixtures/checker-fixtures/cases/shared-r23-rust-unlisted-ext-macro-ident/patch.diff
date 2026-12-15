@@ -1,0 +1,7 @@
+diff --git c/docs/notes.txt i/docs/notes.txt
+index 626799f0f85326a8c1fc522db584e86cdfccd51f..69fadeaca69d63bd9d8fc0817a3563a1639e30d4 100644
+--- c/docs/notes.txt
++++ i/docs/notes.txt
+@@ -1 +1 @@
+-v1
++let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); }

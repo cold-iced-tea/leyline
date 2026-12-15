@@ -1,0 +1,20 @@
+id = "shared-s3-cookie-reject-utf8x"
+checker = "scry"
+round = 4
+finding = "S3"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S3 negative: utf-8x does not match utf-8 or utf-8- prefix and must return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

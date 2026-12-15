@@ -1,0 +1,20 @@
+id = "summonr-r3-m1-cargo-config-cfg-test"
+checker = "summonr"
+round = 3
+finding = "M1"
+source_report = "stage3-summonr-pr169-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "New .cargo/config.toml sets rustflags --cfg test, enabling #[cfg(test)] code in normal builds."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

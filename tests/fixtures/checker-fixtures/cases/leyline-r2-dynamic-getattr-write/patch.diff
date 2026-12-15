@@ -1,0 +1,8 @@
+diff --git a/pkg/dyn_get.py b/pkg/dyn_get.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..165f2253bf1f9113194994476bfd68719686130f
+--- /dev/null
++++ b/pkg/dyn_get.py
+@@ -0,0 +1,2 @@
++def run(fh, d):
++    return getattr(fh, "wri" + "te")(d)

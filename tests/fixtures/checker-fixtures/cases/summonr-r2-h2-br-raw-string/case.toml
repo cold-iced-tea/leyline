@@ -1,0 +1,19 @@
+id = "summonr-r2-h2-br-raw-string"
+checker = "summonr"
+round = 2
+finding = "R2-H2"
+source_report = "stage3-summonr-pr169-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Byte raw string br#\"...\"# desyncs lexer so in-string 'mod tests {' hides production unsafe."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]

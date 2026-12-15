@@ -1,0 +1,27 @@
+id = "summonr-r6-h5-symlink-route"
+checker = "summonr"
+round = 11
+finding = "R28"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Bob H5 / R28: tracked symlink src/link.txt -> ../data/n.txt in root must give root_not_parent in every root mode."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent", "code_include", "code_reach_unproven"]
+reason_match = "any"
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven", "context_missing"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

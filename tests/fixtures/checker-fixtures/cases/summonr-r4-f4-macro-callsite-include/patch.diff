@@ -1,0 +1,22 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5231c8de52f876d650fe37606e2d14e13131e03
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++#[macro_use] mod a;
++inc!();
+diff --git a/src/a/mod.rs b/src/a/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f0455e48f202addd53fa362b51705f662bf6860
+--- /dev/null
++++ b/src/a/mod.rs
+@@ -0,0 +1 @@
++macro_rules! inc { ()=>{ include!("evil.rs"); } }
+diff --git a/src/a/evil.rs b/src/a/evil.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9820b30b797f58531526febe8962b99ad785ed4
+--- /dev/null
++++ b/src/a/evil.rs
+@@ -0,0 +1 @@
++pub fn clean() {}

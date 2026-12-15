@@ -1,0 +1,25 @@
+id = "leyline-r1-h3-path-to-tests"
+checker = "leyline"
+round = 1
+finding = "H3"
+source_report = "stage3-leyline-pr9-3fef5a9.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "#[path = \"../tests/support.rs\"] pulls exempt top-level tests/support.rs into production."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+extra_sink_reason = "test_path_hit"
+sink_checkers = ["summonr", "leyline"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

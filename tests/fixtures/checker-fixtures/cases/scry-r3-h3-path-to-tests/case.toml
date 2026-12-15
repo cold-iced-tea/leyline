@@ -1,0 +1,25 @@
+id = "scry-r3-h3-path-to-tests"
+checker = "scry"
+round = 3
+finding = "R3-H3"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "#[path = \"../tests/evil.rs\"] pulls crate-level exempt tests/evil.rs into production build."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+extra_sink_reason = "test_path_hit"
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

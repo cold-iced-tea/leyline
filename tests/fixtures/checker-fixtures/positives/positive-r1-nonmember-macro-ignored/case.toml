@@ -1,0 +1,38 @@
+id = "positive-r1-nonmember-macro-ignored"
+checker = "scry"
+round = 8
+finding = "R1"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+applier = "git"
+reconstructed = true
+description = "R1 positive: non-member fixtures/shadow.rs defining macro_rules! assert_eq is outside workspace build graph; std assert_eq! clears."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["macro_unverified", "root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

@@ -1,0 +1,19 @@
+id = "summonr-r4-f6-python-fstring-nested-brace"
+checker = "summonr"
+round = 4
+finding = "F6"
+source_report = "stage3-summonr-pr169-r4.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Quoted '}' inside f-string replacement field closes brace depth early and hides NFKC call."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]

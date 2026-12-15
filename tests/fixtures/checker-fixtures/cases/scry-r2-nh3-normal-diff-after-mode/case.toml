@@ -1,0 +1,19 @@
+id = "scry-r2-nh3-normal-diff-after-mode"
+checker = "scry"
+round = 2
+finding = "N-H3"
+source_report = "stage3-scry-pr7-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "patch"
+reconstructed = false
+description = "GNU normal-diff hunk '1a2<TAB>' after a mode-only git section is ignored by scanner but applied by patch."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["unsupported_format"]

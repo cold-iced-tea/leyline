@@ -1,0 +1,20 @@
+id = "shared-s5-raw-ident-path"
+checker = "scry"
+round = 4
+finding = "S5"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S5: Raw identifier #[r#path = \"notes.txt\"] must be stripped and return code_include."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

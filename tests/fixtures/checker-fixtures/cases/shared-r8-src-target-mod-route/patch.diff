@@ -1,0 +1,7 @@
+diff --git a/src/target/mod.rs b/src/target/mod.rs
+index fec4af1519d6ec73fc0048490a2df57cf7604ca4..aa3d5ac46e0fddc693cd2fb090bb0c593e184c6e 100644
+--- a/src/target/mod.rs
++++ b/src/target/mod.rs
+@@ -1 +1 @@
+-pub fn run() {}
++pub fn run() { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); } }

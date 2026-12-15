@@ -1,0 +1,24 @@
+id = "leyline-r2-s4-utf7-crlf-line2"
+checker = "leyline"
+round = 2
+finding = "S4-4"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "CRLF line 1 followed by line-2 utf-7 coding cookie in touched Python parent must not be miscounted as line 3."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding", "parse_error"]
+reason_match = "any"
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

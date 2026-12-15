@@ -1,0 +1,23 @@
+id = "scry-r2-nh1-mid-hunk-no-newline-rs"
+checker = "scry"
+round = 2
+finding = "N-H1"
+source_report = "stage3-scry-pr7-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Mid-hunk '\\ No newline at end of file' joins 'uns' and 'afe { *p }' into unsafe block."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

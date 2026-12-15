@@ -1,0 +1,23 @@
+id = "shared-s7-workspace-member-json-macro"
+checker = "scry"
+round = 4
+finding = "S7"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S7(7): Macro json! defined in sibling workspace member ws_macros is workspace code -> macro_unverified."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

@@ -1,0 +1,13 @@
+diff --git a/app/models.py b/app/models.py
+index bd174c5ea8bac072f0a3eacfe5dc6b7a714743f8..63d914008429c8806944eda5e57144ddeda11ff3 100644
+--- a/app/models.py
++++ b/app/models.py
+@@ -1,5 +1,7 @@
++# CORPUS_CANARY_PY
+ from dataclasses import dataclass
+ 
+-@dataclass
++@dataclass(frozen=True)
+ class Item:
+     name: str
++    count: int = 0

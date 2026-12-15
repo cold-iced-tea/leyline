@@ -1,0 +1,17 @@
+diff --git c/docs/moved.txt i/lib/usercustomize.py
+similarity index 100%
+rename from docs/moved.txt
+rename to lib/usercustomize.py
+diff --git c/src/proc.rs i/src/proc.rs
+index 9959942b6a7cc50404ca1004797459a59c46f50d..a6aa3b5a90360507321ed7a39db6b1b368ced7fd 100644
+--- c/src/proc.rs
++++ i/src/proc.rs
+@@ -2,7 +2,7 @@ pub fn run(n: u32) -> u32 {
+     let a = n + 1;
+     let b = a * 2;
+     let c = b - 3;
+-    let d = c + 4;
++    let d = c + 5;
+     let e = d * 5;
+     e
+ }

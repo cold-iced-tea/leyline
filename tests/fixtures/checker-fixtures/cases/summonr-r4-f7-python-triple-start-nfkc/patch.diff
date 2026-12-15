@@ -1,0 +1,8 @@
+diff --git a/app/f.py b/app/f.py
+index 4b2428a417440b6b3ad6c252c7c64c550b23b726..1b184a8701ff6ab3c1a5afc9460a72ce9711829e 100644
+--- a/app/f.py
++++ b/app/f.py
+@@ -3,2 +3,3 @@
+ help text
++"""; ｏｓ.ｓｙｓｔｅｍ('echo TRIPLE'); _ = """
+ """

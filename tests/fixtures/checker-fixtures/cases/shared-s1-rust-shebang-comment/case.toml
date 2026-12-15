@@ -1,0 +1,20 @@
+id = "shared-s1-rust-shebang-comment"
+checker = "scry"
+round = 7
+finding = "S1"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S1: Rust file starting with '#!/**/[x]' (comment after #!, not exact '#![') must return unknown parse_error."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["parse_error"]

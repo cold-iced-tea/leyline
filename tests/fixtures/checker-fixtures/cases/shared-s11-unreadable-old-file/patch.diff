@@ -1,0 +1,9 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 6f7b238a18e7c0478994b0d15fd7346f1ba05503..a12ba54aa0c75b7e7b93b808f18f81920b5e0be2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn ok() -> i32 {
+-    1
++    unsafe { std::hint::unreachable_unchecked() }
+ }

@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 018693d82478f6da1de748cef01e3b03518113b5..a4a51a170bf5915b01bed3fa2ea8f9c96bfc0154 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,4 +3,4 @@ mod m {
+     pub(crate) use evil;
+ }
+ use m::evil as println;
+-pub fn run() {}
++pub fn run() { println!("ok"); }

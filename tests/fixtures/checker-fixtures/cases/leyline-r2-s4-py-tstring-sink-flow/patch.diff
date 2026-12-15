@@ -1,0 +1,16 @@
+diff --git c/pkg/api.py i/pkg/api.py
+index aa2b3e001427b0528e293f739f2ce714312440f8..1c44d3e783bc0b6a026673608a37618bc956e01b 100644
+--- c/pkg/api.py
++++ i/pkg/api.py
+@@ -1,2 +1,11 @@
++from pkg.sinks import pydump
++
++
+ def handle(x):
+     return x
++
++def leak(fh, d):
++    return t"{fh.write(d)}"
++
++def go(fh):
++    return t"{pydump(fh, b'x')}"

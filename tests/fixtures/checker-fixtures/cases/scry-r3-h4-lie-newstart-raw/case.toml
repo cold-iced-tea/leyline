@@ -1,0 +1,23 @@
+id = "scry-r3-h4-lie-newstart-raw"
+checker = "scry"
+round = 3
+finding = "R3-H4"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Lied new-start +1 in @@ -2,2 +1,3 @@ disables dual reading and --root lexing inside raw string."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

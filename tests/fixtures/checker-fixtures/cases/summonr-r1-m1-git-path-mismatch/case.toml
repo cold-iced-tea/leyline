@@ -1,0 +1,23 @@
+id = "summonr-r1-m1-git-path-mismatch"
+checker = "summonr"
+round = 1
+finding = "M1"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "inconsistent_paths"
+applier = "patch"
+reconstructed = false
+description = "Header +++ b/m.md disagrees with diff --git and --- a/m.py; GNU patch writes to m.py."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

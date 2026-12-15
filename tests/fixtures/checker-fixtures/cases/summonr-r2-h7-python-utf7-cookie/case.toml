@@ -1,0 +1,19 @@
+id = "summonr-r2-h7-python-utf7-cookie"
+checker = "summonr"
+round = 2
+finding = "R2-H7"
+source_report = "stage3-summonr-pr169-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Python UTF-7 coding cookie hides os.system(cmd) inside what UTF-8 reads as a # comment."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

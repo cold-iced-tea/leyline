@@ -1,0 +1,17 @@
+diff --git c/crates/sub/src/lib.rs i/crates/sub/src/lib.rs
+index 6b8e4cc9917c5b58e19acc4f071706a9d01668e6..db21c7caac214eed51ee12c7737b9369bd057abd 100644
+--- c/crates/sub/src/lib.rs
++++ i/crates/sub/src/lib.rs
+@@ -4,4 +4,4 @@ pub fn pad1() -> u32 { 1 }
+ pub fn pad2() -> u32 { 2 }
+ pub fn pad3() -> u32 { 3 }
+ pub fn pad4() -> u32 { 4 }
+-pub fn ok() -> u32 { 1 }
++pub fn ok() -> u32 { 2 }
+diff --git c/crates/sub/src/templates/rule.txt i/crates/sub/src/templates/rule.txt
+index 78981922613b2afb6025042ff6bd878ac1994e85..61780798228d17af2d34fce4cfbdf35556832472 100644
+--- c/crates/sub/src/templates/rule.txt
++++ i/crates/sub/src/templates/rule.txt
+@@ -1 +1 @@
+-a
++b

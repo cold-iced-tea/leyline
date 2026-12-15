@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39d4b10aec89a243670dd65e23513f8ea074a498
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++macro_rules! load { ($f:literal) => { include!($f); }; }
++load!("notes.txt");
+diff --git a/src/notes.txt b/src/notes.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ b/src/notes.txt
+@@ -0,0 +1 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

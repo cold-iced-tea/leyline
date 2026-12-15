@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index ff84fcbe993d72591027574aeab91b929c350e85..1868f713af8a263a248cd060759cc221f15e349d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,5 +1,6 @@
+ pub fn run() {
+     let a = 1;
++    unsafe { let p = &a as *const i32; let _ = *p; } let _ = std::fs::write("out", b"x");
+     let b = 2;
+     let _ = a + b;
+ }

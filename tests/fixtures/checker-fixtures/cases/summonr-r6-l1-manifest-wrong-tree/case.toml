@@ -1,0 +1,26 @@
+id = "summonr-r6-l1-manifest-wrong-tree"
+checker = "summonr"
+round = 11
+finding = "R35"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["unknown", "flag"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+root_manifest_wrong_tree = true
+applier = "git"
+reconstructed = false
+description = "Bob L1 / R35: manifest from another commit paired with root_true --parent-tree id must fail closed with root_not_parent."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_reach_unproven", "context_missing"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

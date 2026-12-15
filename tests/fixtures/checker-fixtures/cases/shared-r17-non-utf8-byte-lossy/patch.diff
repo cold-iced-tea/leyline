@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index cc9e5911ab0e242c8347a2190538bca29683cdcb..c4d27fb49f68ef3a196cd9213b3eebf63c1f2345 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+-pub fn ok() -> i32 { 1 }
++// bad byte: ÿ
++pub fn ok() -> i32 { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked() } }

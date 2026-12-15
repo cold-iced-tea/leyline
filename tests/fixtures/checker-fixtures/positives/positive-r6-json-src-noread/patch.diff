@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index bcfe3017c2d6fb067cf3fbf1068351bf8a2df822..301475fd628dba99f09d632b23d75d247a8b3e4d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+-pub fn val() -> serde_json::Value { serde_json::Value::Null }
++// CORPUS_CANARY_RS
++pub fn val() -> serde_json::Value { serde_json::json!("src") }

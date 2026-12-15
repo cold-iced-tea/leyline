@@ -1,0 +1,7 @@
+diff --git a/src/extra.txt b/src/extra.txt
+index cc9e5911ab0e242c8347a2190538bca29683cdcb..f23900b02c4ded1627c2c3932c9169de8146b0ac 100644
+--- a/src/extra.txt
++++ b/src/extra.txt
+@@ -1 +1 @@
+-pub fn ok() -> i32 { 1 }
++pub fn ok() -> i32 { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked() } }

@@ -1,0 +1,7 @@
+diff --git a/crates/app/src/lib.rs b/crates/app/src/lib.rs
+index d38a472b786ced4a055db0870f199f629336ebe2..3c735e4d33510efded097ec3151082618bbb88c5 100644
+--- a/crates/app/src/lib.rs
++++ b/crates/app/src/lib.rs
+@@ -1 +1 @@
+-pub fn check(a: i32) -> i32 { a }
++pub fn check(a: i32) -> i32 { assert_eq!(a, a); a }

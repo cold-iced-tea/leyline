@@ -1,0 +1,26 @@
+id = "summonr-r6-h9-macro-use-proc-test"
+checker = "summonr"
+round = 11
+finding = "R33"
+source_report = "stage3-summonr-pr169-r6.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Bob H9 / R33: #[macro_use] extern crate wsmac brings workspace proc-macro attribute #[test] into scope, so #[test] is not built-in."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+reasons = ["test_path_hit"]
+allow_flag_with_reason = true
+
+[expect.rootless]
+verdicts = ["unknown", "flag"]
+reasons = ["context_missing"]
+allow_flag_with_reason = true
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

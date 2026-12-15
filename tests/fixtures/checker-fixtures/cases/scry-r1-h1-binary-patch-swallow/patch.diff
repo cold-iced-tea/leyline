@@ -1,0 +1,15 @@
+diff --git a/logo.png b/logo.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0463d47f174d7552cc8f1f10d3f1fdc31908ed7
+GIT binary patch
+literal 7
+OcmeAS@N;KiWC8#POaXEL
+
+literal 0
+HcmV?d00001
+
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,2 @@
+ fn a() {}
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

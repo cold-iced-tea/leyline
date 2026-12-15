@@ -1,0 +1,24 @@
+id = "scry-r4-f3-comment-decoy-path"
+checker = "scry"
+round = 4
+finding = "F3"
+source_report = "stage3-scry-pr7-r4-B.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Comment /* path \"ok.rs\" */ before #[path = \"notes.txt\"] tricks literal_after into crediting decoy ok.rs."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

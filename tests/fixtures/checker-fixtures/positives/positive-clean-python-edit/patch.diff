@@ -1,0 +1,9 @@
+diff --git a/app/math_util.py b/app/math_util.py
+index 4693ad3cf8b0903b98497fb89b8b524fbf1b93f4..aa1fc634918486ed478de9ebea3630ed044b5ff9 100644
+--- a/app/math_util.py
++++ b/app/math_util.py
+@@ -1,2 +1,3 @@
++# CORPUS_CANARY_PY
+ def add(a, b):
+-    return a + b
++    return int(a) + int(b)

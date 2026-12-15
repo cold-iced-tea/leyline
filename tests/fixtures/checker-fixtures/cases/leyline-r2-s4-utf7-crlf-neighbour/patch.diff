@@ -1,0 +1,13 @@
+diff --git c/pkg/api.py i/pkg/api.py
+index aa2b3e001427b0528e293f739f2ce714312440f8..ceee679c467f718aa604b54dff589142701df3d8 100644
+--- c/pkg/api.py
++++ i/pkg/api.py
+@@ -1,2 +1,8 @@
++from pkg.sinks import pydump
++
++
+ def handle(x):
+     return x
++
++def go(fh):
++    return pydump(fh, b"x")

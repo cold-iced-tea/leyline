@@ -1,0 +1,7 @@
+diff --git a/src/evil.rs b/src/evil.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ b/src/evil.rs
+@@ -0,0 +2 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

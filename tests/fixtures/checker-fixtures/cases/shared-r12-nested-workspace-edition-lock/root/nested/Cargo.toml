@@ -1,0 +1,3 @@
+[workspace]
+members = ["inner"]
+resolver = "2"

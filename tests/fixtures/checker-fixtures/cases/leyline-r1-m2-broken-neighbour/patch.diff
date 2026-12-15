@@ -1,0 +1,12 @@
+diff --git a/pkg/api.py b/pkg/api.py
+index e18a83ce0a99a1bd1c7008f0a88144ced0be79d6..5a978e79a9fd27619fd56984c42ae01a795fea09 100644
+--- a/pkg/api.py
++++ b/pkg/api.py
+@@ -1,2 +1,7 @@
++from pkg.sinks import pydump
++
++def go(fh, d):
++    return pydump(fh, d)
++
+ def status():
+     return 200

@@ -1,0 +1,23 @@
+id = "scry-r3-h3-py-import-nested-tests"
+checker = "scry"
+round = 3
+finding = "R3-H3"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Nested app/tests/test_x.py is exempt by name while imported from production app/run.py."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

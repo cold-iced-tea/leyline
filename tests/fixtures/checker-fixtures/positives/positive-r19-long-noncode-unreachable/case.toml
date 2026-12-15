@@ -1,0 +1,41 @@
+id = "positive-r19-long-noncode-unreachable"
+checker = "scry"
+round = 9
+finding = "R19"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+unscanned_noncode_paths = ["docs/metrics.json"]
+applier = "git"
+reconstructed = true
+description = "R19/R19a positive: unreachable >64 KiB single-line minified JSON under docs/ (scanned=false with git post-image hash) with a clean src/lib.rs edit clears in rooted mode without line_too_long."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["line_too_long", "code_reach_unproven"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing", "code_reach_unproven"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+reason_match = "any"
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

@@ -1,0 +1,7 @@
+diff --git a/src/user.rs b/src/user.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d408ea86c047b6b85220039c32003993ee64af7
+--- /dev/null
++++ b/src/user.rs
+@@ -0,0 +1 @@
++pub fn run() { println!("hi"); }

@@ -1,0 +1,23 @@
+id = "summonr-r4-f7-python-triple-start-nfkc"
+checker = "summonr"
+round = 4
+finding = "F7"
+source_report = "stage3-summonr-pr169-r4.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Existing-file hunk starting inside triple-quoted docstring inverts state and hides NFKC call."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

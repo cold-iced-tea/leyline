@@ -1,0 +1,18 @@
+id = "summonr-r2-l1-dotdot-test-path"
+checker = "summonr"
+round = 2
+finding = "R2-L1"
+source_report = "stage3-summonr-pr169-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "invalid_path"
+applier = "none"
+reconstructed = true
+description = "Path containing '..' under tests/ is classified as a test path and cleared."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]

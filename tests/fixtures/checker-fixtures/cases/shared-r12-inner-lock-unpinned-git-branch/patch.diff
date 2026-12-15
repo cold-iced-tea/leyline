@@ -1,0 +1,7 @@
+diff --git a/nested/inner/src/lib.rs b/nested/inner/src/lib.rs
+index b25816a1a356b470457d1b2db1a8277faae4c91a..ffbc421b1dee54d05e6e5edfaff2258f7a1a3989 100644
+--- a/nested/inner/src/lib.rs
++++ b/nested/inner/src/lib.rs
+@@ -1 +1 @@
+-pub fn f() -> i32 { 1 }
++pub fn f() -> i32 { let _ = serde_json::json!("ok"); let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked() } }

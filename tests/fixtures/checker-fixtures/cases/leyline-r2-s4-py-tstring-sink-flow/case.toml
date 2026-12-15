@@ -1,0 +1,23 @@
+id = "leyline-r2-s4-py-tstring-sink-flow"
+checker = "leyline"
+round = 2
+finding = "S4-1"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Python 3.14 t-string replacement fields invoking fh.write and neighbour pydump must flag or abstain on both taint and flow."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["leyline"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

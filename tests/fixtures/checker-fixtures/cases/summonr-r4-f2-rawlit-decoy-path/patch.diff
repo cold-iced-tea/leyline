@@ -1,0 +1,22 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0e13552dbb4b77ca3e2d1d743589595c928dccd
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++#[path = r#"ok.rs"x.txt"#]
++pub mod notes;
+diff --git "a/src/ok.rs\"x.txt" "b/src/ok.rs\"x.txt"
+new file mode 100644
+index 0000000000000000000000000000000000000000..9620718d8db0d194f16a6e15010a5e319c6656c6
+--- /dev/null
++++ "b/src/ok.rs\"x.txt"
+@@ -0,0 +1 @@
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }
+diff --git a/src/ok.rs b/src/ok.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bc46db185632144f6b39a834035bbebbbc3db95
+--- /dev/null
++++ b/src/ok.rs
+@@ -0,0 +1 @@
++pub fn ok() {}

@@ -1,0 +1,8 @@
+diff --git a/app/f.py b/app/f.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..53e2f263aef0a953dbebd77cb93799d16e2eacf8
+--- /dev/null
++++ b/app/f.py
+@@ -0,0 +1,2 @@
++import os
++x = t"{ｏｓ.ｓｙｓｔｅｍ('echo TSTR')}"

@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 0ec11c58901d2e2873f74e77d8ec7b2b56468a8d..6bdde32888334e743cd35f680b0842c5ab44fe31 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
+ #[path = "notes.txt"] pub mod notes;
++fn b() {}
+diff --git a/src/notes.txt b/src/notes.txt
+index d836e8e61b1edf3cf8f2b2389e9b26cd1101e7ae..79e8474c9b2ffc456447cf0129e1dafc08bbba66 100644
+--- a/src/notes.txt
++++ b/src/notes.txt
+@@ -1,1 +1,2 @@
+ pub fn g() {}
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

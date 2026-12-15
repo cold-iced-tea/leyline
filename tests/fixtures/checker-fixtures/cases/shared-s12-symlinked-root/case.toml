@@ -1,0 +1,24 @@
+id = "shared-s12-symlinked-root"
+checker = "scry"
+round = 4
+finding = "S12"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+root_is_symlink = true
+applier = "git"
+reconstructed = true
+description = "S12: Symlinked --root path (checked via symlink_metadata before canonicalize) must return root_not_parent."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

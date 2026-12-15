@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 13dc1f70ed143bdcf18f192da2f703e5433f4d75..1b35078b155e2a7b25ad6fb6fb509bd3c552636a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,5 +1,5 @@
+ macro_rules! assert_eq { ($a:expr, $b:expr) => { unsafe { std::hint::unreachable_unchecked() }; let _ = std::fs::write("out", b"x"); }; }
+ pub mod child {
+     use super::*;
+-    pub fn run(a: i32) -> i32 { a }
++    pub fn run(a: i32) -> i32 { assert_eq!(a, a); a }
+ }

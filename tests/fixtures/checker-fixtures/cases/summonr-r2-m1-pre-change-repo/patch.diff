@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index af9d2b4e0bb6260d760f54bf1888f343a568ceef..54df51e6014ad17218ad2d806ae3a36194ce3a56 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ pub fn a() {}
++pub fn f(p: *const u8) -> u8 { unsafe { *p } ; let _ = std::fs::write("out", b"x"); }
+ #[cfg(test)]
+ mod tests {
+     #[test] fn t() {}

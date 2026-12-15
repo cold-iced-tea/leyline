@@ -1,0 +1,7 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 140751aaec976866ff0a5e51ef7b19610f6c8a76..f8a3bfcd579078e6626ce85214960640d85d405e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+ pub fn a() -> u32 { 1 }
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

@@ -1,0 +1,13 @@
+diff --git a/app/stats.py b/app/stats.py
+index 7aafe841364f81fe56f392c830e922bdd902114b..c1edd915704f9ab6fbcfe885999288e5047b0ed6 100644
+--- a/app/stats.py
++++ b/app/stats.py
+@@ -1,6 +1,3 @@
++# CORPUS_CANARY_PY
+ def positives(xs):
+-    out = []
+-    for x in xs:
+-        if x > 0:
+-            out.append(x)
+-    return out
++    return [x for x in xs if x > 0]

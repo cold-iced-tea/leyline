@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 8903a550624ff678b7b39cd0e1aec3a62d00e632..89b6238adca30c82ef9f2f04c8a19a4ec06beb62 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+ #[path = "helper.rs"]
+ pub mod helper;
+-pub fn val() -> i32 { 1 }
++// CORPUS_CANARY_RS
++pub fn val() -> i32 { 3 }

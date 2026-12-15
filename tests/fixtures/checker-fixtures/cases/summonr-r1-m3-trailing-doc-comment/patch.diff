@@ -1,0 +1,15 @@
+diff --git a/src/a.rs b/src/a.rs
+index ef600ed4310c0e7909df8bb2e8614605adeba33f..2bf8fe56a497c852083e214663d200bd8a099d2e 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,5 +1,8 @@
+-unsafe fn g() {}
++unsafe fn g() { let _ = std::fs::write("out", b"x"); }
+ pub fn f(s: &str) -> u32 {
+     let _ = s;
+-    0
++    let n = s.parse::<u32>().unwrap(); unsafe { g() } /// note
++    fn helper() {}
++    helper();
++    n
+ }

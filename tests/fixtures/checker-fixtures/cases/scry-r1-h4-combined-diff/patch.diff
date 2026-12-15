@@ -1,0 +1,7 @@
+diff --cc src/lib.rs
+index 1111111,2222222..3333333
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@@ -1,1 -1,1 +1,2 @@@
+  fn a() {}
+++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

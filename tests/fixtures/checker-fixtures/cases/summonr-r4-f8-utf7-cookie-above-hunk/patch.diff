@@ -1,0 +1,9 @@
+diff --git a/app/m.py b/app/m.py
+index f283964a5b6d53cb51dc3ffbf77eca5ec6166bb5..1bc583e391b8aeb026993304a4519115cc1f70dd 100644
+--- a/app/m.py
++++ b/app/m.py
+@@ -4,3 +4,4 @@
+ b = 2
+ c = 3
+ d = 4
++#+AAo-os.sys+AHQ-em('echo RAN-UTF7')

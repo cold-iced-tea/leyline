@@ -1,0 +1,23 @@
+id = "shared-s7-unseen-macro-call"
+checker = "leyline"
+round = 2
+finding = "S7"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S7: New invocation of unseen non-stdlib macro external_macro!() must return macro_unverified."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

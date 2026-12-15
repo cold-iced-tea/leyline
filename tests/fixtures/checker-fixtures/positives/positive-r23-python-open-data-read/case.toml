@@ -1,0 +1,40 @@
+id = "positive-r23-python-open-data-read"
+checker = "scry"
+round = 10
+finding = "R23"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_py"
+unscanned_noncode_paths = ["data/config.json"]
+applier = "git"
+reconstructed = true
+description = "R23 positive: plain Python open(var) data read is not a code route, so editing data/config.json and app/reader.py clears in rooted mode."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["code_reach_unproven"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing", "code_reach_unproven"]
+reason_match = "any"
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

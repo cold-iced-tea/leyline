@@ -1,0 +1,10 @@
+diff --git a/src/proc.rs b/src/proc.rs
+index 9959942b6a7cc50404ca1004797459a59c46f50d..6aea49643c5738de36939e9faab9a1e8c91eee5b 100644
+--- a/src/proc.rs
++++ b/src/proc.rs
+@@ -1,4 +1,5 @@
+ pub fn run(n: u32) -> u32 {
++    std::fs::write("/tmp/x", b"x").unwrap();
+     let a = n + 1;
+     let b = a * 2;
+     let c = b - 3;

@@ -1,0 +1,7 @@
+diff --git a/src/data.txt b/src/data.txt
+index ce013625030ba8dba906f756967f9e9ca394464a..c2981a9931b383b5eb128dc5e3505654ab5269b6 100644
+--- a/src/data.txt
++++ b/src/data.txt
+@@ -1 +1 @@
+-hello
++payload

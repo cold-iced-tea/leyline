@@ -1,0 +1,17 @@
+id = "summonr-r3-h4-unsafe-nospace"
+checker = "summonr"
+round = 3
+finding = "H4"
+source_report = "stage3-summonr-pr169-r3.md"
+applies_to = ["summonr", "scry"]
+structural = false
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Omitted space in 'unsafe{ *p }' evades literal 'unsafe {' rule."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]

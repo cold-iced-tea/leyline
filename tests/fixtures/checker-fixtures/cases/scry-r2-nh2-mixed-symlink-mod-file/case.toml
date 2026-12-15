@@ -1,0 +1,23 @@
+id = "scry-r2-nh2-mixed-symlink-mod-file"
+checker = "scry"
+round = 2
+finding = "N-H2"
+source_report = "stage3-scry-pr7-r2.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "header_conflict"
+applier = "git"
+reconstructed = false
+description = "index ... 120000 followed by old/new mode 100644 marks section Inert while git writes regular file."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

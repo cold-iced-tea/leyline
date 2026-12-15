@@ -1,0 +1,16 @@
+diff --git a/vendor/sub b/vendor/sub
+index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 160000
+--- a/vendor/sub
++++ b/vendor/sub
+@@ -1 +1 @@
+-Subproject commit 1111111111111111111111111111111111111111
++Subproject commit 2222222222222222222222222222222222222222
+diff --git a/src/lib.rs b/src/lib.rs
+index b9f47ad9afb86a9750cbac52dc5900d7eed0b369..e6b95dde6c57b97659e75731b092aa150d7bcb7a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn version() -> u32 {
+-    1
++    2
+ }

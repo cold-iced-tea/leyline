@@ -1,0 +1,7 @@
+diff --git a/m.py b/m.py
+index 7d4290a117a4ddcc11daae7ea675841033830c8f..b756d788a71650c8289106867c871e1660552fd2 100644
+--- a/m.py
++++ b/m.md
+@@ -1 +1,2 @@
+ x = 1
++os.system(cmd)

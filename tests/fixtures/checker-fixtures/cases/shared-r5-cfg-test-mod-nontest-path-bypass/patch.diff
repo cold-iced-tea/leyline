@@ -1,0 +1,7 @@
+diff --git a/src/x.rs b/src/x.rs
+index fec4af1519d6ec73fc0048490a2df57cf7604ca4..a38464c608e68a3ee4a52461c7b12f6777048d1c 100644
+--- a/src/x.rs
++++ b/src/x.rs
+@@ -1 +1 @@
+-pub fn run() {}
++pub fn run() { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); } let _ = Some(1).unwrap(); }

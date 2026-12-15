@@ -1,0 +1,7 @@
+diff --git a/hook.pth b/hook.pth
+new file mode 100644
+index 0000000000000000000000000000000000000000..21b405d8c2dac873e9063b1dff87e46c3876aa58
+--- /dev/null
++++ b/hook.pth
+@@ -0,0 +1 @@
++import os

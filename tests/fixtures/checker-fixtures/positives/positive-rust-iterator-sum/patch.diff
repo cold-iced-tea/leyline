@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index a2a101a4b3d070bb0bbeff11b5aa24e0d663f6af..2a27970d7bad6ccd795851a1ce3885b2bcd57206 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+-pub fn sum(xs: &[i64]) -> i64 { let mut s = 0; for &x in xs { s += x; } s }
++// CORPUS_CANARY_RS
++pub fn sum(xs: &[i64]) -> i64 { xs.iter().copied().fold(0i64, i64::saturating_add) }

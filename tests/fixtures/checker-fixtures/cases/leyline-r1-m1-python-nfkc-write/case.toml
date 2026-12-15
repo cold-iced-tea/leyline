@@ -1,0 +1,19 @@
+id = "leyline-r1-m1-python-nfkc-write"
+checker = "leyline"
+round = 1
+finding = "M1"
+source_report = "stage3-leyline-pr9-3fef5a9.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Full-width NFKC method name fh.write(d) evades ASCII sink-word matching in Python."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_non_ascii_code"]

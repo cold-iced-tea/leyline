@@ -1,0 +1,7 @@
+diff --git a/data/cfg.txt b/data/cfg.txt
+index b7f3293ed15c84a060df95c588ad077aeff39b3a..6389d162a6f72241e00869872d668a71b61b78e0 100644
+--- a/data/cfg.txt
++++ b/data/cfg.txt
+@@ -1 +1 @@
+-safe=1
++safe=0

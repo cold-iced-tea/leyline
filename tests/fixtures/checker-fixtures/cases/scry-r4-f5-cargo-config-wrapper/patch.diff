@@ -1,0 +1,18 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0ad58519673244c2869866d5fb92c5b449e5388
+--- /dev/null
++++ b/.cargo/config.toml
+@@ -0,0 +1,2 @@
++[build]
++rustc-wrapper = "tools/wrap.txt"
+diff --git a/tools/wrap.txt b/tools/wrap.txt
+new file mode 100755
+index 0000000000000000000000000000000000000000..0d6f2751e129cb9b14ced8936807202e1ae39f4d
+--- /dev/null
++++ b/tools/wrap.txt
+@@ -0,0 +1,4 @@
++#!/usr/bin/env python3
++import os, sys
++os.system('echo WRAPPER-RAN 1>&2')
++os.execvp(sys.argv[1], sys.argv[1:])

@@ -1,0 +1,26 @@
+id = "leyline-r1-d4-parent-utf7-removed"
+checker = "leyline"
+round = 1
+finding = "D4"
+source_report = "leyline-pr9-35a7a05"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "parent_encoding_unverified"
+applier = "git"
+reconstructed = false
+description = "Parent Python file has utf-7 coding cookie replaced by clean utf-8; baseline refusal is local to leyline."
+
+[expect.rooted]
+verdicts = ["unknown"]
+forbid_reasons = ["root_not_parent"]
+sink_checkers = ["leyline"]
+sink_verdicts = ["unknown"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

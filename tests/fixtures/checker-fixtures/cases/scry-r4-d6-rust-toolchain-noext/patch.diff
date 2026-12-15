@@ -1,0 +1,7 @@
+diff --git a/rust-toolchain b/rust-toolchain
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bf5ad0447d3370461c6f32a0a5bc8a3177376aa
+--- /dev/null
++++ b/rust-toolchain
+@@ -0,0 +1 @@
++stable

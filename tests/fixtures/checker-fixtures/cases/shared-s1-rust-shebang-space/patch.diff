@@ -1,0 +1,10 @@
+diff --git a/src/shebang_space.rs b/src/shebang_space.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2e327284aa4ec66c8acb928ab940e6f02b42071
+--- /dev/null
++++ b/src/shebang_space.rs
+@@ -0,0 +1,4 @@
++#! [x]
++pub fn f() {
++    unsafe { std::hint::unreachable_unchecked(); }
++}

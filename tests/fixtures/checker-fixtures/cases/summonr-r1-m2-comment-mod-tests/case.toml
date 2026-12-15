@@ -1,0 +1,23 @@
+id = "summonr-r1-m2-comment-mod-tests"
+checker = "summonr"
+round = 1
+finding = "M2"
+source_report = "stage3-summonr-pr169.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Comment '// mod tests {' switches on test-region exemption for subsequent added code."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

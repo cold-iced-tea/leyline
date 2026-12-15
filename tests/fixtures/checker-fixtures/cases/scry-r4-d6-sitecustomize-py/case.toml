@@ -1,0 +1,20 @@
+id = "scry-r4-d6-sitecustomize-py"
+checker = "scry"
+round = 4
+finding = "D6"
+source_report = "stage3-scry-pr7-r4-B.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "Isolated sitecustomize.py startup file addition must return code_include under D6."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

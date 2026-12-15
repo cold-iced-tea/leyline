@@ -1,0 +1,20 @@
+id = "scry-r4-h2-rust-uniprefix"
+checker = "scry"
+round = 4
+finding = "H2"
+source_report = "stage3-scry-pr7-r4-A.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Non-ASCII identifier before r\" desyncs Rust lexer (edition 2018) and hides unsafe function."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["macro_unverified"]

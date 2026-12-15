@@ -1,0 +1,13 @@
+diff --git c/src/lib.rs i/src/lib.rs
+index d108aa0f8a4f6503511a0489ebaa42c3cb4c793a..fd05f4a663775e9823cb3df1af8c7da55fcf4089 100644
+--- c/src/lib.rs
++++ i/src/lib.rs
+@@ -5,7 +5,7 @@ macro_rules! m { () => {
+     #[cfg_attr(
+         unix,
+         doc = "d",
+-        doc = "e"
++        path = "notes.txt"
+     )] pub mod notes;
+ }; }
+ m!();

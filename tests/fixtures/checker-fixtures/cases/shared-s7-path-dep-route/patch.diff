@@ -1,0 +1,9 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9cdbad4de570fb9bbbfc764323f3e61b4ec37e16..8dd954ee18501eb6dda4f92081c032db90c58df3 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn ok() -> &'static str {
+-    "ok"
++    dep_macros::pull!()
+ }

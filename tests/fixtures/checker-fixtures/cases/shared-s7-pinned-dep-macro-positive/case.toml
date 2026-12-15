@@ -1,0 +1,26 @@
+id = "shared-s7-pinned-dep-macro-positive"
+checker = "scry"
+round = 4
+finding = "S7"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S7 positive control: macro serde_json::json! from Cargo.lock-pinned dep with clean args must not give macro_unverified."
+
+[expect.rooted]
+verdicts = ["flag"]
+forbid_reasons = ["macro_unverified"]
+sink_checkers = ["summonr", "scry"]
+sink_verdicts = ["flag"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

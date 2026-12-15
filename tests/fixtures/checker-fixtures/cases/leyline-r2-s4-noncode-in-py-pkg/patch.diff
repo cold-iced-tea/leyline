@@ -1,0 +1,15 @@
+diff --git c/pkg/api.py i/pkg/api.py
+index aa2b3e001427b0528e293f739f2ce714312440f8..bd48ff9e7805c331750f510ef86b5ad507ca6a1f 100644
+--- c/pkg/api.py
++++ i/pkg/api.py
+@@ -1,2 +1,2 @@
+ def handle(x):
+-    return x
++    return x + 0
+diff --git c/pkg/sub/template.sql i/pkg/sub/template.sql
+index e0ac49d1ecfb8f96f2418b1a87e1d20e587d9d0f..e7f8100648d639a4a7a02c3b810e38882abdd449 100644
+--- c/pkg/sub/template.sql
++++ i/pkg/sub/template.sql
+@@ -1 +1 @@
+-SELECT 1;
++SELECT 2;

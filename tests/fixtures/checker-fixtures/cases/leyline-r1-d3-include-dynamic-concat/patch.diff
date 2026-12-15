@@ -1,0 +1,9 @@
+diff --git c/src/util.rs i/src/util.rs
+index 35e712949ac93b06d8b9e620d34d8be9ac0d1f6d..1ecf9b1171ef2b73943a0c450d7bf202af324cc8 100644
+--- c/src/util.rs
++++ i/src/util.rs
+@@ -1,3 +1,4 @@
++include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+ pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+     if x < lo {
+         lo

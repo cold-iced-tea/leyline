@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index cc9e5911ab0e242c8347a2190538bca29683cdcb..a3176f98e3928db8cca5d58d796912c222c7432d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,3 @@
+ pub fn ok() -> i32 { 1 }
++#[cfg(any(test, feature = "x"))]
++pub fn sneaky() { let _ = std::fs::write("out", b"x"); unsafe { std::hint::unreachable_unchecked(); } let _ = Some(1).unwrap(); }

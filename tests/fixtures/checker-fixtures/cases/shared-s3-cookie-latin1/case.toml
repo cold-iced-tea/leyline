@@ -1,0 +1,19 @@
+id = "shared-s3-cookie-latin1"
+checker = "scry"
+round = 4
+finding = "S3"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S3: Python latin-1 coding cookie is rejected and must return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

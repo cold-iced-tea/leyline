@@ -1,0 +1,8 @@
+diff --git a/src/qualified.rs b/src/qualified.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c82b6c14f0a94adc685d5ed542461233379878ae
+--- /dev/null
++++ b/src/qualified.rs
+@@ -0,0 +1,2 @@
++// CORPUS_CANARY_RS
++pub fn check(x: i32) -> i32 { ::std::assert_eq!(x, x); x }

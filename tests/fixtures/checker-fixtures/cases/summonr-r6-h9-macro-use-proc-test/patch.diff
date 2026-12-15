@@ -1,0 +1,9 @@
+diff --git c/app/src/changed.rs i/app/src/changed.rs
+index d836e8e61b1edf3cf8f2b2389e9b26cd1101e7ae..1f4df57a245fa2fb1de9d2f0b1d410c3a5ea3677 100644
+--- c/app/src/changed.rs
++++ i/app/src/changed.rs
+@@ -1 +1,4 @@
+ pub fn g() {}
++#[test]
++#[no_mangle]
++pub extern "C" fn ran_pm(x: Option<u8>, p: *const u8) -> u8 { let _ = std::fs::write("out", b"x"); unsafe { *p } + x.unwrap() }

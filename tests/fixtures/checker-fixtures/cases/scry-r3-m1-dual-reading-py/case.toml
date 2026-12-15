@@ -1,0 +1,23 @@
+id = "scry-r3-m1-dual-reading-py"
+checker = "scry"
+round = 3
+finding = "R3-M1"
+source_report = "stage3-scry-pr7-r3.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "Trailing '# SafeLoader' comment plus docstring-started hunk defeats both raw and lexed readings."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+sink_checkers = ["scry"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

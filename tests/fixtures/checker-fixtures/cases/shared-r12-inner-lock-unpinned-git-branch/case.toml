@@ -1,0 +1,24 @@
+id = "shared-r12-inner-lock-unpinned-git-branch"
+checker = "scry"
+round = 9
+finding = "R12"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "R12: governing inner Cargo.lock has unpinned git branch source (ignoring outer pinned lock) -> macro_unverified."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+reasons = ["macro_unverified"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

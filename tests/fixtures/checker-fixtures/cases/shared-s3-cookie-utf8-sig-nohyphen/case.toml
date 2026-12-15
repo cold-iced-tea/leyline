@@ -1,0 +1,19 @@
+id = "shared-s3-cookie-utf8-sig-nohyphen"
+checker = "scry"
+round = 4
+finding = "S3"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S3: Python utf8-sig (no hyphen after utf) fails CPython normalisation and must return python_source_encoding."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["python_source_encoding"]

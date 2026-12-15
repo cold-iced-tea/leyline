@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3abd732a6b0d248942df3ea329f3ee424483884
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,5 @@
++#[cfg(test)] // test-only import
++use std::fmt;
++pub fn f(p: *const u8) -> u8 {
++    unsafe { *p } let _ = std::fs::write("out", b"x");
++}

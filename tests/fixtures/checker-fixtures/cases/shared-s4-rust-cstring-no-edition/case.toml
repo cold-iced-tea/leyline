@@ -1,0 +1,21 @@
+id = "shared-s4-rust-cstring-no-edition"
+checker = "leyline"
+round = 2
+finding = "S4"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S4: Rust c\"/cr# literal without Cargo.toml edition >= 2021 must return unknown."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error", "encoding_unverified"]
+reason_match = "any"
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["parse_error", "encoding_unverified"]
+reason_match = "any"

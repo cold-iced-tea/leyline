@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..88662f6a389b4a4ad14237fb1b87af8906f939bf
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,2 @@
++#!/usr/bin/env rustc
++pub fn f(p: *const u8) -> u8 { unsafe { *p } }

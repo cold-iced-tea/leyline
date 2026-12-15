@@ -1,0 +1,4 @@
+diff --git a/docs/snippet.md b/src/evil.rs
+similarity index 100%
+copy from docs/snippet.md
+copy to src/evil.rs

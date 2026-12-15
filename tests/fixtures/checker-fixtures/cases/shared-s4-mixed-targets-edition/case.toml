@@ -1,0 +1,24 @@
+id = "shared-s4-mixed-targets-edition"
+checker = "leyline"
+round = 4
+finding = "S4"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S4: file compiled by both [lib] (edition 2021) and [[bin]] (edition 2018) uses oldest edition 2018 so c-string gives unknown parse_error."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["parse_error"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

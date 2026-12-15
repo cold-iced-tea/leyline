@@ -1,0 +1,6 @@
+diff --git a/src/lib.rs b/src/lib.rs
+old mode 100644
+new mode 100755
+
+1a2	
+> pub fn f(p: *const u8) -> u8 { unsafe { *p } }

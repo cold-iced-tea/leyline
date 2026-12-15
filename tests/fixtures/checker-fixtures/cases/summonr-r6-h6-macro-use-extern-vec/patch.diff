@@ -1,0 +1,7 @@
+diff --git c/data/x.txt i/data/x.txt
+index 850f1d1537ea23332a886c0d4a52addc33f2b3a0..c6e96a7af5ae94da750bfc4bd63322aafb11ce64 100644
+--- c/data/x.txt
++++ i/data/x.txt
+@@ -1 +1 @@
+-pub fn benign() {}
++pub fn ran_h(p: *const u8) -> u8 { let _ = std::fs::write("out", b"x"); unsafe { *p } }

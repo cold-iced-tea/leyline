@@ -1,0 +1,24 @@
+id = "leyline-r1-d3-include-dynamic-concat"
+checker = "leyline"
+round = 1
+finding = "D3"
+source_report = "leyline-pr9-35a7a05"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = false
+description = "Dynamic include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\")) cannot be resolved statically."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

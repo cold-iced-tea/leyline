@@ -1,0 +1,19 @@
+id = "leyline-r2-d7-unproven-hunk-cookie"
+checker = "leyline"
+round = 2
+finding = "D7"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = false
+description = "S11: unindexed existing Python edit (no index line) must return root_not_parent in rooted mode."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]

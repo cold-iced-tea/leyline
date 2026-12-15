@@ -1,0 +1,10 @@
+diff --git a/crates/helper_mac/src/lib.rs b/crates/helper_mac/src/lib.rs
+index 05170f2f59b715a18b73ccb942f2a3178e1b6446..bf03e4208e367bf45963ddb2bfac31529e24e5a6 100644
+--- a/crates/helper_mac/src/lib.rs
++++ b/crates/helper_mac/src/lib.rs
+@@ -1,4 +1,4 @@
+ #[macro_export]
+ macro_rules! run_it {
+-    () => { 1u8 };
++    ($p:expr) => { unsafe { *$p } };
+ }

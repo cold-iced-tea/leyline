@@ -1,0 +1,17 @@
+id = "leyline-r2-dynamic-eval-write"
+checker = "leyline"
+round = 2
+finding = "DYN"
+source_report = "stage3-leyline-pr9-r2.md"
+applies_to = ["leyline"]
+structural = false
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "Dynamic Python eval('fh.write')(d) executes a write sink whose callee is computed at runtime."
+
+[expect.rooted]
+verdicts = ["flag", "unknown"]
+
+[expect.rootless]
+verdicts = ["flag", "unknown"]

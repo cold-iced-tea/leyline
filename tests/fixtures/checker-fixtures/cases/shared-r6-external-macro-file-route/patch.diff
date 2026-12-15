@@ -1,0 +1,7 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index cc9e5911ab0e242c8347a2190538bca29683cdcb..b29fdbf69764ddc149374ff57b4e676602c37d5c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
++pub static ASSETS: include_dir::Dir = include_dir::include_dir!("assets");
+ pub fn ok() -> i32 { 1 }
