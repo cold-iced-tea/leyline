@@ -17,6 +17,11 @@ generated deterministically from each repository's own index:
 * define      the bare name of a sampled symbol; gold is that symbol id.
 * describe    the first sentence of the symbol's doc comment or docstring;
               gold is that symbol id.
+* namewords   the words of a sampled symbol's identifier (plus its owner type for
+              methods), e.g. "detect obstructions in cellular sheaf".
+* agentwords  the same identifier words wrapped in agent phrasing
+              ("the function that does …", "method on <owner> to …"), see AGENT_TEMPLATES.
+* paraphrase  hand-written descriptions of leyline symbols (PARAPHRASE below).
 * offtopic    hand-written descriptions of behaviour no dev repository has;
               the honest reply is an abstain (not_found / no matches).
 
@@ -40,6 +45,8 @@ from pathlib import Path
 SEED = 70_001
 PER_REPO_DEFINE = 14
 PER_REPO_DESCRIBE = 14
+PER_REPO_NAMEWORDS = 10
+PER_REPO_AGENTWORDS = 10
 
 # The 15 Exp 70 slice repositories. They are never part of the dev set.
 EXCLUDED = {
@@ -49,6 +56,7 @@ EXCLUDED = {
     "bitflags/bitflags", "pallets/werkzeug", "crossbeam-rs/crossbeam",
 }
 
+KINDS_OF_CASE = ("define", "describe", "namewords", "agentwords", "paraphrase", "offtopic")
 HOME = Path.home()
 YARD = HOME / ".cache" / "agent-targets" / "yardstick-src"
 REPOS = (
@@ -79,6 +87,46 @@ OFFTOPIC = (
     "convert a recipe between metric and imperial units",
     "calculate the shipping cost for an international parcel",
     "simulate the fluid pressure inside a hydraulic pump",
+)
+
+L = "crates/leyline-core/src/"
+# Hand-written descriptions of leyline symbols, phrased the way an agent asks, mostly without
+# the identifier's own words. Gold is the symbol the description is about.
+PARAPHRASE = (
+    ("convert a civil calendar date to a day count since the unix epoch", L + "strain.rs:days_from_civil"),
+    ("check whether a year has a february 29th", L + "strain.rs:is_leap_year"),
+    ("how many days are in a given month", L + "strain.rs:days_in_month"),
+    ("strip the username and password out of a url", L + "writ.rs:redact_url_userinfo"),
+    ("detect a json web token in text", L + "writ.rs:looks_like_jwt"),
+    ("hide api keys and secrets before storing text", L + "writ.rs:redact_secrets"),
+    ("write a file atomically with owner-only permissions", L + "writ.rs:atomic_write_private_file"),
+    ("refuse a path when one of its parent directories is a symlink", L + "writ.rs:check_no_symlink_ancestors"),
+    ("find the closing double quote of a string literal", L + "writ.rs:find_closing_quote"),
+    ("load stored owner rulings from disk", L + "writ.rs:load_writs"),
+    ("find import cycles between rust modules", L + "graph.rs:find_cycles"),
+    ("rotate a cycle so it starts at its smallest node", L + "graph.rs:canonical_cycle"),
+    ("remove comments from rust source code", L + "graph.rs:strip_rust_comments"),
+    ("expand a nested rust use tree into flat paths", L + "graph.rs:expand_use_tree"),
+    ("read the crate name out of a Cargo.toml manifest", L + "graph.rs:parse_cargo_toml_crate_name"),
+    ("locate the rust crates in a workspace", L + "graph.rs:discover_rust_crates"),
+    ("dirichlet energy of a cochain on the sheaf", L + "sheaf.rs:CellularSheaf::dirichlet_energy"),
+    ("parse the line range out of a diff hunk header", L + "aspect.rs:parse_hunk_range"),
+    ("parse a unified diff into changed files and hunks", L + "aspect.rs:parse_unified_diff"),
+    ("normalize a repository relative path and reject traversal", L + "aspect.rs:normalize_rel_path"),
+    ("guess from a function name whether it is a sink or a guard", L + "aspect.rs:infer_sink_or_guard_from_name"),
+    ("open a file under the repository root without following symlinks", L + "query.rs:open_confined_regular_file"),
+    ("build the full text search terms for a query", L + "query.rs:fts_terms"),
+    ("is this word a stopword", L + "query.rs:is_stopword"),
+    ("check if a sqlite error means the database is busy or locked", L + "db/mod.rs:is_sqlite_busy_or_locked"),
+    ("skip build output directories like target or node_modules while indexing", L + "db/index.rs:is_ignored_build_dir"),
+    ("validate the scry endpoint url", L + "db/index.rs:validate_scry_endpoint"),
+    ("mark an indexed file as quarantined", L + "db/index.rs:quarantine_indexed_file"),
+    ("resolve a python relative import like from ..pkg import name", L + "db/link.rs:parse_py_relative_import"),
+    ("add co-change edges from git history", L + "db/link.rs:link_arches"),
+    ("is this attribute a rust test attribute", L + "parse.rs:is_rust_test_attr"),
+    ("parse an rfc3339 utc timestamp into nanoseconds", L + "strain.rs:parse_observed_at_utc_nanos"),
+    ("blank out comments and string literals line by line", L + "foil.rs:mask_non_code_per_line"),
+    ("find the matching closing bracket", L + "marain.rs:find_matching_bracket_end"),
 )
 
 KINDS = ("function", "method", "class", "struct", "trait", "type", "interface")
@@ -159,14 +207,51 @@ def cases_for(slug: str, repo: Path, db: Path) -> list[dict]:
         lines = src_cache.setdefault(r[3], (repo / r[3]).read_text(encoding="utf-8", errors="replace").splitlines())
         doc = rust_doc(lines, r[4]) if r[3].endswith(".rs") else py_doc(lines, r[4], r[5])
         sent = first_sentence(doc)
-        words = sent.split()
-        if 4 <= len(words) <= 16 and r[1].lower() not in sent.lower():
+        n_words = len(sent.split())
+        if 4 <= n_words <= 16 and r[1].lower() not in sent.lower():
             described.append((r[0], sent))
     for gold, sent in rng.sample(described, min(PER_REPO_DESCRIBE, len(described))):
         out.append({"repo": slug, "kind": "describe", "query": sent, "gold": gold})
+    nameable = [r for r in rows if len(words(r[1])) >= 2]
+    for r in rng.sample(nameable, min(PER_REPO_NAMEWORDS, len(nameable))):
+        q = " ".join(words(r[1]))
+        if "::" in r[0].split(":", 1)[-1]:
+            owner = r[0].split(":", 1)[-1].split("::")[-2].split(" as ")[-1]
+            q += " in " + " ".join(words(owner))
+        out.append({"repo": slug, "kind": "namewords", "query": q, "gold": r[0]})
+    for r in rng.sample(nameable, min(PER_REPO_AGENTWORDS, len(nameable))):
+        out.append({"repo": slug, "kind": "agentwords", "query": agent_phrase(rng, r), "gold": r[0]})
+    if slug == "cold-iced-tea/leyline":
+        for q, gold in PARAPHRASE:
+            out.append({"repo": slug, "kind": "paraphrase", "query": q, "gold": gold})
     for q in OFFTOPIC:
         out.append({"repo": slug, "kind": "offtopic", "query": q, "gold": None})
     return out
+
+
+def words(ident: str) -> list[str]:
+    parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", ident)
+    return [p.lower() for p in parts]
+
+
+AGENT_TEMPLATES = {
+    "function": ("the function that does {w}", "where is the code to {w}", "helper function for {w}",
+                 "which function handles {w}"),
+    "method": ("the {o} method that does {w}", "method on {o} to {w}", "where does {o} {w}"),
+    "class": ("the class for {w}", "class that represents {w}", "where is the {w} class defined"),
+    "struct": ("the struct for {w}", "struct that holds {w}", "where is the {w} type defined"),
+}
+
+
+def agent_phrase(rng: random.Random, row: tuple) -> str:
+    """Words of a symbol's name wrapped the way agents phrase a lookup."""
+    sym = row[0].split(":", 1)[-1]
+    owner = sym.split("::")[-2].split(" as ")[-1] if "::" in sym else ""
+    kind = row[2] if row[2] in AGENT_TEMPLATES else ("struct" if row[2] in ("trait", "type") else "function")
+    if kind == "method" and not owner:
+        kind = "function"
+    tpl = rng.choice(AGENT_TEMPLATES[kind])
+    return tpl.format(w=" ".join(words(row[1])), o=" ".join(words(owner)))
 
 
 def score(case: dict, result: dict) -> dict:
@@ -199,7 +284,8 @@ def main() -> int:
     ap.add_argument("--binary", required=True)
     ap.add_argument("--summary", action="store_true", help="print composition only")
     ap.add_argument("--dump-misses", type=int, default=0)
-    ap.add_argument("--kind", choices=("define", "describe", "offtopic"))
+    ap.add_argument("--kind", choices=KINDS_OF_CASE)
+    ap.add_argument("--rows", help="write every scored row as JSON lines to this path")
     args = ap.parse_args()
     binary = str(Path(args.binary).resolve())
     tag = hashlib.sha256(Path(binary).read_bytes()).hexdigest()[:12]
@@ -218,14 +304,18 @@ def main() -> int:
                 continue
             res = run(binary, repo, db, "find", c["query"], "--limit", "5", "--detail", "preview")
             rows.append({**c, **score(c, res)})
-    comp = {k: sum(c["kind"] == k for c in all_cases) for k in ("define", "describe", "offtopic")}
+    comp = {k: sum(c["kind"] == k for c in all_cases) for k in KINDS_OF_CASE}
     digest = hashlib.sha256(json.dumps(all_cases, sort_keys=True).encode()).hexdigest()[:16]
     print(json.dumps({"repos": len(REPOS), "cases": len(all_cases), "by_kind": comp, "digest": digest}))
     if args.summary:
         return 0
     print(json.dumps({"all": summarize(rows)}))
-    for k in ("define", "describe", "offtopic"):
+    for k in KINDS_OF_CASE:
         print(json.dumps({k: summarize([r for r in rows if r["kind"] == k])}))
+    if args.rows:
+        with open(args.rows, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps({**r, "db": str(cache() / "index" / tag / f"{slug_dir(r['repo'])}.sqlite")}) + "\n")
     if args.dump_misses:
         bad = [r for r in rows if (r["kind"] == "offtopic") != r["abstain"] or (not r["abstain"] and not r["top1"]) or r["exact_wrong"]]
         for r in bad[: args.dump_misses]:

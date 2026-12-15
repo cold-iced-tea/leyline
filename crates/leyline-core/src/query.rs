@@ -396,6 +396,140 @@ fn relaxed_tokens(q: &str) -> Vec<&str> {
     }
     out
 }
+/// How many relaxed (OR) candidates to read before the confidence filter keeps `limit`.
+fn relaxed_pool(limit: u64) -> u64 {
+    limit.saturating_mul(4).clamp(20, 200)
+}
+
+/// A code-shaped query token (`snake_case`, `CamelCase`, digits inside a word) names one
+/// identifier rather than an English word, so finding it verbatim is evidence on its own.
+fn is_code_shaped(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    tok.trim_matches('_').contains('_')
+        || b.windows(2).any(|w| {
+            (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+                || (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
+        })
+}
+
+/// Drop a short plural or verb suffix so `obstructions` meets `obstruction`, `parsed` meets `parse`.
+fn light_stem(w: &str) -> &str {
+    for suf in ["ing", "es", "ed", "s"] {
+        if let Some(stem) = w.strip_suffix(suf)
+            && stem.len() >= 3
+        {
+            return stem;
+        }
+    }
+    w
+}
+
+/// The lowercase words of `text`, with identifiers also split at `_` and camel-case humps.
+fn text_words(text: &str, out: &mut HashSet<String>) {
+    for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if tok.is_empty() {
+            continue;
+        }
+        out.insert(tok.to_lowercase());
+        let mut word = String::new();
+        let mut prev: Option<char> = None;
+        for c in tok.chars() {
+            let hump = prev.is_some_and(|p| p.is_lowercase() && c.is_uppercase());
+            if c == '_' || hump {
+                if !word.is_empty() {
+                    out.insert(light_stem(&word).to_owned());
+                }
+                word.clear();
+            }
+            if c != '_' {
+                word.extend(c.to_lowercase());
+            }
+            prev = Some(c);
+        }
+        if !word.is_empty() {
+            out.insert(light_stem(&word).to_owned());
+        }
+    }
+}
+
+/// Words that say what kind of code is wanted (`the function that …`, `helper class for …`)
+/// rather than what it does. They are not evidence for or against a candidate.
+fn is_code_meta_word(w: &str) -> bool {
+    matches!(
+        w,
+        "function"
+            | "functions"
+            | "method"
+            | "methods"
+            | "class"
+            | "classes"
+            | "struct"
+            | "structs"
+            | "trait"
+            | "traits"
+            | "enum"
+            | "type"
+            | "types"
+            | "module"
+            | "symbol"
+            | "code"
+            | "helper"
+            | "helpers"
+            | "routine"
+            | "implementation"
+            | "implements"
+            | "defined"
+            | "definition"
+            | "named"
+            | "called"
+            | "responsible"
+    )
+}
+
+/// Whether a relaxed (any-word) candidate is a confident answer to the prose query.
+///
+/// The OR fallback matches a candidate on any single word, so a description of something the
+/// repository does not contain still returns its most common word's owners. A candidate is
+/// kept only when its ID, signature and body cover a strict majority of the query's content
+/// words, or contain one of its code-shaped tokens verbatim. Otherwise `find` abstains.
+fn relaxed_hit_is_confident(db: &Connection, id: &str, tokens: &[&str]) -> Result<bool> {
+    if tokens.is_empty() {
+        return Ok(false);
+    }
+    let Some((sig, body)) = db
+        .prepare_cached(
+            "SELECT coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?",
+        )?
+        .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let mut words = HashSet::new();
+    for text in [id, sig.as_str(), body.as_str()] {
+        text_words(text, &mut words);
+    }
+    let content: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|t| !is_code_meta_word(&t.to_lowercase()))
+        .collect();
+    let tokens = if content.is_empty() { tokens } else { &content };
+    let mut covered = 0;
+    for tok in tokens {
+        let lower = tok.to_lowercase();
+        if words.contains(&lower) {
+            if is_code_shaped(tok) {
+                return Ok(true);
+            }
+            covered += 1;
+        } else if words.contains(light_stem(&lower)) {
+            covered += 1;
+        }
+    }
+    Ok(covered * 2 > tokens.len())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_candidates(
     db: &Connection,
@@ -462,16 +596,21 @@ fn find_candidates(
         };
         if !fallback_tokens.is_empty() {
             let or_terms = fts_terms(&fallback_tokens, false, " OR ");
+            let pool = relaxed_pool(limit);
             let mut seen = HashSet::new();
             let header_matches = db
                 .prepare_cached(RELAXED_HEADER_SQL)?
-                .query_map(params![or_terms, kind, limit, q_flag], |r| {
+                .query_map(params![or_terms, kind, pool, q_flag], |r| {
                     node(r, detail == "fold")
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for mut row in header_matches {
-                if let Some(id) = row["symbol_id"].as_str() {
-                    seen.insert(id.to_owned());
+                let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !seen.insert(id.clone()) || !relaxed_hit_is_confident(db, &id, &fallback_tokens)?
+                {
+                    continue;
                 }
                 row["match_kind"] = json!("relaxed");
                 matches.push(row);
@@ -482,14 +621,16 @@ fn find_candidates(
             if matches.len() < limit as usize {
                 let body_matches = db
                     .prepare_cached(RELAXED_BODY_SQL)?
-                    .query_map(params![or_terms, kind, limit, q_flag], |r| {
+                    .query_map(params![or_terms, kind, pool, q_flag], |r| {
                         node(r, detail == "fold")
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for mut row in body_matches {
-                    if row["symbol_id"]
-                        .as_str()
-                        .is_some_and(|id| seen.contains(id))
+                    let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if !seen.insert(id.clone())
+                        || !relaxed_hit_is_confident(db, &id, &fallback_tokens)?
                     {
                         continue;
                     }
