@@ -194,3 +194,163 @@ fn only_syntactic_edges_are_static_exact() {
         }
     }
 }
+
+#[test]
+fn quarantined_fallback_grades_all_hits() {
+    let mut r = Repo::new(&[(
+        "src/config.rs",
+        "pub fn parse_config(config_seed: u8) -> u8 { config_seed }\npub fn parse_config_file() -> u8 { parse_config(1) }\npub fn save() { parse_config(1); }\n",
+    )]);
+    // Healthy: `parse_config` is proven exact, prefix hit `parse_config_file` is relaxed.
+    assert_exact_only(
+        &mut r,
+        "parse_config",
+        None,
+        Some("src/config.rs:parse_config"),
+    );
+    let healthy = r.run("find", json!({"query": "parse_config", "limit": 10}));
+    assert_eq!(
+        healthy["matches"][0]["symbol_id"],
+        "src/config.rs:parse_config"
+    );
+    assert!(
+        healthy["matches"][0].get("match_kind").is_none(),
+        "{healthy}"
+    );
+    assert_eq!(
+        healthy["matches"][1]["symbol_id"],
+        "src/config.rs:parse_config_file"
+    );
+    assert_eq!(healthy["matches"][1]["match_kind"], "relaxed", "{healthy}");
+
+    // Break only `save`, quarantining `src/config.rs`.
+    fs::write(
+        r.0.path().join("src/config.rs"),
+        "pub fn parse_config(config_seed: u8) -> u8 { config_seed }\npub fn parse_config_file() -> u8 { parse_config(1) }\npub fn save() { let path = ; }\n",
+    )
+    .unwrap();
+
+    // Every quarantined fallback hit (name, prefix, signature, path) must carry a grade.
+    for detail in ["fold", "preview", "full"] {
+        let res = r.run(
+            "find",
+            json!({"query": "parse_config", "detail": detail, "limit": 10}),
+        );
+        assert_eq!(res["status"], "quarantined", "{detail} {res}");
+        assert_eq!(res["quarantined"], true, "{detail} {res}");
+        assert_eq!(res["do_not_infer"], true, "{detail} {res}");
+        let hits = res["matches"].as_array().unwrap();
+        assert!(hits.len() >= 2, "{detail} {res}");
+        assert_eq!(hits[0]["symbol_id"], "src/config.rs:parse_config");
+        assert_eq!(hits[1]["symbol_id"], "src/config.rs:parse_config_file");
+        for hit in hits {
+            assert_eq!(hit["quarantined"], true, "{detail} {hit}");
+            assert_eq!(hit["match_kind"], "relaxed", "{detail} {hit}");
+        }
+    }
+
+    for q in ["config_seed", "config"] {
+        let res = r.run("find", json!({"query": q, "limit": 10}));
+        assert_eq!(res["status"], "quarantined", "{q} {res}");
+        let hits = res["matches"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{q} {res}");
+        for hit in hits {
+            assert_eq!(hit["quarantined"], true, "{q} {hit}");
+            assert_eq!(hit["match_kind"], "relaxed", "{q} {hit}");
+        }
+    }
+
+    // Separate full-ID lookup of a quarantined symbol stays intact and unmarked.
+    let exact_q = r.run("find", json!({"query": "src/config.rs:parse_config"}));
+    assert_eq!(exact_q["status"], "quarantined", "{exact_q}");
+    assert_eq!(exact_q["quarantined"], true, "{exact_q}");
+    assert_eq!(exact_q["do_not_infer"], true, "{exact_q}");
+    let q_hits = exact_q["matches"].as_array().unwrap();
+    assert_eq!(q_hits.len(), 1, "{exact_q}");
+    assert_eq!(q_hits[0]["symbol_id"], "src/config.rs:parse_config");
+    assert!(q_hits[0].get("match_kind").is_none(), "{exact_q}");
+}
+
+#[test]
+fn kind_filter_disambiguates_exact_name() {
+    let mut r = Repo::new(&[(
+        "src/render.rs",
+        "pub fn render() -> u8 { 1 }\npub struct View;\nimpl View {\n    pub fn render(&self) -> u8 { 2 }\n}\n",
+    )]);
+    // Together, function + method named `render` give no exact match.
+    assert_exact_only(&mut r, "render", None, None);
+    let both = r.run("find", json!({"query": "render", "limit": 10}));
+    let ids: Vec<&str> = both["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["symbol_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"src/render.rs:render"), "{both}");
+    assert!(ids.contains(&"src/render.rs:View::render"), "{both}");
+
+    // Filtering by kind makes each one a unique proven identity.
+    assert_exact_only(
+        &mut r,
+        "render",
+        Some("function"),
+        Some("src/render.rs:render"),
+    );
+    assert_exact_only(
+        &mut r,
+        "render",
+        Some("method"),
+        Some("src/render.rs:View::render"),
+    );
+}
+
+#[test]
+fn incremental_refresh_keeps_resolved_calls_heuristic() {
+    let mut r = Repo::new(&[
+        ("src/a.rs", "pub fn parse_config() -> u8 { 1 }\n"),
+        ("src/b.rs", "pub fn save() -> u8 { 0 }\n"),
+    ]);
+    assert_eq!(r.run("index", json!({}))["status"], "ok");
+
+    let before = r.run(
+        "deps",
+        json!({"symbol_id": "src/a.rs:parse_config", "direction": "in"}),
+    );
+    let has_call_before = before["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| e["kind"] == "CALLS" && e["src_id"] == "src/b.rs:save");
+    assert!(!has_call_before, "{before}");
+
+    // Edit `src/b.rs` after indexing to add a call into `parse_config`, then refresh.
+    fs::write(
+        r.0.path().join("src/b.rs"),
+        "use crate::a::parse_config;\npub fn save() -> u8 { parse_config() }\n",
+    )
+    .unwrap();
+    assert_eq!(r.run("index", json!({}))["status"], "ok");
+
+    let conn = rusqlite::Connection::open(r.0.path().join("db")).unwrap();
+    let conf: String = conn
+        .query_row(
+            "SELECT confidence FROM edges WHERE src_id='src/b.rs:save' AND dst_id='src/a.rs:parse_config' AND kind='CALLS'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("newly added CALLS edge must exist after incremental refresh");
+    assert_eq!(conf, "static_heuristic");
+
+    let after = r.run(
+        "deps",
+        json!({"symbol_id": "src/a.rs:parse_config", "direction": "in"}),
+    );
+    let call_edges: Vec<&V> = after["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["kind"] == "CALLS" && e["src_id"] == "src/b.rs:save")
+        .collect();
+    assert_eq!(call_edges.len(), 1, "{after}");
+    assert_eq!(call_edges[0]["confidence"], "static_heuristic", "{after}");
+}

@@ -516,12 +516,36 @@ fn hydrate_full_matches(db: &Connection, root: &Path, matches: &mut [V]) -> Resu
     Ok(())
 }
 
-/// The `find` reply when every match is quarantined: never inferred, never asserted.
-fn quarantined_reply(db: &Connection, root: &Path, detail: &str, mut matches: Vec<V>) -> Result<V> {
+/// Single exit point for every `find` reply that emits `matches`.
+///
+/// Any hit without a `match_kind` is read by JSON consumers (and Marain's default `conf=exact`)
+/// as exact, so every exit path funnels through here: only the single `proven_exact` symbol ID
+/// (if any) may stay unmarked; every other ungraded hit gets `"relaxed"`, while existing
+/// `"body"` / `"relaxed"` grades, ordering, and quarantine flags are preserved.
+fn emit_find_reply(
+    db: &Connection,
+    root: &Path,
+    detail: &str,
+    mut matches: Vec<V>,
+    proven_exact: Option<&str>,
+    quarantined: bool,
+) -> Result<V> {
+    for m in &mut matches {
+        if m.get("match_kind").is_some() {
+            continue;
+        }
+        if proven_exact.is_none() || m["symbol_id"].as_str() != proven_exact {
+            m["match_kind"] = json!("relaxed");
+        }
+    }
     if detail == "full" {
         hydrate_full_matches(db, root, &mut matches)?;
     }
-    Ok(json!({"status":"quarantined","quarantined":true,"do_not_infer":true,"matches":matches}))
+    if quarantined {
+        Ok(json!({"status":"quarantined","quarantined":true,"do_not_infer":true,"matches":matches}))
+    } else {
+        Ok(json!({"status":"ok","matches":matches}))
+    }
 }
 pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     let q = required(a, "query")?.trim();
@@ -560,10 +584,10 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
             .query_map(params![kind, q, limit], |r| node(r, detail == "fold"))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if !exact_quarantined.is_empty() {
-            return quarantined_reply(db, root, detail, exact_quarantined);
+            return emit_find_reply(db, root, detail, exact_quarantined, Some(q), true);
         }
     }
-    let mut matches = find_candidates(
+    let matches = find_candidates(
         db,
         q,
         detail,
@@ -587,15 +611,16 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
             None,
         )?;
         if !quarantined_matches.is_empty() {
-            return quarantined_reply(db, root, detail, quarantined_matches);
+            return emit_find_reply(db, root, detail, quarantined_matches, None, true);
         }
         return Ok(miss());
     }
-    grade_header_matches(db, q, kind, &mut matches)?;
-    if detail == "full" {
-        hydrate_full_matches(db, root, &mut matches)?;
-    }
-    Ok(json!({"status":"ok","matches":matches}))
+    let proven = if matches.iter().any(|m| m.get("match_kind").is_none()) {
+        proven_exact_id(db, q, kind)?
+    } else {
+        None
+    };
+    emit_find_reply(db, root, detail, matches, proven.as_deref(), false)
 }
 
 /// The one healthy symbol a query names with proof, if any.
@@ -624,31 +649,6 @@ fn proven_exact_id(db: &Connection, q: &str, kind: Option<&str>) -> Result<Optio
         Ok([only]) => Some(only),
         Err(_) => None,
     })
-}
-
-/// Downgrade every header hit that is not proven identity to `relaxed`.
-///
-/// Prefix, signature, file-path and ambiguous same-name header hits are candidates, not
-/// identities, so they carry the existing `relaxed` grade instead of the implicit exact one.
-fn grade_header_matches(
-    db: &Connection,
-    q: &str,
-    kind: Option<&str>,
-    matches: &mut [V],
-) -> Result<()> {
-    if matches.iter().all(|m| m.get("match_kind").is_some()) {
-        return Ok(());
-    }
-    let proven = proven_exact_id(db, q, kind)?;
-    for m in matches.iter_mut() {
-        if m.get("match_kind").is_some() {
-            continue;
-        }
-        if proven.is_none() || m["symbol_id"].as_str() != proven.as_deref() {
-            m["match_kind"] = json!("relaxed");
-        }
-    }
-    Ok(())
 }
 pub fn deps(db: &Connection, a: &V) -> Result<V> {
     let id = required(a, "symbol_id")?;
