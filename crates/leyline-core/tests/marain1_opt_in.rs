@@ -3,8 +3,8 @@
 //! (`aspect`, `foil`, `strain` + `tremor`, `writ-match`).
 
 use leyline_core::marain_codec::{
-    IntegritySink, MARAIN1_VERSION, TremorKind, V03_VERSION, check_frame_integrity,
-    classify_frame_integrity, decode, decode_orth,
+    HEADERLESS_UID_VERSION, IntegritySink, MARAIN1_VERSION, TremorKind, V03_VERSION,
+    check_frame_integrity, classify_frame_integrity, decode, decode_orth, encode_uid,
 };
 use leyline_core::{
     Engine, TremorRecord, Writ, WritRuling, parse_v1_illocution, parse_v03_illocution,
@@ -289,4 +289,32 @@ fn marain1_reports_match_v03_verdicts() {
         &wm.to_marain_v03("t-writ").unwrap(),
         &wm.to_marain_v1("t-writ").unwrap(),
     );
+}
+
+#[test]
+fn headerless_uid_frames_stay_pinned_to_v03_default() {
+    assert_eq!(
+        HEADERLESS_UID_VERSION, V03_VERSION,
+        "headerless UID decode must remain pinned to v0.3"
+    );
+    let headerless_cases = [
+        "src/a.rs:f1 [function L1-2]\nsrc/b.rs:f2 [function L3-4]",
+        "@ src/auth.rs:verify\n  exact in CALLS 2 sites=3\n    src/api.rs:login x2\n    src/api.rs:refresh",
+        "@not_found do_not_infer=true query=missing_fn",
+        "@aspect sig=[fn:alpha] taint=[] motif=[]",
+    ];
+    for wire in headerless_cases {
+        let frame = decode(wire)
+            .unwrap_or_else(|e| panic!("headerless UID frame must decode as v0.3: {e}\n{wire}"));
+        assert_eq!(
+            frame.header.version.as_deref(),
+            Some(V03_VERSION),
+            "headerless UID frame must decode with version 0.3:\n{wire}"
+        );
+        assert_eq!(
+            encode_uid(&frame).unwrap(),
+            wire,
+            "headerless UID frame must round-trip byte-for-byte through encode_uid"
+        );
+    }
 }

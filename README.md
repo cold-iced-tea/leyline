@@ -140,3 +140,21 @@ python3 scripts/tier1_oracle.py --marain-dir ../marain --parity-target ../scry -
 `graph-check --cycles` resolves Rust and Python `IMPORTS` edges in the working tree and exits `1` on any directed module cycle (`ok: false`, `cycles: [...]`) or `0` when acyclic. `scripts/tier1_oracle.py` runs the fail-closed Tier 1 deterministic oracles (`marain` 10,000-case seeded round-trip + grammar, `leyline` contract matrix + parity) and emits a `leyline-tier1-oracle/1` JSON receipt.
 
 The parity script copies indexed sources to temporary directories, adds a caller and target, deletes and restores the target, and compares all nodes, identifier slots and edges including metadata against a clean build. It also checks WAL, foreign keys and FTS consistency. It excludes imported co-change data from both sides.
+
+### Marain main contract gate (Stage 5 pre-bump check)
+
+Before downstream Summonr or Scry bumps `leyline` or `marain`, Villard runs the `leyline <-> marain` main contract gate as the Stage 5 pre-bump check:
+
+```sh
+scripts/marain-main-contract.sh
+```
+
+The script resolves `marain` `origin/main` to a full SHA, builds `leyline` against it in an isolated scratch workspace under `~/.cache/agent-targets/alcuin-contract` without modifying the committed `marain` pin, and runs the codec/A6 (`@1.0`) round-trip suite, the 10,000-case seeded round-trip invariant, the Marain-1 default and `LEYLINE_MARAIN_FORMAT=marain-v03` checks, the headerless-UID v0.3 default check, and the `scry` + `summonr` parity check (`-j 4`, `--test-threads=4`).
+
+It exits `0` only when every gate passes and prints a single verdict line on stdout:
+
+```text
+MARAIN-MAIN-CONTRACT marain=<sha> pinned=<sha> result=pass
+```
+
+Require `result=pass` (exit `0`) before bumping, and record the `marain=<sha>` value it passed against in the bump notes or PR. Pass `--pinned` to check the committed `marain` pin, `--marain-rev <ref>` for a specific commit or ref, or `--marain-path <dir>` to test against a local `marain` checkout. The same gate runs automatically in GitHub Actions (`marain-main-contract`) on pull requests, manual dispatch, and a daily schedule.
