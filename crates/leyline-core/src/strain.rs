@@ -167,6 +167,20 @@ fn parse_observed_at_utc_nanos(s: &str) -> Result<i128> {
     Ok(i128::from(secs) * 1_000_000_000 + i128::from(nanos))
 }
 
+/// Decode a stored `@aspect` digest (v0.3 or Marain-1 line) and re-encode it in the canonical v0.3
+/// compact form that strain frames carry. Fails instead of dropping the digest.
+fn project_aspect_digest(aspect: &str) -> Result<String> {
+    let digest = decode_aspect_line(aspect).map_err(|e| {
+        anyhow::anyhow!("tremor aspect_digest must be a valid compact @aspect line: {e}")
+    })?;
+    encode_aspect_compact(&digest).map_err(|e| {
+        anyhow::anyhow!(
+            "tremor aspect_digest has no v0.3 compact @aspect form within {} bytes: {e}",
+            ::marain::limits::MAX_ASPECT_COMPACT_BYTES
+        )
+    })
+}
+
 impl TremorRecord {
     /// Validate finiteness and bounds on numeric fields (Pitch #4 Threat 3).
     pub fn validate(&self) -> Result<()> {
@@ -199,9 +213,11 @@ impl TremorRecord {
                 !aspect.trim().is_empty(),
                 "tremor aspect_digest must not be empty or whitespace-only"
             );
-            decode_aspect_line(aspect).map_err(|e| {
-                anyhow::anyhow!("tremor aspect_digest must be a valid compact @aspect line: {e}")
-            })?;
+            project_aspect_digest(aspect)?;
+            // Stored and projected digests are the redacted copy, re-encoded in v0.3 form (marain's
+            // `validate_tremor` requires it). Reject a digest that does not survive that
+            // projection here, at ingest, instead of losing it when the strain frame is built.
+            self.to_marain_tremor()?;
         }
         parse_observed_at_utc_nanos(&self.observed_at)?;
         Ok(())
@@ -243,15 +259,21 @@ impl TremorRecord {
         }
     }
 
-    /// Project to a Marain v0.3 [`Tremor`] wire construct.
-    pub fn to_marain_tremor(&self) -> Tremor {
+    /// Project to a Marain [`Tremor`] wire construct. The `aspect_digest` is re-encoded in its
+    /// canonical v0.3 compact form; a digest that cannot be decoded or re-encoded is an error,
+    /// never silently dropped.
+    pub fn to_marain_tremor(&self) -> Result<Tremor> {
         let safe = self.redacted();
-        let aspect_digest = safe
-            .aspect_digest
-            .as_deref()
-            .and_then(|a| decode_aspect_line(a).ok())
-            .and_then(|d| encode_aspect_compact(&d).ok());
-        Tremor {
+        let aspect_digest = match (&self.aspect_digest, safe.aspect_digest.as_deref()) {
+            (None, _) => None,
+            (Some(_), None) => {
+                anyhow::bail!("tremor aspect_digest is empty after secret redaction")
+            }
+            (Some(_), Some(redacted)) => Some(project_aspect_digest(redacted).context(
+                "tremor aspect_digest does not survive secret redaction and v0.3 re-encoding",
+            )?),
+        };
+        Ok(Tremor {
             kind: safe.kind,
             subject: safe.subject,
             value: safe.value,
@@ -259,7 +281,7 @@ impl TremorRecord {
             run_id: safe.run_id,
             model: safe.model,
             baseline: safe.baseline,
-        }
+        })
     }
 
     pub fn to_json(&self) -> Result<V> {
@@ -425,8 +447,8 @@ impl StrainReport {
             .iter()
             .rev()
             .take(tremor_cap)
-            .map(|t| Marker::Tremor(t.to_marain_tremor()))
-            .collect();
+            .map(|t| t.to_marain_tremor().map(Marker::Tremor))
+            .collect::<Result<_>>()?;
         for sym in q_syms.iter().take(q_cap) {
             markers.push(Marker::Quarantined {
                 sym: sym.clone(),

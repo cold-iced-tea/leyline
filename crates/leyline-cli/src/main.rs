@@ -170,9 +170,9 @@ enum Command {
         #[arg(long, alias = "limit")]
         max_peers: Option<usize>,
     },
-    /// Emit a compact surface digest (50-150 B @aspect line, Marain-1 form by default) for a diff or file paths.
+    /// Emit a compact surface digest (50-150 B Marain v0.3 @aspect) for a diff or file paths.
     Aspect {
-        /// Output format (marain for the v0.3 compact <=150 B @aspect line, marain-v03 or marain-1 for a full frame, or json). Without --format: the compact @aspect line in Marain-1 form (v0.3 form under LEYLINE_MARAIN_FORMAT=marain-v03); under --orth a full marain-1 frame (or LEYLINE_MARAIN_FORMAT).
+        /// Output format (marain for compact <=150 B @aspect, marain-v03 or marain-1 for full frame, or json; under --orth defaults to marain-1, or to LEYLINE_MARAIN_FORMAT when set).
         #[arg(long, value_enum)]
         format: Option<Format>,
         /// Repository-relative file paths, unified diff files, or '-' to read a diff from stdin.
@@ -271,7 +271,6 @@ fn main() -> Result<ExitCode> {
         }
         Err(e) => e.exit(),
     };
-    let default_marain = default_marain_format()?;
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
         let trimmed = payload.strip_suffix('\n').unwrap_or(&payload);
@@ -352,27 +351,36 @@ fn main() -> Result<ExitCode> {
         };
         (root_hash, db)
     };
-    let mut engine = Engine::open(&cli.root, &db)?;
-    let default_json_or_orth = if cli.orth {
-        default_marain
-    } else {
-        Format::Json
-    };
+    // Read LEYLINE_MARAIN_FORMAT only where a Marain default is actually needed: an --orth
+    // command without --format, or MCP. JSON-only commands and explicit formats never read it,
+    // so a bad value cannot break them; where it is needed, a bad value still fails closed.
     let format = match &cli.command {
         Command::Find { format, .. }
         | Command::Deps { format, .. }
         | Command::Read { format, .. }
         | Command::WritMatch { format, .. }
         | Command::Strain { format, .. }
-        | Command::Foil { format, .. } => format.unwrap_or(default_json_or_orth),
-        Command::Aspect { format, .. } => format.unwrap_or(if cli.orth {
-            default_marain
-        } else {
-            Format::Marain
-        }),
+        | Command::Foil { format, .. } => match format {
+            Some(f) => *f,
+            None if cli.orth => default_marain_format()?,
+            None => Format::Json,
+        },
+        // Without --orth, `aspect` defaults to the v0.3 compact `@aspect` line (`marain`),
+        // whatever LEYLINE_MARAIN_FORMAT says: Summonr and Scry store that line and compare it
+        // as a raw string, and it decodes as a headerless frame.
+        Command::Aspect { format, .. } => match format {
+            Some(f) => *f,
+            None if cli.orth => default_marain_format()?,
+            None => Format::Marain,
+        },
         Command::GraphCheck { format, .. } => *format,
         _ => Format::Json,
     };
+    let mcp_default_marain = match &cli.command {
+        Command::Mcp { .. } => Some(default_marain_format()?),
+        _ => None,
+    };
+    let mut engine = Engine::open(&cli.root, &db)?;
     let emit_with_orth = |text: &str, orth: bool| -> Result<ExitCode> {
         if orth && let Err(e) = leyline_core::marain_codec::decode_orth(text) {
             eprintln!("{e}");
@@ -414,21 +422,10 @@ fn main() -> Result<ExitCode> {
             "deps",
             json!({"symbol_id":symbol_id,"direction":direction,"edge_kinds":edge_kinds,"hops":hops,"ego":ego,"max_peers":max_peers}),
         ),
-        Command::Aspect { format, targets } => {
+        Command::Aspect { format: _, targets } => {
             let (file_targets, stdin_diff) = split_targets_and_stdin(targets)?;
             let report = engine.aspect(&file_targets, stdin_diff.as_deref())?;
-            // Without --orth, the default is the compact `@aspect` line in the default Marain
-            // version (Marain-1 unless LEYLINE_MARAIN_FORMAT=marain-v03). An explicit
-            // `--format marain` keeps the v0.3 compact line.
-            if format.is_none() && !cli.orth {
-                let text = match default_marain {
-                    Format::MarainV03 => report.compact_wire,
-                    _ => report.compact_wire_v1()?,
-                };
-                return emit_with_orth(&text, false);
-            }
-            let effective_format = format.unwrap_or(default_marain);
-            let text = match effective_format {
+            let text = match format {
                 Format::Marain => report.compact_wire,
                 Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
                 Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
@@ -437,7 +434,7 @@ fn main() -> Result<ExitCode> {
             return emit_with_orth(&text, cli.orth);
         }
         Command::WritMatch {
-            format,
+            format: _,
             writs,
             threshold,
             limit,
@@ -459,8 +456,7 @@ fn main() -> Result<ExitCode> {
                 &writs_path,
                 limit,
             )?;
-            let effective_format = format.unwrap_or(default_json_or_orth);
-            let text = match effective_format {
+            let text = match format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
                 Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
@@ -468,7 +464,7 @@ fn main() -> Result<ExitCode> {
             return emit_with_orth(&text, cli.orth);
         }
         Command::Strain {
-            format,
+            format: _,
             tremors,
             window,
             target,
@@ -482,8 +478,7 @@ fn main() -> Result<ExitCode> {
                 .join(format!("{root_hash}.json")),
             };
             let report = engine.strain(&target, &tremors_path, window)?;
-            let effective_format = format.unwrap_or(default_json_or_orth);
-            let text = match effective_format {
+            let text = match format {
                 Format::Json => report.to_json()?.to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
                 Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
@@ -491,13 +486,12 @@ fn main() -> Result<ExitCode> {
             return emit_with_orth(&text, cli.orth);
         }
         Command::Foil {
-            format,
+            format: _,
             count,
             target,
         } => {
             let report = engine.foil(&target, count)?;
-            let effective_format = format.unwrap_or(default_json_or_orth);
-            let text = match effective_format {
+            let text = match format {
                 Format::Json => report.to_json().to_string(),
                 Format::Marain | Format::MarainV03 => report.to_marain_v03(&cli.task_id)?,
                 Format::Marain1 => report.to_marain_v1(&cli.task_id)?,
@@ -537,6 +531,7 @@ fn main() -> Result<ExitCode> {
             ("ingest-scry", json!({"data": data}))
         }
         Command::Mcp { verify_only } => {
+            let default_marain = mcp_default_marain.expect("resolved for the mcp command");
             serve(&mut engine, verify_only, cli.orth, default_marain)?;
             return Ok(ExitCode::SUCCESS);
         }

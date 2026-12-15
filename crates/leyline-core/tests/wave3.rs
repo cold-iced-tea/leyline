@@ -2104,8 +2104,9 @@ diff --git \"a/src/caf\\303\\251.rs\" \"b/src/caf\\303\\251.rs\"
 
 /// Regression for leyline-wave3-r19-0001:
 /// `TremorRecord::validate` rejects non-`@aspect` `aspect_digest` strings fail-closed, and
-/// `TremorRecord::to_marain_tremor` filters `aspect_digest` via `decode_aspect_line` so
-/// `StrainReport::to_marain_v03` never fails with `E_ORTH_VIOLATION`.
+/// `TremorRecord::to_marain_tremor` checks `aspect_digest` via `decode_aspect_line` so
+/// `StrainReport::to_marain_v03` never fails with `E_ORTH_VIOLATION`. Since Bandit Bob Stage 3
+/// L2 it returns an error for an invalid digest instead of silently dropping it.
 #[test]
 fn regression_r19_0001_tremor_aspect_digest_validation_and_marain_projection() {
     let bad = TremorRecord {
@@ -2127,10 +2128,9 @@ fn regression_r19_0001_tremor_aspect_digest_validation_and_marain_projection() {
         compute_strain("src/auth.rs", None, std::slice::from_ref(&bad), 20).is_err(),
         "compute_strain must reject invalid tremor aspect_digest"
     );
-    // Even if to_marain_tremor is invoked directly on an unvalidated/redacted record,
-    // invalid aspect_digest is stripped rather than failing encode_orth.
-    let projected = bad.to_marain_tremor();
-    assert_eq!(projected.aspect_digest, None);
+    // Even if to_marain_tremor is invoked directly on an unvalidated/redacted record, an
+    // invalid aspect_digest is a clear error, never a silent drop or an encode_orth failure.
+    assert!(bad.to_marain_tremor().is_err());
 
     let good = TremorRecord {
         aspect_digest: Some("@aspect sig=[fn:auth] taint=[] motif=[deadbeef]".into()),

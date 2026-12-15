@@ -13,6 +13,6 @@ tree-sitter-rust="0.24"
 blake3="1"
 sha2="0.10"
 ignore="0.4"
-marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "01de0bad64d25cbde4f9c84101079c6c6fefc7b9" }
+marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "7ce0576fb30a322dac6e77183a977f5165c5cded" }
 [dev-dependencies]
 tempfile="3"

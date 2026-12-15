@@ -3227,32 +3227,49 @@ fn marain1_cli_and_mcp_opt_in_parity() {
     }
 }
 
-#[test]
-fn aspect_cli_default_is_marain1_compact_and_stores_match_across_versions() {
+/// Run the CLI against `dir` with `LEYLINE_MARAIN_FORMAT` set to `env` (or unset).
+fn run_leyline_env(
+    dir: &std::path::Path,
+    env: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
+    cmd.env_remove("LEYLINE_MARAIN_FORMAT");
+    if let Some(v) = env {
+        cmd.env("LEYLINE_MARAIN_FORMAT", v);
+    }
+    cmd.arg("--root")
+        .arg(dir)
+        .arg("--db")
+        .arg(dir.join("graph.sqlite"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn aspect_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("lib.rs"),
         "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(y: i32) -> i32 { y + 1 }\n",
     )
     .unwrap();
-    let db = dir.path().join("graph.sqlite");
+    dir
+}
+
+/// Bandit Bob Stage 3 M1: the non-orth `aspect` default stays the v0.3 compact line,
+/// byte-identical to `--format marain`, whatever LEYLINE_MARAIN_FORMAT says. Summonr and Scry
+/// store this line and compare it as a raw string, and it decodes as a headerless frame; the
+/// Marain-1 compact line is not a frame. `--orth aspect` stays a whole frame.
+#[test]
+fn aspect_cli_default_stays_v03_compact_line_and_stores_match_across_versions() {
+    let dir = aspect_fixture();
     let run = |env: Option<&str>, args: &[&str]| -> String {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_leyline"));
-        cmd.env_remove("LEYLINE_MARAIN_FORMAT");
-        if let Some(v) = env {
-            cmd.env("LEYLINE_MARAIN_FORMAT", v);
-        }
-        let out = cmd
-            .arg("--root")
-            .arg(dir.path())
-            .arg("--db")
-            .arg(&db)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = run_leyline_env(dir.path(), env, args);
         assert!(
             out.status.success(),
-            "{args:?}: {}",
+            "{env:?} {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout)
@@ -3261,33 +3278,42 @@ fn aspect_cli_default_is_marain1_compact_and_stores_match_across_versions() {
             .to_owned()
     };
 
-    // Default: canonical Marain-1 compact line.
-    let v1 = run(None, &["aspect", "lib.rs"]);
-    assert!(v1.starts_with("@aspect [") && !v1.contains("sig="), "{v1}");
-    assert!(v1.len() <= 150, "{v1}");
-    assert_eq!(run(Some("marain-1"), &["aspect", "lib.rs"]), v1);
-
-    // Explicit v0.3: env var and `--format marain` give the same v0.3 compact line.
-    let v03 = run(Some("marain-v03"), &["aspect", "lib.rs"]);
-    assert!(v03.starts_with("@aspect sig="), "{v03}");
-    assert_eq!(run(None, &["aspect", "--format", "marain", "lib.rs"]), v03);
+    let v03 = run(None, &["aspect", "lib.rs"]);
+    assert!(v03.starts_with("@aspect sig=["), "{v03}");
+    assert!(v03.len() <= 150, "{v03}");
+    for env in [None, Some("marain-1"), Some("marain-v03")] {
+        assert_eq!(run(env, &["aspect", "lib.rs"]), v03, "env={env:?}");
+        assert_eq!(
+            run(env, &["aspect", "--format", "marain", "lib.rs"]),
+            v03,
+            "env={env:?}"
+        );
+    }
+    // The default still decodes as a headerless frame; the Marain-1 compact line does not.
+    let frame = leyline_core::marain_codec::decode(&v03).expect("v0.3 line decodes as a frame");
+    let d_v03 = leyline_core::marain_codec::decode_aspect_line(&v03).unwrap();
     assert_eq!(
-        run(
-            Some("marain-1"),
-            &["aspect", "--format", "marain", "lib.rs"]
-        ),
-        v03,
-        "explicit --format wins over the env var"
+        frame.body,
+        leyline_core::marain_codec::FrameBody::Aspect(d_v03.clone())
     );
+    let v1 = leyline_core::marain_codec::encode_aspect_compact_v1(&d_v03).unwrap();
+    assert!(v1.starts_with("@aspect ["), "{v1}");
+    assert!(leyline_core::marain_codec::decode(&v1).is_err());
+    assert_eq!(
+        leyline_core::marain_codec::decode_aspect_line(&v1).unwrap(),
+        d_v03
+    );
+
+    // `--orth aspect` is a whole frame in the default Marain format.
+    assert!(run(None, &["--orth", "aspect", "lib.rs"]).starts_with("@1.0 "));
+    assert!(run(Some("marain-v03"), &["--orth", "aspect", "lib.rs"]).starts_with("@ok/0.3 "));
+
     // JSON keeps the v0.3 compact line in its `aspect` field.
     let json_out: Value =
         serde_json::from_str(&run(None, &["aspect", "--format", "json", "lib.rs"])).unwrap();
     assert_eq!(json_out["aspect"], json!(v03));
-    let d_v1 = leyline_core::marain_codec::decode_aspect_line(&v1).unwrap();
-    let d_v03 = leyline_core::marain_codec::decode_aspect_line(&v03).unwrap();
-    assert_eq!(d_v1, d_v03);
 
-    // Writ store holding both CLI outputs: both are exact matches, in either env.
+    // Writ store holding both line forms: both are exact matches, in either env.
     let writs_path = dir.path().join("writs.json");
     let writ = |id: &str, digest: &str| {
         json!({"writ_id": id, "ruling": "permit", "aspect_digest": digest, "threshold": "",
@@ -3330,7 +3356,7 @@ fn aspect_cli_default_is_marain1_compact_and_stores_match_across_versions() {
         assert_eq!(exact, ["w-v03", "w-v1"], "env={env:?}: {wm}");
     }
 
-    // Tremor store holding both CLI outputs on unrelated subjects: both hit via the aspect digest.
+    // Tremor store holding both line forms on unrelated subjects: both hit via the digest.
     let tremors_path = dir.path().join("tremors.json");
     let tremor = |run_id: &str, digest: &str| {
         json!({"kind": "retry_pressure", "subject": "elsewhere.rs:x", "value": 2.0, "weight": 1.0,
@@ -3363,4 +3389,59 @@ fn aspect_cli_default_is_marain1_compact_and_stores_match_across_versions() {
         .collect();
     runs.sort();
     assert_eq!(runs, ["t-v03", "t-v1"], "{st}");
+}
+
+/// Bandit Bob Stage 3 L1: a bad LEYLINE_MARAIN_FORMAT used to make every command exit 1, even
+/// JSON-only ones. It is now read only where a Marain default is needed, and still fails closed
+/// there.
+#[test]
+fn bad_marain_format_env_only_fails_where_a_marain_default_is_needed() {
+    let dir = aspect_fixture();
+    let bad = Some("x");
+    let ok_cases: &[&[&str]] = &[
+        &["index"],
+        &["find", "alpha", "--format", "json"],
+        &["find", "alpha"],
+        &[
+            "claim-check",
+            "--action",
+            "verify",
+            "--claims",
+            r#"[{"claim_id":"c1"}]"#,
+        ],
+        &["aspect", "lib.rs"],
+        &["aspect", "--format", "json", "lib.rs"],
+        &["--orth", "find", "alpha", "--format", "marain-v03"],
+        &["--orth", "aspect", "--format", "marain-1", "lib.rs"],
+    ];
+    for args in ok_cases {
+        let out = run_leyline_env(dir.path(), bad, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("LEYLINE_MARAIN_FORMAT"),
+            "{args:?} must not read the env var: {stderr}"
+        );
+        if args[0] == "claim-check" {
+            // claim-check reports through its exit code (5 = stale_detected) and JSON body.
+            let body: Value = serde_json::from_slice(&out.stdout).expect("claim-check JSON");
+            assert_eq!(body["format"], "scry-trace/1", "{stderr}");
+        } else {
+            assert!(out.status.success(), "{args:?}: {stderr}");
+        }
+    }
+    let fail_cases: &[&[&str]] = &[
+        &["--orth", "find", "alpha"],
+        &["--orth", "aspect", "lib.rs"],
+        &["--orth", "strain", "lib.rs"],
+        &["mcp"],
+    ];
+    for args in fail_cases {
+        let out = run_leyline_env(dir.path(), bad, args);
+        assert!(!out.status.success(), "{args:?} must fail closed");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LEYLINE_MARAIN_FORMAT must be marain-1 or marain-v03"),
+            "{args:?}: {stderr}"
+        );
+    }
 }

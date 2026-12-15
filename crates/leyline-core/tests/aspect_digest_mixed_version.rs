@@ -141,3 +141,76 @@ fn tremor_aspect_hit_matches_across_wire_versions() {
         ["t-v03", "t-v1"]
     );
 }
+
+/// Bandit Bob Stage 3 L2: `to_marain_tremor` used to `.ok()`-drop a stored tremor aspect it
+/// could not project to the v0.3 compact form, while ingest validated only the raw line. Every
+/// stored digest that does not project (over the 150 B v0.3 cap, or corrupted by the secret
+/// redaction applied before projection) is now rejected on ingest, and the projection itself
+/// returns an error instead of dropping it.
+#[test]
+fn tremor_aspect_that_cannot_be_projected_is_rejected_not_dropped() {
+    let max = leyline_core::marain_codec::limits::MAX_ASPECT_COMPACT_BYTES;
+    let rec = |aspect: String| TremorRecord {
+        kind: TremorKind::ManaNearCeiling,
+        subject: "src/lib.rs".into(),
+        aspect_digest: Some(aspect),
+        value: 0.9,
+        weight: 1.0,
+        run_id: Some("run-l2".into()),
+        observed_at: "2026-01-01T00:00:00Z".into(),
+        model: None,
+        baseline: None,
+    };
+    let assert_rejected = |r: &TremorRecord| {
+        assert!(
+            r.validate().is_err(),
+            "ingest must reject {:?}",
+            r.aspect_digest
+        );
+        let json = serde_json::json!({
+            "kind": "mana_near_ceiling",
+            "subject": "src/lib.rs",
+            "value": 0.9,
+            "observed_at": "2026-01-01T00:00:00Z",
+            "aspect_digest": r.aspect_digest,
+        });
+        assert!(TremorRecord::from_json(&json).is_err());
+        assert!(compute_strain("src/lib.rs", None, std::slice::from_ref(r), 20).is_err());
+        assert!(
+            r.to_marain_tremor().is_err(),
+            "projection must not drop {:?} silently",
+            r.aspect_digest
+        );
+    };
+
+    // Near the cap: grow one sigil until the v0.3 form no longer fits.
+    let mut d = digest("fn:a");
+    while encode_aspect_compact(&d).is_ok() {
+        d.sigils[0].push('a');
+    }
+    // The Marain-1 line is 16 B shorter (no `sig=`/`taint=`/`motif=`) and fits on its own...
+    let long_v1 = format!("@aspect [{}] [] []", d.sigils[0]);
+    assert!(long_v1.len() <= max, "{} B", long_v1.len());
+    // ...but has no v0.3 form, so it is rejected on ingest, never accepted and later dropped.
+    assert_rejected(&rec(long_v1));
+
+    // One byte shorter fits both forms and is carried intact, in v0.3 form.
+    d.sigils[0].pop();
+    let fit = rec(leyline_core::marain_codec::encode_aspect_compact_v1(&d).unwrap());
+    fit.validate().unwrap();
+    assert_eq!(
+        fit.to_marain_tremor().unwrap().aspect_digest,
+        Some(encode_aspect_compact(&d).unwrap())
+    );
+
+    // A secret-shaped sigil decodes raw, but the redacted copy (`[fn:[REDACTED]]`) that is
+    // stored and projected does not: rejected on ingest in both line forms.
+    let secret = digest("fn:ghp_0123456789abcdefghijABCDEFGHIJ012345");
+    for line in [
+        v03_line(&secret),
+        leyline_core::marain_codec::encode_aspect_compact_v1(&secret).unwrap(),
+    ] {
+        decode_aspect_line(&line).expect("raw line decodes");
+        assert_rejected(&rec(line));
+    }
+}
