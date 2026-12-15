@@ -346,3 +346,61 @@ fn r4_s12_symlinked_root_returns_root_not_parent() {
         assert_eq!(rules, ["root_not_parent"], "{v}");
     }
 }
+
+/// Round 5 / S12 (L1) & Reader interface: a symlinked ancestor component (`sub/r/.`) in `--root`
+/// returns `unknown` (`root_not_parent`, exit 3) via the real CLI binary, and clean checks include
+/// the `files` array (`path`, `post_image_sha256`, `scanned`, `section_count`).
+#[cfg(unix)]
+#[test]
+fn r5_s12_ancestor_symlink_and_reader_files_array() {
+    let real = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(real.path().join("app")).unwrap();
+    std::fs::write(
+        real.path().join("app/store.py"),
+        "def save(path, data):\n    return len(data)\n",
+    )
+    .unwrap();
+    let sub = scratch.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let sym = sub.join("r");
+    std::os::unix::fs::symlink(real.path(), &sym).unwrap();
+    let via_dot = sym.join(".");
+    let diff = scratch.path().join("d.diff");
+    std::fs::write(&diff, CLEAN).unwrap();
+
+    for checker in ["taint", "flow"] {
+        let out = run(
+            &via_dot,
+            &scratch.path().join("s"),
+            &[checker, "--diff", diff.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(3), "{checker}: {:?}", out);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "unknown", "{v}");
+        let rules: Vec<&str> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str())
+            .collect();
+        assert_eq!(rules, ["root_not_parent"], "{v}");
+    }
+
+    // Real root: clean check emits `files` array with `scanned: true` and 64-hex SHA-256.
+    let out = run(
+        real.path(),
+        &scratch.path().join("s"),
+        &["taint", "--diff", diff.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{:?}", out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = v["files"].as_array().expect("files array present");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "app/store.py");
+    assert_eq!(files[0]["scanned"], true);
+    assert_eq!(files[0]["section_count"], 1);
+    assert_eq!(files[0]["post_image_sha256"].as_str().unwrap().len(), 64);
+}

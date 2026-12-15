@@ -286,6 +286,8 @@ pub enum LineKind {
 pub struct HunkLine {
     pub kind: LineKind,
     pub text: String,
+    /// True when the raw diff line ended with `\r\n` (CRLF).
+    pub crlf: bool,
     /// Line number in the new file (context and added lines).
     pub new_no: usize,
     /// Line number in the old file (context and removed lines).
@@ -341,6 +343,10 @@ pub struct FileDiff {
     pub names: SectionNames,
     /// The old blob id of an `index <old>..<new>` line (lowercase hex, possibly abbreviated).
     pub index_old: Option<String>,
+    /// True when `\ No newline at end of file` closed the old side.
+    pub old_no_newline: bool,
+    /// True when `\ No newline at end of file` closed the new side.
+    pub new_no_newline: bool,
     /// Opened by `diff --git` (else a traditional `---`/`+++` section).
     git: bool,
     new_file_mode: bool,
@@ -1091,6 +1097,8 @@ impl Parser {
             self.anomaly(Anomaly::UnexpectedLine { line: line_no });
         }
         if let Some(mut f) = self.cur.take() {
+            f.old_no_newline = self.eof_old;
+            f.new_no_newline = self.eof_new;
             f.finish(line_no);
             self.files.push(f);
         }
@@ -1362,7 +1370,7 @@ impl Parser {
     }
 
     /// A content line of an open hunk.
-    fn hunk_line(&mut self, line_no: usize, line: &str) -> bool {
+    fn hunk_line(&mut self, line_no: usize, line: &str, crlf: bool) -> bool {
         let first = line.as_bytes().first().copied();
         let (kind, text) = match first {
             Some(b' ') => (LineKind::Context, &line[1..]),
@@ -1405,6 +1413,7 @@ impl Parser {
         let hl = HunkLine {
             kind,
             text: text.to_string(),
+            crlf,
             new_no: if kind == LineKind::Removed {
                 0
             } else {
@@ -1506,9 +1515,9 @@ impl Parser {
 
     /// Process one line. Returns `Ok(true)` when the line must be processed again in the new
     /// state (it ended the previous construct and may begin the next).
-    fn step(&mut self, line_no: usize, line: &str) -> Result<bool, Abort> {
+    fn step(&mut self, line_no: usize, line: &str, crlf: bool) -> Result<bool, Abort> {
         if self.state == State::Hunk {
-            if self.hunk_line(line_no, line) {
+            if self.hunk_line(line_no, line, crlf) {
                 return Ok(false);
             }
             // A non-content line before the header's counts are met: the hunk is short.
@@ -1698,10 +1707,13 @@ pub fn parse_unified_diff(
         }
         // CRLF: strip exactly one trailing `\r`. Any other `\r` stays in the text and the
         // scanners split on it (threat T6: CR-split lines are scanned in every segment).
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (line, crlf) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
         // A line is re-processed at most a few times (each pass changes the state).
         let mut passes = 0;
-        while p.step(line_no, line)? {
+        while p.step(line_no, line, crlf)? {
             passes += 1;
             if passes > 4 {
                 p.anomaly(Anomaly::UnexpectedLine { line: line_no });
@@ -1722,39 +1734,66 @@ pub fn parse_unified_diff(
     })
 }
 
-/// Apply a file's hunks to `pre` (forward). `None` when context or removed lines disagree.
+/// Apply a file's hunks to `pre` (forward), producing exact post-image bytes matching
+/// `git apply` (preserving CRLF and `\ No newline at end of file`). `None` when context or
+/// removed lines disagree.
 pub fn apply_forward(pre: &str, file: &FileDiff) -> Option<String> {
-    let pre_lines: Vec<&str> = split_text_lines(pre);
-    let mut out: Vec<String> = Vec::with_capacity(pre_lines.len() + 16);
-    let mut cursor = 0usize; // index into pre_lines
+    let pre_has_nl = pre.ends_with('\n');
+    let pre_raw: Vec<&str> = if pre.is_empty() {
+        Vec::new()
+    } else {
+        pre.strip_suffix('\n').unwrap_or(pre).split('\n').collect()
+    };
+    let mut out: Vec<String> = Vec::with_capacity(pre_raw.len() + 16);
+    let mut cursor = 0usize; // index into pre_raw
     for h in &file.hunks {
         let start = if h.old_len == 0 {
             h.old_start
         } else {
             h.old_start.checked_sub(1)?
         };
-        if start < cursor || start > pre_lines.len() {
+        if start < cursor || start > pre_raw.len() {
             return None;
         }
-        out.extend(pre_lines[cursor..start].iter().map(|s| (*s).to_string()));
+        out.extend(pre_raw[cursor..start].iter().map(|s| (*s).to_string()));
         cursor = start;
         for l in &h.lines {
             match l.kind {
                 LineKind::Context | LineKind::Removed => {
-                    if pre_lines.get(cursor).copied()? != l.text {
+                    let raw = *pre_raw.get(cursor)?;
+                    if raw.strip_suffix('\r').unwrap_or(raw) != l.text {
                         return None;
                     }
                     if l.kind == LineKind::Context {
-                        out.push(l.text.clone());
+                        out.push(raw.to_string());
                     }
                     cursor += 1;
                 }
-                LineKind::Added => out.push(l.text.clone()),
+                LineKind::Added => {
+                    if l.crlf {
+                        out.push(format!("{}\r", l.text));
+                    } else {
+                        out.push(l.text.clone());
+                    }
+                }
             }
         }
     }
-    out.extend(pre_lines[cursor..].iter().map(|s| (*s).to_string()));
-    Some(out.join("\n"))
+    let touched_eof = cursor == pre_raw.len();
+    out.extend(pre_raw[cursor..].iter().map(|s| (*s).to_string()));
+    if out.is_empty() {
+        return Some(String::new());
+    }
+    let has_nl = if !touched_eof {
+        pre_has_nl
+    } else {
+        !file.new_no_newline
+    };
+    let mut joined = out.join("\n");
+    if has_nl {
+        joined.push('\n');
+    }
+    Some(joined)
 }
 
 /// True when `post` already contains every hunk's new side at its stated position (the

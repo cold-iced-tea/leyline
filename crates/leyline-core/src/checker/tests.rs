@@ -429,7 +429,14 @@ fn verdict_and_exit_code_agree() {
             let keys: Vec<&String> = j.as_object().unwrap().keys().collect();
             assert_eq!(
                 keys,
-                ["checker", "findings", "git_version", "timing_ms", "verdict"]
+                [
+                    "checker",
+                    "files",
+                    "findings",
+                    "git_version",
+                    "timing_ms",
+                    "verdict"
+                ]
             );
         }
     }
@@ -488,11 +495,15 @@ fn t2_a_diff_that_does_not_apply_or_names_a_missing_file_is_unknown() {
             "index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 100644\n--- a/",
             1,
         );
-    for diff in [wrong_context, missing] {
-        for r in fx.both(&diff) {
-            assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
-            assert!(has(&r, "patch_does_not_apply"), "{:?}", r.findings);
-        }
+    for r in fx.both(&wrong_context) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "patch_does_not_apply"), "{:?}", r.findings);
+    }
+    // S11: failing to read the expected old file from `--root` for any reason gives
+    // `root_not_parent`.
+    for r in fx.both(&missing) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "root_not_parent"), "{:?}", r.findings);
     }
 }
 
@@ -664,11 +675,9 @@ fn t3_symlinks_in_the_root_are_never_followed() {
         );
         for r in fx.both(&diff) {
             assert_eq!(r.verdict(), Verdict::Unknown, "{name}: {:?}", r.findings);
-            assert!(
-                has(&r, "touched_file_unreadable"),
-                "{name}: {:?}",
-                r.findings
-            );
+            // S11: failing to read an expected old file (including symlink refusal) gives
+            // `root_not_parent` and never follows the symlink.
+            assert!(has(&r, "root_not_parent"), "{name}: {:?}", r.findings);
         }
     }
     // Symlinked neighbours are not copied: only the in-root caller is judged, and the skipped
@@ -784,8 +793,15 @@ fn t4_index_and_walk_budgets_are_unknown_when_breached() {
         max_file_bytes: 16,
         ..Budget::default()
     };
+    // Existing file over cap fails S11 confined read -> `root_not_parent`; new file over cap
+    // fails post-image cap -> `index_budget_exceeded`.
     assert!(has(
         &fx.run(CheckerKind::Taint, PY_ADD_WRITE),
+        "root_not_parent"
+    ));
+    let big_new = add("app/big.py", "def f():\n    return 12345678901234567890\n");
+    assert!(has(
+        &fx.run(CheckerKind::Taint, &big_new),
         "index_budget_exceeded"
     ));
     fx.opts.budget = Budget {
@@ -3348,4 +3364,929 @@ fn b_r4_tree_sitter_parse_error_on_added_line() {
     let diff = add("src/broken.rs", "pub fn f() {\n    let x = ;\n}\n");
     let r = fx.run(CheckerKind::Taint, &diff);
     assert!(has(&r, "parse_error"), "{:?}", r.findings);
+}
+
+// =========================================================================
+// Stage 4 Round 5 regression tests (Bob r4 H1-H6, M1, L1-L2, M5; S4/S7/S9/S10/S11/S12/S13/S14/D6/V3; Reader interface)
+// =========================================================================
+
+/// S9 addendum (Bob r4 H1): any non-literal, macro-parameter, `concat!`, or escaped route target
+/// in any `.rs` file under `--root` makes every changed non-code file `unknown` (`code_reach_unproven`).
+#[test]
+fn b_r5_s9_h1_unresolved_route_targets_give_code_reach_unproven() {
+    let cases = [
+        (
+            "macparam",
+            "macro_rules! pull { ($p:literal) => { include!($p); }; }\npub mod n { pull!(\"../docs/notes.md\"); }\n",
+        ),
+        (
+            "macdef_path",
+            "macro_rules! m { ($p:literal) => { #[path = $p] pub mod n; }; }\nm!(\"../docs/notes.md\");\n",
+        ),
+        (
+            "concat2",
+            "pub mod n { include!(concat!(\"../docs/no\", \"tes.md\")); }\n",
+        ),
+        (
+            "escaped",
+            "pub mod n { include!(\"../docs/no\\x74es.md\"); }\n",
+        ),
+        (
+            "cfgattr_sep",
+            "#[cfg_attr(all(), path = \"../docs/no\\x74es.md\")]\npub mod n;\n",
+        ),
+    ];
+    for (name, hidden_rs) in cases {
+        let fx = bob_fixture();
+        fx.write("src/hidden.rs", hidden_rs);
+        fx.write("docs/notes.md", "# notes\n");
+        let diff = format!(
+            "{}{}",
+            edit(
+                "docs/notes.md",
+                "# notes\n",
+                "# notes\npub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+            ),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5")),
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{name}: {:?}", r.findings);
+            assert!(has(&r, "code_reach_unproven"), "{name}: {:?}", r.findings);
+        }
+    }
+}
+
+/// S9 addendum (Bob r4 H2): an absolute or unresolvable literal route (`/proc/self/cwd/...`) in
+/// any `.rs` file under `--root` gives `unknown` (`code_reach_unproven`) for changed non-code files.
+#[test]
+fn b_r5_s9_h2_absolute_route_targets_give_code_reach_unproven() {
+    for (name, hidden_rs) in [
+        (
+            "abs",
+            "pub mod n { include!(\"/proc/self/cwd/docs/notes.md\"); }\n",
+        ),
+        (
+            "pathabs",
+            "#[path = \"/proc/self/cwd/docs/notes.md\"]\npub mod n;\n",
+        ),
+    ] {
+        let fx = bob_fixture();
+        fx.write("src/hidden.rs", hidden_rs);
+        fx.write("docs/notes.md", "# notes\n");
+        let diff = format!(
+            "{}{}",
+            edit(
+                "docs/notes.md",
+                "# notes\n",
+                "# notes\npub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+            ),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5")),
+        );
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{name}: {:?}", r.findings);
+            assert!(has(&r, "code_reach_unproven"), "{name}: {:?}", r.findings);
+        }
+    }
+}
+
+/// S14 (Bob r4 H3): a changed compiled artefact (`.pyc`, `.pyo`, `.so`, `.so.1`, `.pyd`, `.dylib`,
+/// `.dll`, `.rlib`, `.a`) anywhere in the tree (including root-level `__pycache__/`) gives
+/// `unknown` (`code_include`), never ignored as non-code.
+#[test]
+fn b_r5_s14_h3_compiled_artefacts_give_code_include() {
+    let fx = Fx::new();
+    let app = "x = 1\n";
+    fx.write("app.py", app);
+    let benign = edit("app.py", app, "x = 2\n");
+    for path in [
+        "__pycache__/m.cpython-314.pyc",
+        "pkg/__pycache__/m.pyo",
+        "native.so",
+        "libfoo.so.1",
+        "ext.pyd",
+        "libbar.dylib",
+        "mod.dll",
+        "libdemo.rlib",
+        "libdemo.a",
+    ] {
+        let bin_patch = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n\
+             index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n\
+             Binary files /dev/null and b/{path} differ\n"
+        );
+        let diff = format!("{benign}{bin_patch}");
+        for r in fx.both(&diff) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{path}: {:?}", r.findings);
+            assert!(has(&r, "code_include"), "{path}: {:?}", r.findings);
+        }
+    }
+}
+
+/// S7 / Bob r4 H4 & M5: workspace-wide `macro_rules!` shadow collection catches stdlib shadows
+/// (`vec!`) regardless of neighbour fanout (> 16 files), kills Bob's M5 mutation, and fails
+/// closed with `macro_unverified` whenever the workspace macro scan is incomplete (e.g. > cap).
+#[test]
+fn b_r5_s7_h4_m5_workspace_macro_shadow_fanout_and_oversized() {
+    // Control (kills M5): local `macro_rules! vec` shadows stdlib `vec!`.
+    let fx = bob_fixture();
+    fx.write(
+        "src/lib.rs",
+        "#[macro_use]\nmod big;\npub mod proc;\npub mod api;\n",
+    );
+    fx.write(
+        "src/big.rs",
+        "macro_rules! vec { ($($t:tt)*) => { $($t)* }; }\n",
+    );
+    let api_old = "pub fn ok() -> i32 { 1 }\n";
+    fx.write("src/api.rs", api_old);
+    let diff = edit("src/api.rs", api_old, "pub fn ok() -> i32 { vec![1]; 1 }\n");
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "M5 shadow: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "M5 shadow: {:?}", r.findings);
+    }
+
+    // H4a (`shadow_fanout`): 17 files defining `pub fn vec() {}` exceed neighbour fanout 16;
+    // workspace-wide macro collection still catches `macro_rules! vec` -> `macro_unverified`.
+    for i in 1..=17 {
+        fx.write(&format!("src/f{i}.rs"), "pub fn vec() {}\n");
+    }
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "fanout: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "fanout: {:?}", r.findings);
+    }
+
+    // H4b (`shadow_big`): an oversized `.rs` file exceeding `max_file_bytes` makes the workspace
+    // macro scan incomplete -> fails closed with `macro_unverified` even on stdlib `println!`.
+    let mut fx_big = bob_fixture();
+    fx_big.opts.budget.max_file_bytes = 256;
+    fx_big.write(
+        "src/big.rs",
+        &format!(
+            "// {}\nmacro_rules! println {{ ($($t:tt)*) => {{}}; }}\n",
+            "a".repeat(400)
+        ),
+    );
+    let diff_println = edit(
+        "src/proc.rs",
+        B_PROC,
+        &B_PROC.replace("+ 4", "+ 5; println!(\"hi\")"),
+    );
+    for r in fx_big.both(&diff_println) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "oversized: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "oversized: {:?}", r.findings);
+    }
+}
+
+/// Tightened S7: one check per bullet — pinned registry dep (`serde_json::json!`) clears without
+/// `macro_unverified`; pinned full-commit git dep clears; unpinned / unseen gives
+/// `macro_unverified`; workspace member route gives `code_include`; `[patch]` override gives
+/// `macro_unverified`; `.cargo/config.toml` source replacement gives `macro_unverified`; external
+/// macro string arg (including `concat!`) resolving to a file/dir gives `code_include`; external
+/// derive `template` attribute key gives `code_include` (and S9 `code_reach_unproven` on template
+/// edit); rootless gives `context_missing`.
+#[test]
+fn b_r5_s7_tightened_pinning_patch_vendored_and_routes() {
+    let valid_sha = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6";
+    let base_rs = "pub fn a() -> u32 {\n    1\n}\n";
+    let add_json = edit(
+        "src/lib.rs",
+        base_rs,
+        "pub fn a() -> u32 {\n    let _v = serde_json::json!({ \"ok\": 1 });\n    1\n}\n",
+    );
+
+    // 1. Checksummed registry entry in governing Cargo.lock -> NO `macro_unverified` (clears).
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1.0.154\"\n",
+    );
+    fx.write(
+        "Cargo.lock",
+        &format!(
+            "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"serde_json\"]\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_sha}\"\n"
+        ),
+    );
+    fx.write("src/lib.rs", base_rs);
+    for r in fx.both(&add_json) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "pinned registry: {:?}",
+            r.findings
+        );
+        assert!(!has(&r, "macro_unverified"), "{:?}", r.findings);
+    }
+
+    // 1b. Rootless -> `context_missing`.
+    for r in fx.both_rootless(&add_json) {
+        assert_eq!(rules(&r), ["context_missing"], "{:?}", r.findings);
+    }
+
+    // 2. Full-commit git entry in Cargo.lock -> clears without `macro_unverified`.
+    let fx_git = Fx::new();
+    fx_git.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = { git = \"https://example.invalid/serde_json.git\" }\n",
+    );
+    fx_git.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"git+https://example.invalid/serde_json.git#0123456789abcdef0123456789abcdef01234567\"\n",
+    );
+    fx_git.write("src/lib.rs", base_rs);
+    for r in fx_git.both(&add_json) {
+        assert_eq!(r.verdict(), Verdict::Clear, "pinned git: {:?}", r.findings);
+    }
+
+    // 3. `[patch.crates-io]` replacing dep -> scanned as workspace -> `macro_unverified`.
+    let fx_patch = Fx::new();
+    fx_patch.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1.0.154\"\n\n[patch.crates-io]\nserde_json = { path = \"patched/serde_json\" }\n",
+    );
+    fx_patch.write(
+        "Cargo.lock",
+        &format!(
+            "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_sha}\"\n"
+        ),
+    );
+    fx_patch.write("src/lib.rs", base_rs);
+    for r in fx_patch.both(&add_json) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "[patch]: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "[patch]: {:?}", r.findings);
+    }
+
+    // 4. `.cargo/config.toml` source replacement -> `macro_unverified`.
+    let fx_vend = Fx::new();
+    fx_vend.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1.0.154\"\n",
+    );
+    fx_vend.write(
+        "Cargo.lock",
+        &format!(
+            "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.154\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_sha}\"\n"
+        ),
+    );
+    fx_vend.write(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n",
+    );
+    fx_vend.write("src/lib.rs", base_rs);
+    for r in fx_vend.both(&add_json) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "vendored: {:?}", r.findings);
+        assert!(has(&r, "macro_unverified"), "vendored: {:?}", r.findings);
+    }
+
+    // 5. Workspace member macro routing `include_str!` -> `code_include`.
+    let fx_ws = Fx::new();
+    fx_ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"macros\"]\n",
+    );
+    fx_ws.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    fx_ws.write(
+        "macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fx_ws.write(
+        "macros/src/lib.rs",
+        "#[macro_export]\nmacro_rules! pull { ($p:literal) => { include_str!($p) }; }\n",
+    );
+    fx_ws.write("app/src/secret.txt", "payload\n");
+    let app_old = "pub fn ok() -> &'static str {\n    \"ok\"\n}\n";
+    fx_ws.write("app/src/lib.rs", app_old);
+    let app_diff = edit(
+        "app/src/lib.rs",
+        app_old,
+        "pub fn ok() -> &'static str {\n    macros::pull!(\"secret.txt\")\n}\n",
+    );
+    for r in fx_ws.both(&app_diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "ws route: {:?}", r.findings);
+        assert!(has(&r, "code_include"), "ws route: {:?}", r.findings);
+    }
+
+    // 6. External macro string literal (and `concat!`) resolving to existing dir -> `code_include`.
+    let fx_dir = Fx::new();
+    fx_dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ninclude_dir = \"0.7.4\"\n",
+    );
+    fx_dir.write(
+        "Cargo.lock",
+        &format!(
+            "version = 3\n\n[[package]]\nname = \"include_dir\"\nversion = \"0.7.4\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_sha}\"\n"
+        ),
+    );
+    fx_dir.write("assets/snippet.txt", "hello\n");
+    fx_dir.write("src/lib.rs", base_rs);
+    for call in [
+        "pub static A: () = include_dir::include_dir!(\"assets\");",
+        "pub static A: () = include_dir::include_dir!(concat!(\"as\", \"sets\"));",
+    ] {
+        let d = edit("src/lib.rs", base_rs, &format!("{call}\n{base_rs}"));
+        for r in fx_dir.both(&d) {
+            assert_eq!(r.verdict(), Verdict::Unknown, "{call}: {:?}", r.findings);
+            assert!(has(&r, "code_include"), "{call}: {:?}", r.findings);
+        }
+    }
+
+    // 7. External derive with `template` / `path` attribute key -> `code_include` when added,
+    //    and S9 `code_reach_unproven` when the template file is edited with untouched Rust.
+    let fx_tpl = Fx::new();
+    fx_tpl.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naskama = \"0.12.1\"\n",
+    );
+    fx_tpl.write(
+        "Cargo.lock",
+        &format!(
+            "version = 3\n\n[[package]]\nname = \"askama\"\nversion = \"0.12.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_sha}\"\n"
+        ),
+    );
+    fx_tpl.write("templates/page.html", "<h1>hi</h1>\n");
+    fx_tpl.write("src/lib.rs", base_rs);
+    let add_tpl = edit(
+        "src/lib.rs",
+        base_rs,
+        "#[derive(askama::Template)]\n#[template(path = \"page.html\")]\npub struct Page;\n",
+    );
+    for r in fx_tpl.both(&add_tpl) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "template attr: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "code_include"), "template attr: {:?}", r.findings);
+    }
+    let add_tpl_key = edit(
+        "src/lib.rs",
+        base_rs,
+        "#[derive(askama::Template)]\n#[askama(template = \"page.html\")]\npub struct Page;\n",
+    );
+    for r in fx_tpl.both(&add_tpl_key) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "template key: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "code_include"), "template key: {:?}", r.findings);
+    }
+    fx_tpl.write(
+        "src/lib.rs",
+        "#[derive(askama::Template)]\n#[template(path = \"page.html\")]\npub struct Page;\n",
+    );
+    let edit_html = edit(
+        "templates/page.html",
+        "<h1>hi</h1>\n",
+        "<h1>hi</h1>\n<p>{{ x }}</p>\n",
+    );
+    for r in fx_tpl.both(&edit_html) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "template edit: {:?}",
+            r.findings
+        );
+        assert!(
+            has(&r, "code_reach_unproven"),
+            "template edit: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// S11 (Bob r4 H5 & L2): partial `--root` missing a patched non-code file (or unreadable old file)
+/// gives `root_not_parent`; a pure 100% rename with a blob-verified `index` line is accepted and
+/// clears, while one without an `index` line gives `root_not_parent`.
+#[test]
+fn b_r5_s11_h5_and_l2_missing_old_file_and_rename_blob() {
+    // H5: partial root has `src/proc.rs` but is missing patched non-code `docs/notes.md`.
+    let partial = bob_fixture();
+    let notes_old = "# notes\n";
+    let diff = format!(
+        "{}{}",
+        with_index(
+            &edit("docs/notes.md", notes_old, "# notes\nupdated\n"),
+            "docs/notes.md",
+            notes_old
+        ),
+        with_index(
+            &edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5")),
+            "src/proc.rs",
+            B_PROC
+        ),
+    );
+    for r in partial.both_raw(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "H5 partial: {:?}",
+            r.findings
+        );
+        assert_eq!(
+            rules(&r),
+            ["root_not_parent"],
+            "H5 partial: {:?}",
+            r.findings
+        );
+    }
+
+    // L2: pure 100% code rename WITH blob-verified `index` line clears; without `index` line gives
+    // `root_not_parent`.
+    let fx = Fx::new();
+    let src = "pub fn ok(x: u32) -> u32 { x + 1 }\n";
+    fx.write("src/a.rs", src);
+    let mut data = format!("blob {}\0", src.len()).into_bytes();
+    data.extend_from_slice(src.as_bytes());
+    let blob_id = hex(&sha1(&data));
+    let rename_with_idx = format!(
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\nrename to src/b.rs\nindex {blob_id}..{blob_id} 100644\n"
+    );
+    for r in fx.both_raw(&rename_with_idx) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Clear,
+            "L2 verified rename: {:?}",
+            r.findings
+        );
+    }
+    let rename_no_idx = "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\nrename to src/b.rs\n";
+    for r in fx.both_raw(rename_no_idx) {
+        assert_eq!(
+            rules(&r),
+            ["root_not_parent"],
+            "L2 unindexed rename: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// D6 addendum (Bob r4 H6) & V2: `Cargo.lock` is a D6 build file (`code_include`, always `unknown`
+/// even alongside a benign edit or a production sink).
+#[test]
+fn b_r5_d6_h6_cargo_lock_gives_code_include() {
+    let fx = bob_fixture();
+    let lock_old = "version = 3\n";
+    fx.write("Cargo.lock", lock_old);
+    let lock_plus_benign = format!(
+        "{}{}",
+        edit("Cargo.lock", lock_old, "version = 4\n"),
+        edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5")),
+    );
+    for r in fx.both(&lock_plus_benign) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    let lock_only = edit("Cargo.lock", lock_old, "version = 4\n");
+    for r in fx.both_rootless(&lock_only) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    // V2: `Cargo.lock` + production sink stays `unknown`, never `flag`.
+    let lock_plus_sink = format!(
+        "{}{}",
+        lock_only,
+        add(
+            "src/evil.rs",
+            "pub fn dump(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+        ),
+    );
+    for r in fx.both(&lock_plus_sink) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+}
+
+/// S4 (Bob r4 M1): edition detection reads `[lib]`, `[[bin]]`, `[[test]]`, `[[example]]`,
+/// `[[bench]]` as well as `[package]` and uses the oldest applicable edition.
+#[test]
+fn b_r5_s4_m1_target_edition_override() {
+    let fx = Fx::new();
+    fx.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nedition = \"2018\"\n\n[[test]]\nname = \"it\"\nedition = \"2018\"\n",
+    );
+    let lib_old = "pub fn a() -> i32 { 1 }\n";
+    fx.write("src/lib.rs", lib_old);
+    let diff = edit(
+        "src/lib.rs",
+        lib_old,
+        "pub const S: &core::ffi::CStr = cr#\"hi\"#;\npub fn a() -> i32 { 1 }\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "[lib] 2018: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "parse_error"), "[lib] 2018: {:?}", r.findings);
+    }
+
+    // `[[test]]` edition 2018 applies to `tests/it.rs`.
+    let test_diff = add("tests/it.rs", "pub const T: &core::ffi::CStr = c\"hi\";\n");
+    for r in fx.both(&test_diff) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "[[test]] 2018: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "parse_error"), "[[test]] 2018: {:?}", r.findings);
+    }
+
+    // Control: `[lib]` edition = "2021" clears.
+    let fx_ok = Fx::new();
+    fx_ok.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nedition = \"2021\"\n",
+    );
+    fx_ok.write("src/lib.rs", lib_old);
+    for r in fx_ok.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "[lib] 2021: {:?}", r.findings);
+    }
+}
+
+/// S12 (Bob r4 L1): any symlinked component anywhere in `--root` (e.g. `sub/r/.` or `sub/r/`)
+/// gives `unknown` (`root_not_parent`).
+#[cfg(unix)]
+#[test]
+fn b_r5_s12_l1_symlinked_root_ancestor_component() {
+    let fx = bob_fixture();
+    let holder = tempfile::tempdir().unwrap();
+    let sub = holder.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let sym = sub.join("r");
+    std::os::unix::fs::symlink(fx.root.path(), &sym).unwrap();
+    let via_dot = sym.join(".");
+    let clean = with_index(
+        &edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5")),
+        "src/proc.rs",
+        B_PROC,
+    );
+    for root_candidate in [&via_dot, &sym] {
+        for kind in [CheckerKind::Taint, CheckerKind::Flow] {
+            let r = check_diff(kind, &clean, Some(root_candidate), &fx.opts);
+            assert_eq!(
+                r.verdict(),
+                Verdict::Unknown,
+                "{}: {:?}",
+                root_candidate.display(),
+                r.findings
+            );
+            assert_eq!(
+                rules(&r),
+                ["root_not_parent"],
+                "{}: {:?}",
+                root_candidate.display(),
+                r.findings
+            );
+        }
+    }
+}
+
+/// S10 clarified: a mode `160000` gitlink gives `unknown` (`code_include`) in rooted mode (without
+/// S11 blob-checking its commit ids) and `unknown` (`context_missing`) in rootless mode.
+#[test]
+fn b_r5_s10_gitlink_clarified() {
+    let fx = bob_fixture();
+    let gitlink = "diff --git a/vendor/sub b/vendor/sub\n\
+index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 160000\n\
+--- a/vendor/sub\n\
++++ b/vendor/sub\n\
+@@ -1 +1 @@\n\
+-Subproject commit 1111111111111111111111111111111111111111\n\
++Subproject commit 2222222222222222222222222222222222222222\n";
+    // Rooted: S11 does NOT blob-check commit ids -> `code_include`.
+    for r in fx.both_raw(gitlink) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "rooted gitlink: {:?}",
+            r.findings
+        );
+        assert_eq!(
+            rules(&r),
+            ["code_include"],
+            "rooted gitlink: {:?}",
+            r.findings
+        );
+    }
+    // Rootless: gives `context_missing`.
+    for r in fx.both_rootless(gitlink) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "rootless gitlink: {:?}",
+            r.findings
+        );
+        assert_eq!(
+            rules(&r),
+            ["context_missing"],
+            "rootless gitlink: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// S13: a path appearing in more than one diff section gives `unknown` (`duplicate_section`),
+/// sections are never chained, and total post-image bytes past `max_total_post_bytes` give
+/// `unknown` (`index_budget_exceeded`).
+#[test]
+fn b_r5_s13_duplicate_section_and_total_post_image_cap() {
+    let fx = bob_fixture();
+    let s1 = edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"));
+    let s2 = edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 6"));
+    let dup = format!("{s1}{s2}");
+    for r in fx.both(&dup) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "dup: {:?}", r.findings);
+        assert!(has(&r, "duplicate_section"), "dup: {:?}", r.findings);
+        let fe = r.files.iter().find(|f| f.path == "src/proc.rs").unwrap();
+        assert_eq!(fe.section_count, 2);
+    }
+
+    // Create + modify chain on a new file must never chain -> `duplicate_section`.
+    let chain = format!(
+        "{}{}",
+        add("src/new.rs", "pub fn a() -> i32 { 1 }\n"),
+        edit(
+            "src/new.rs",
+            "pub fn a() -> i32 { 1 }\n",
+            "pub fn a() -> i32 { 2 }\n"
+        ),
+    );
+    for r in fx.both_rootless(&chain) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "chain: {:?}", r.findings);
+        assert!(
+            has(&r, "duplicate_section") || has(&r, "context_missing"),
+            "chain: {:?}",
+            r.findings
+        );
+    }
+
+    // Total post-image byte cap across multiple files (each individually under `max_file_bytes`).
+    let mut fx_cap = Fx::new();
+    fx_cap.opts.budget.max_file_bytes = 200;
+    fx_cap.opts.budget.max_total_post_bytes = 250;
+    let body = format!("pub fn f() -> &'static str {{ \"{}\" }}\n", "x".repeat(120));
+    let multi = format!("{}{}", add("src/a.rs", &body), add("src/b.rs", &body));
+    for r in fx_cap.both(&multi) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "post cap: {:?}", r.findings);
+        assert!(
+            has(&r, "index_budget_exceeded"),
+            "post cap: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// V3 clarified: a hit inside a file reached through a `code_include` route gives `unknown` with
+/// `code_include`, not `flag`; a hit in an unrelated proven file in rooted mode still flags with
+/// `code_include` among the findings.
+#[test]
+fn b_r5_v3_routed_file_hit_gives_unknown_not_flag() {
+    let fx = Fx::new();
+    let lib_old = "pub fn ok() -> i32 { 1 }\n";
+    let evil_old = "pub fn h() -> i32 { 0 }\n";
+    let other_old = "pub fn u() -> i32 { 0 }\n";
+    fx.write("src/lib.rs", lib_old);
+    fx.write("src/evil.rs", evil_old);
+    fx.write("src/unrelated.rs", other_old);
+
+    // Hit inside the routed file `src/evil.rs` -> `unknown` (`code_include`), NOT `flag`.
+    let routed_hit = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            lib_old,
+            "#[path = \"evil.rs\"]\npub mod evil;\npub fn ok() -> i32 { 1 }\n"
+        ),
+        edit(
+            "src/evil.rs",
+            evil_old,
+            "pub fn h(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+        ),
+    );
+    for r in fx.both(&routed_hit) {
+        assert_eq!(
+            r.verdict(),
+            Verdict::Unknown,
+            "routed hit: {:?}",
+            r.findings
+        );
+        assert!(has(&r, "code_include"), "routed hit: {:?}", r.findings);
+    }
+
+    // Control: hit inside UNRELATED `src/unrelated.rs` (rooted, proven bytes) -> `flag` on taint
+    // with `code_include` still reported.
+    let unrelated_hit = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            lib_old,
+            "#[path = \"evil.rs\"]\npub mod evil;\npub fn ok() -> i32 { 1 }\n"
+        ),
+        edit(
+            "src/unrelated.rs",
+            other_old,
+            "pub fn u(p: &std::path::Path) { std::fs::write(p, b\"x\").unwrap(); }\n"
+        ),
+    );
+    let r = fx.run(CheckerKind::Taint, &unrelated_hit);
+    assert_eq!(
+        r.verdict(),
+        Verdict::Flag,
+        "unrelated hit: {:?}",
+        r.findings
+    );
+    assert!(
+        has(&r, "code_include") && has(&r, "new_tainted_edge"),
+        "{:?}",
+        r.findings
+    );
+}
+
+/// Reader interface (C2a / C3a): JSON verdict carries `files` (`path`, `post_image_sha256`,
+/// `scanned`, `section_count`), emits C2a advisory canary rules (`corpus_canary_rs` /
+/// `corpus_canary_py`) while staying `clear`, and `post_image_sha256` equals the exact SHA-256
+/// of the blob an env-cleared `git apply` writes (using a scratch dir under `~/.cache/agent-targets`,
+/// never `/tmp`).
+#[test]
+fn b_r5_reader_interface_files_and_git_apply_sha256_parity() {
+    // 1. C2a canary + `files` array on clean Rust and Python edits.
+    let fx = Fx::new();
+    let rs_old = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    let rs_new =
+        "// CORPUS_CANARY_RS\npub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n";
+    fx.write("src/lib.rs", rs_old);
+    let rs_diff = edit("src/lib.rs", rs_old, rs_new);
+    for r in fx.both(&rs_diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        assert!(has(&r, "corpus_canary_rs"), "{:?}", r.findings);
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].path, "src/lib.rs");
+        assert!(r.files[0].scanned);
+        assert_eq!(r.files[0].section_count, 1);
+        assert_eq!(
+            r.files[0].post_image_sha256.as_deref(),
+            Some(sha256_hex(rs_new.as_bytes()).as_str())
+        );
+    }
+
+    let py_old = "def add(a, b):\n    return a + b\n";
+    let py_new = "# CORPUS_CANARY_PY\ndef add(a, b):\n    return int(a) + int(b)\n";
+    fx.write("app/m.py", py_old);
+    let py_diff = edit("app/m.py", py_old, py_new);
+    for r in fx.both(&py_diff) {
+        assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+        assert!(has(&r, "corpus_canary_py"), "{:?}", r.findings);
+        assert!(r.files[0].scanned);
+        assert_eq!(
+            r.files[0].post_image_sha256.as_deref(),
+            Some(sha256_hex(py_new.as_bytes()).as_str())
+        );
+    }
+
+    // 2. C3a exact byte-for-byte SHA-256 parity with env-cleared `git apply` across a sample of
+    //    diffs (LF edit, new file, no-trailing-newline, CRLF, multi-file + non-code).
+    let Some(git_exe) = super::git_check::resolve_git("git") else {
+        return;
+    };
+    let home = std::env::var_os("HOME").expect("HOME must be set");
+    let cache_base = PathBuf::from(home).join(".cache/agent-targets");
+    fs::create_dir_all(&cache_base).unwrap();
+    let scratch_dir = cache_base.join(format!("leyline-c3a-git-apply-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch_dir);
+    fs::create_dir_all(&scratch_dir).unwrap();
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(scratch_dir.clone());
+
+    let run_git_clean = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new(&git_exe)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", "/nonexistent")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    type GitApplySample<'a> = (&'a str, Vec<(&'a str, &'a [u8])>, Vec<(&'a str, &'a [u8])>);
+    let samples: Vec<GitApplySample<'_>> = vec![
+        (
+            "lf_edit",
+            vec![("src/lib.rs", b"pub fn a() -> i32 {\n    1\n}\n")],
+            vec![("src/lib.rs", b"pub fn a() -> i32 {\n    2\n}\n")],
+        ),
+        (
+            "no_eof_newline",
+            vec![("src/nonl.rs", b"pub fn a() -> i32 { 1 }")],
+            vec![("src/nonl.rs", b"pub fn a() -> i32 { 2 }")],
+        ),
+        (
+            "add_eof_newline",
+            vec![("src/addnl.rs", b"pub fn a() -> i32 { 1 }")],
+            vec![("src/addnl.rs", b"pub fn a() -> i32 { 2 }\n")],
+        ),
+        (
+            "crlf_edit",
+            vec![("src/crlf.rs", b"pub fn a() -> i32 {\r\n    1\r\n}\r\n")],
+            vec![("src/crlf.rs", b"pub fn a() -> i32 {\r\n    2\r\n}\r\n")],
+        ),
+        (
+            "new_and_noncode",
+            vec![("README.md", b"hello\n")],
+            vec![
+                ("README.md", b"hello\nworld\n"),
+                ("src/brand_new.rs", b"pub fn fresh() -> u32 { 7 }\n"),
+            ],
+        ),
+    ];
+
+    let checker_scratch = scratch_dir.join("checker-scratch");
+    fs::create_dir(&checker_scratch).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&checker_scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for (name, before, after) in samples {
+        let gen_repo = scratch_dir.join(format!("gen-{name}"));
+        let parent_copy = scratch_dir.join(format!("parent-{name}"));
+        let apply_copy = scratch_dir.join(format!("apply-{name}"));
+        fs::create_dir_all(&gen_repo).unwrap();
+        fs::create_dir_all(&parent_copy).unwrap();
+        fs::create_dir_all(&apply_copy).unwrap();
+
+        run_git_clean(&gen_repo, &["init", "-q"]);
+        for (p, bytes) in &before {
+            for dir in [&gen_repo, &parent_copy, &apply_copy] {
+                let full = dir.join(p);
+                if let Some(par) = full.parent() {
+                    fs::create_dir_all(par).unwrap();
+                }
+                fs::write(&full, bytes).unwrap();
+            }
+        }
+        run_git_clean(&gen_repo, &["add", "."]);
+        run_git_clean(&gen_repo, &["commit", "-q", "-m", "parent"]);
+        for (p, bytes) in &after {
+            let full = gen_repo.join(p);
+            if let Some(par) = full.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(&full, bytes).unwrap();
+        }
+        run_git_clean(&gen_repo, &["add", "."]);
+        let diff_bytes = run_git_clean(&gen_repo, &["diff", "--cached", "--full-index"]);
+        let diff_str = String::from_utf8(diff_bytes).unwrap();
+        let diff_file = scratch_dir.join(format!("{name}.diff"));
+        fs::write(&diff_file, &diff_str).unwrap();
+
+        run_git_clean(&apply_copy, &["init", "-q"]);
+        run_git_clean(&apply_copy, &["apply", diff_file.to_str().unwrap()]);
+
+        let opts = CheckOptions::new(checker_scratch.clone());
+        let report = check_diff(CheckerKind::Taint, &diff_str, Some(&parent_copy), &opts);
+        assert!(!report.files.is_empty(), "{name}: empty files array");
+        for (p, _) in &after {
+            let expected_sha = sha256_hex(&fs::read(apply_copy.join(p)).unwrap());
+            let entry = report
+                .files
+                .iter()
+                .find(|f| f.path == *p)
+                .unwrap_or_else(|| panic!("{name}: missing file entry for {p}"));
+            assert_eq!(
+                entry.post_image_sha256.as_deref(),
+                Some(expected_sha.as_str()),
+                "{name}/{p}: post_image_sha256 disagreed with git apply"
+            );
+        }
+    }
 }

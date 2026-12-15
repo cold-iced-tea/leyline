@@ -93,11 +93,25 @@ impl Finding {
     }
 }
 
+/// Per-path scan & post-image inventory (Reader interface: C2a/C3a/S13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReport {
+    pub path: String,
+    /// Hex-encoded SHA-256 of the reconstructed post-image bytes, or `None` when not computed.
+    pub post_image_sha256: Option<String>,
+    /// True when this file was actually scanned by the checker's rules.
+    pub scanned: bool,
+    /// Number of diff sections referencing this path (S13: > 1 gives `duplicate_section`).
+    pub section_count: usize,
+}
+
 /// A finished checker report.
 #[derive(Debug, Clone)]
 pub struct CheckReport {
     pub checker: &'static str,
     pub findings: Vec<Finding>,
+    /// Per-path inventory of sections, post-image hashes, and scan status (Reader interface).
+    pub files: Vec<FileReport>,
     /// Findings past the per-kind cap that were counted but not collected.
     pub omitted: usize,
     pub timing_ms: u64,
@@ -118,6 +132,7 @@ impl CheckReport {
         CheckReport {
             checker,
             findings,
+            files: Vec::new(),
             omitted: 0,
             timing_ms: 0,
             git_version: None,
@@ -167,10 +182,23 @@ impl CheckReport {
                 "message": format!("{further} further findings omitted"),
             }));
         }
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": f.path,
+                    "post_image_sha256": f.post_image_sha256,
+                    "scanned": f.scanned,
+                    "section_count": f.section_count,
+                })
+            })
+            .collect();
         json!({
             "checker": self.checker,
             "verdict": self.verdict().as_str(),
             "findings": findings,
+            "files": files,
             "timing_ms": self.timing_ms,
             "git_version": self.git_version,
         })
@@ -180,7 +208,7 @@ impl CheckReport {
         serde_json::to_string(&self.to_json()).unwrap_or_else(|_| {
             // Serialization of plain strings/numbers cannot fail; stay fail-closed anyway.
             format!(
-                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"findings\":[],\"timing_ms\":0,\"git_version\":null}}",
+                "{{\"checker\":\"{}\",\"verdict\":\"unknown\",\"findings\":[],\"files\":[],\"timing_ms\":0,\"git_version\":null}}",
                 self.checker
             )
         })

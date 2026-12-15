@@ -632,17 +632,22 @@ fn run_diff_checker(
     if orth {
         return usage("emits the JSON checker verdict and cannot run under --orth");
     }
-    // S12: inspect `symlink_metadata(root)` before canonicalizing. A symlinked `--root` is not a
-    // usage error; it flows into `check_diff_bytes` and produces `unknown` (`root_not_parent`).
+    // S12: check every component of `--root` with `symlink_metadata` before canonicalising. A
+    // symlinked `--root` (or symlinked parent component) is not a usage error; it flows into
+    // `check_diff_bytes` and produces `unknown` (`root_not_parent`).
     let (check_root, canon_root_for_scratch): (Option<PathBuf>, Option<PathBuf>) = match root {
         None => (None, None),
+        Some(r) if leyline_core::checker::root_has_symlink_component(r) => {
+            let canon = r.canonicalize().ok();
+            (Some(r.to_path_buf()), canon)
+        }
         Some(r) => match fs::symlink_metadata(r) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let canon = r.canonicalize().ok();
                 (Some(r.to_path_buf()), canon)
             }
             Ok(meta) if meta.file_type().is_dir() => match r.canonicalize() {
-                Ok(c) if c.is_dir() => (Some(c.clone()), Some(c)),
+                Ok(c) if c.is_dir() => (Some(r.to_path_buf()), Some(c)),
                 _ => return usage("--root is not a readable directory"),
             },
             _ => return usage("--root is not a readable directory"),

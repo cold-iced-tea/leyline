@@ -35,6 +35,8 @@ pub struct Budget {
     pub max_index_files: usize,
     /// Most bytes copied into one side's scratch tree.
     pub max_index_bytes: usize,
+    /// S13: most total reconstructed post-image bytes across all sections in one diff.
+    pub max_total_post_bytes: usize,
     /// A name or stem found in more files than this selects no neighbours.
     pub max_name_fanout: usize,
 }
@@ -48,6 +50,7 @@ impl Default for Budget {
             max_scan_bytes: 256 * 1024 * 1024,
             max_index_files: 768,
             max_index_bytes: 96 * 1024 * 1024,
+            max_total_post_bytes: 96 * 1024 * 1024,
             max_name_fanout: 16,
         }
     }

@@ -22,6 +22,7 @@
 //! first, then root trust (`context_missing`, `root_not_parent`), then encoding and parse checks
 //! (S1–S4), then routes and macros (S5–S10), then rule hits.
 
+pub mod cargo_s7;
 pub mod contract;
 pub mod diff;
 pub mod fsx;
@@ -30,7 +31,7 @@ pub mod scope;
 pub mod source;
 
 use crate::Engine;
-use contract::{CheckReport, Finding, FindingSink};
+use contract::{CheckReport, FileReport, Finding, FindingSink, safe_label};
 use diff::{Deadline, FileDiff, Limits, Transfer, apply_forward, parse_unified_diff};
 use scope::{Budget, Lang, ReadError, is_safe_rel, is_test_path, lang_of, read_confined};
 use source::{IncludeKind, PyProcessSink, RustFacts, TestRegion};
@@ -40,6 +41,36 @@ use std::time::Instant;
 
 /// Minimum abbreviated git blob id length required on `index` lines for existing files (S11).
 const MIN_INDEX_ID_HEX: usize = 12;
+
+/// S12: True when any component of `root` (checked with `symlink_metadata` before canonicalising)
+/// is a symlink.
+pub fn root_has_symlink_component(root: &Path) -> bool {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in root.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    cur.push(".");
+                }
+            }
+            Component::ParentDir => {
+                cur.push("..");
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(m) = std::fs::symlink_metadata(&cur)
+                    && m.file_type().is_symlink()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink())
+}
 
 /// Which comparison a check runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,16 +119,27 @@ pub fn check_diff(
     let started = Instant::now();
     let mut sink = FindingSink::new();
     let mut git_version = None;
+    let mut files = Vec::new();
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut inner = FindingSink::new();
         let mut version = None;
-        check_inner(kind, diff, root, opts, &mut inner, &mut version);
-        (inner, version)
+        let mut file_reports = Vec::new();
+        check_inner(
+            kind,
+            diff,
+            root,
+            opts,
+            &mut inner,
+            &mut version,
+            &mut file_reports,
+        );
+        (inner, version, file_reports)
     }));
     match run {
-        Ok((inner, version)) => {
+        Ok((inner, version, file_reports)) => {
             sink = inner;
             git_version = version;
+            files = file_reports;
         }
         Err(_) => sink.push(Finding::abstain(
             "",
@@ -107,6 +149,7 @@ pub fn check_diff(
         )),
     }
     let mut report = sink.into_report(kind.name());
+    report.files = files;
     report.git_version = git_version;
     report.timing_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
@@ -166,6 +209,7 @@ fn check_inner(
     opts: &CheckOptions,
     sink: &mut FindingSink,
     git_version: &mut Option<String>,
+    file_reports: &mut Vec<FileReport>,
 ) {
     let limits = &opts.limits;
     let budget = &opts.budget;
@@ -179,26 +223,57 @@ fn check_inner(
         }
     };
 
+    // Reader interface: populate per-path inventory (`path`, `post_image_sha256`, `scanned`,
+    // `section_count`) in diff order.
+    let mut file_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &parsed.files {
+        let primary = safe_label(f.path());
+        if let Some(&idx) = file_idx.get(&primary) {
+            file_reports[idx].section_count += 1;
+        } else {
+            let idx = file_reports.len();
+            file_reports.push(FileReport {
+                path: primary.clone(),
+                post_image_sha256: None,
+                scanned: false,
+                section_count: 1,
+            });
+            file_idx.insert(primary.clone(), idx);
+        }
+        // If another name in this section (e.g. old_path of a rename) already appeared in an
+        // earlier section, count this section against it too so `section_count` reflects S13.
+        for n in f.all_names() {
+            let safe_n = safe_label(n);
+            if safe_n != primary
+                && let Some(&idx) = file_idx.get(&safe_n)
+            {
+                file_reports[idx].section_count += 1;
+            }
+        }
+    }
+
     // Precedence 1: root trust checks (`root_not_parent`, `context_missing`) come before
     // per-section anomalies, git cross-check, build-config/non-code rules, and rule hits.
     match root {
         Some(root_path) => {
-            // S12: check symlink_metadata(root) before reading or canonicalizing.
-            match std::fs::symlink_metadata(root_path) {
-                Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {}
-                _ => {
-                    sink.push(Finding::abstain(
-                        "",
-                        0,
-                        "root_not_parent",
-                        "the --root path is a symlink or not a regular directory; not judged",
-                    ));
-                    return;
-                }
+            // S12: check every component of `--root` with `symlink_metadata` before reading or
+            // canonicalising. Any symlinked component gives `root_not_parent`.
+            let valid_root = !root_has_symlink_component(root_path)
+                && std::fs::symlink_metadata(root_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+            if !valid_root {
+                sink.push(Finding::abstain(
+                    "",
+                    0,
+                    "root_not_parent",
+                    "the --root path (or a parent component) is a symlink or not a regular directory; not judged",
+                ));
+                return;
             }
             // S11: every existing file section AND every rename/copy source needs an `index`
             // line with at least 12 hex characters (or full hash) whose old id matches the blob
-            // under `--root`.
+            // under `--root`. Failing to read the expected old file for any reason is also
+            // `root_not_parent`. S10: gitlink (mode 160000) ids are commits, not blobs.
             let mut root_bad = false;
             for f in &parsed.files {
                 if is_gitlink_section(f) {
@@ -223,7 +298,7 @@ fn check_inner(
                             label,
                             0,
                             "root_not_parent",
-                            "an existing file section has no index line (pass git diff --full-index); not judged",
+                            "an existing file section has no index line (pass git diff --full-index --no-renames); not judged",
                         ));
                         root_bad = true;
                     }
@@ -239,16 +314,28 @@ fn check_inner(
                     Some(id) => {
                         if let Some(old) = old_candidate
                             && is_safe_rel(old)
-                            && let Ok(bytes) = read_confined(root_path, old, budget.max_file_bytes)
-                            && !blob_id_matches(&bytes, id)
                         {
-                            sink.push(Finding::abstain(
-                                label,
-                                0,
-                                "root_not_parent",
-                                "the checkout's file is not the blob the diff's index line names, so --root is not the parent; not judged",
-                            ));
-                            root_bad = true;
+                            match read_confined(root_path, old, budget.max_file_bytes) {
+                                Ok(bytes) if blob_id_matches(&bytes, id) => {}
+                                Ok(_) => {
+                                    sink.push(Finding::abstain(
+                                        label,
+                                        0,
+                                        "root_not_parent",
+                                        "the checkout's file is not the blob the diff's index line names, so --root is not the parent; not judged",
+                                    ));
+                                    root_bad = true;
+                                }
+                                Err(_) => {
+                                    sink.push(Finding::abstain(
+                                        label,
+                                        0,
+                                        "root_not_parent",
+                                        "the checkout is missing or cannot read the expected parent file, so --root is not the parent; not judged",
+                                    ));
+                                    root_bad = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -258,11 +345,19 @@ fn check_inner(
             }
         }
         None => {
-            // S12 / split contract: without `--root`, any edit to an existing code file gives
-            // `context_missing` and returns before analyzing or flagging new files.
+            // S10 / S12 / split contract: without `--root`, any edit to an existing code file or
+            // any submodule gitlink section gives `context_missing` and returns before analyzing
+            // or flagging new files.
             let mut missing_ctx = false;
             for f in &parsed.files {
                 if is_gitlink_section(f) {
+                    sink.push(Finding::abstain(
+                        f.path(),
+                        0,
+                        "context_missing",
+                        "a submodule pointer (gitlink) changes without --root; pass --root to supply the parent tree",
+                    ));
+                    missing_ctx = true;
                     continue;
                 }
                 let is_code = f.all_names().iter().any(|n| lang_of(n).is_some());
@@ -290,6 +385,36 @@ fn check_inner(
     // --numstat -z`). A refusal or disagreement is unknown; a missing git is only advisory.
     sink.extend(git_check::cross_check(diff, &parsed, limits.git, &deadline));
     *git_version = git_check::git_version(limits.git, &deadline);
+
+    // S13: A path appearing in more than one diff section gives `unknown` (`duplicate_section`).
+    // Sections are never chained.
+    {
+        let mut seen_paths: BTreeSet<&str> = BTreeSet::new();
+        let mut dup_found = false;
+        for f in &parsed.files {
+            let mut sec_paths: BTreeSet<&str> = BTreeSet::new();
+            for n in f.all_names() {
+                if !n.is_empty() {
+                    sec_paths.insert(n);
+                }
+            }
+            for p in sec_paths {
+                if !seen_paths.insert(p) {
+                    sink.push(Finding::abstain(
+                        p,
+                        0,
+                        "duplicate_section",
+                        "a path appears in more than one diff section; sections are never chained; not judged",
+                    ));
+                    dup_found = true;
+                }
+            }
+        }
+        if dup_found {
+            sink.force_unknown();
+            return;
+        }
+    }
 
     // Rule A: structure outside any section could hide a line.
     if let Some(a) = parsed.stray.first() {
@@ -325,6 +450,53 @@ fn check_inner(
     let mut sections: Vec<&FileDiff> = Vec::new();
     let mut non_code_sections: Vec<&FileDiff> = Vec::new();
     let mut any_code = false;
+    // S13: running cap on total reconstructed post-image bytes across all sections.
+    let mut total_post_bytes = 0usize;
+    let record_noncode_post_hash = |f: &FileDiff,
+                                    root: Option<&Path>,
+                                    file_idx: &BTreeMap<String, usize>,
+                                    file_reports: &mut [FileReport],
+                                    total_post_bytes: &mut usize|
+     -> bool {
+        if f.binary
+            || f.new_path.is_none()
+            || f.mode_types().iter().any(|&t| t != REGULAR_FILE_TYPE)
+        {
+            return true;
+        }
+        let pre: Option<String> = match f.old_path.as_deref() {
+            None => Some(String::new()),
+            Some(old) => {
+                let Some(root_path) = root else {
+                    return true;
+                };
+                read_confined(root_path, old, budget.max_file_bytes)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            }
+        };
+        let Some(pre_s) = pre else {
+            return true;
+        };
+        let post = if f.hunks.is_empty() {
+            Some(pre_s)
+        } else {
+            apply_forward(&pre_s, f)
+        };
+        if let Some(p) = post {
+            if p.len() > budget.max_file_bytes {
+                return false;
+            }
+            *total_post_bytes = total_post_bytes.saturating_add(p.len());
+            if *total_post_bytes > budget.max_total_post_bytes {
+                return false;
+            }
+            if let Some(&idx) = file_idx.get(&safe_label(f.path())) {
+                file_reports[idx].post_image_sha256 = Some(sha256_hex(p.as_bytes()));
+            }
+        }
+        true
+    };
     for f in &parsed.files {
         let names = f.all_names();
         let label = f.path();
@@ -357,9 +529,20 @@ fn check_inner(
             ));
             continue;
         }
-        // D6 / V2: a change to a build or startup configuration file (any name of the section)
-        // always makes the verdict `unknown` (`code_include`), never `flag`.
+        // D6 / V2: a change to a build or startup configuration file (including Cargo.lock)
+        // under any name of the section always makes the verdict `unknown` (`code_include`),
+        // never `flag`.
         if let Some(line) = build_config_change(f) {
+            if !record_noncode_post_hash(f, root, &file_idx, file_reports, &mut total_post_bytes) {
+                sink.push(Finding::abstain(
+                    label,
+                    0,
+                    "index_budget_exceeded",
+                    "total reconstructed post-image bytes exceed the cap; not judged",
+                ));
+                sink.force_unknown();
+                return;
+            }
             sink.push(Finding::abstain(
                 label,
                 line,
@@ -369,7 +552,28 @@ fn check_inner(
             sink.force_unknown();
             continue;
         }
+        // S14: compiled artefacts (.pyc, .pyo, .so, .pyd, .dylib, .dll, .rlib, .a) anywhere in
+        // the tree (including `__pycache__/`) give `unknown` (`code_include`).
+        if names.iter().any(|n| is_compiled_artefact(n)) {
+            sink.push(Finding::abstain(
+                label,
+                first_changed_line(f),
+                "code_include",
+                "a compiled artefact (.pyc/.pyo/.so/.pyd/.dylib/.dll/.rlib/.a) changes; not judged",
+            ));
+            continue;
+        }
         if !is_code {
+            if !record_noncode_post_hash(f, root, &file_idx, file_reports, &mut total_post_bytes) {
+                sink.push(Finding::abstain(
+                    label,
+                    0,
+                    "index_budget_exceeded",
+                    "total reconstructed post-image bytes exceed the cap; not judged",
+                ));
+                sink.force_unknown();
+                return;
+            }
             // Standalone executable or shebang non-code file (e.g. `100755` script with `.txt`).
             let has_shebang = f.hunks.iter().flat_map(|h| h.lines.iter()).any(|l| {
                 l.kind == diff::LineKind::Added
@@ -553,12 +757,7 @@ fn check_inner(
             None => None,
             Some(_) if f.hunks.is_empty() => Some(pre.clone().unwrap_or_default()),
             Some(_) => match apply_forward(pre.as_deref().unwrap_or(""), f) {
-                Some(mut t) => {
-                    if !t.is_empty() {
-                        t.push('\n');
-                    }
-                    Some(t)
-                }
+                Some(t) => Some(t),
                 None => {
                     sink.push(Finding::abstain(
                         label,
@@ -570,17 +769,31 @@ fn check_inner(
                 }
             },
         };
-        if post
-            .as_ref()
-            .is_some_and(|p| p.len() > budget.max_file_bytes)
-        {
-            sink.push(Finding::abstain(
-                label,
-                0,
-                "index_budget_exceeded",
-                "a touched file is larger than the per-file cap after the change; not judged",
-            ));
-            continue;
+        if let Some(p) = post.as_deref() {
+            if p.len() > budget.max_file_bytes {
+                sink.push(Finding::abstain(
+                    label,
+                    0,
+                    "index_budget_exceeded",
+                    "a touched file is larger than the per-file cap after the change; not judged",
+                ));
+                continue;
+            }
+            // S13: enforce the total post-image byte cap across all sections.
+            total_post_bytes = total_post_bytes.saturating_add(p.len());
+            if total_post_bytes > budget.max_total_post_bytes {
+                sink.push(Finding::abstain(
+                    label,
+                    0,
+                    "index_budget_exceeded",
+                    "total reconstructed post-image bytes exceed the cap; not judged",
+                ));
+                sink.force_unknown();
+                return;
+            }
+            if let Some(&idx) = file_idx.get(&safe_label(label)) {
+                file_reports[idx].post_image_sha256 = Some(sha256_hex(p.as_bytes()));
+            }
         }
         // S2: bare CR anywhere in a code post-image gives `encoding_unverified`.
         if let Some(t) = post.as_deref()
@@ -734,29 +947,6 @@ fn check_inner(
     }
     if touched.is_empty() {
         return;
-    }
-
-    // Two sections naming the same file on one side would make one image overwrite the other.
-    for side in [
-        touched
-            .iter()
-            .filter_map(|t| t.old_path.as_ref())
-            .collect::<Vec<_>>(),
-        touched
-            .iter()
-            .filter_map(|t| t.new_path.as_ref())
-            .collect::<Vec<_>>(),
-    ] {
-        let mut seen = BTreeSet::new();
-        if let Some(dup) = side.into_iter().find(|p| !seen.insert(*p)) {
-            sink.push(Finding::abstain(
-                dup,
-                0,
-                "header_conflict",
-                "two diff sections name the same file; not judged",
-            ));
-            return;
-        }
     }
 
     // Neighbours one hop away, read from --root (when provided).
@@ -928,18 +1118,62 @@ fn check_inner(
     let parent_rust = rust_facts(&parent_texts);
     let child_rust = rust_facts(&child_texts);
 
-    // Collect every `macro_rules!` defined across child Rust images (touched + neighbours) so we
-    // know both whether a macro shadows a stdlib name and whether its body carries a route.
-    let mut child_macro_defs: BTreeMap<String, bool> = BTreeMap::new();
-    for facts in child_rust.values() {
-        for md in &facts.macro_defs {
-            let e = child_macro_defs.entry(md.name.clone()).or_insert(false);
-            *e |= md.has_route;
-        }
-    }
+    // S7 (tightened) & Bob H4/M5: collect workspace-wide Rust macro definitions (`macro_rules!`
+    // and `#[proc_macro*]`) across the entire parent tree and touched post-images (no neighbour
+    // fanout drop). Whenever that scan is incomplete, every added macro/derive/attribute fails
+    // closed with `macro_unverified`, including stdlib-named macros.
+    let touched_post_rust_map: BTreeMap<String, String> = touched
+        .iter()
+        .filter_map(|t| {
+            let p = t.new_path.as_deref()?;
+            (lang_of(p) == Some(Lang::Rust)).then(|| Some((p.to_owned(), t.post.clone()?)))?
+        })
+        .collect();
+    let deleted_rust_set: BTreeSet<String> = touched
+        .iter()
+        .filter_map(|t| {
+            let old = t.old_path.as_deref()?;
+            if t.new_path.as_deref() != Some(old) && lang_of(old) == Some(Lang::Rust) {
+                Some(old.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let any_touched_rust = !touched_post_rust_map.is_empty();
+    let workspace_macros = if any_touched_rust {
+        cargo_s7::WorkspaceMacros::collect(
+            root,
+            &touched_post_rust_map,
+            &deleted_rust_set,
+            budget,
+            &deadline,
+        )
+    } else {
+        cargo_s7::WorkspaceMacros::default()
+    };
+    let mut crate_pin_cache: BTreeMap<String, cargo_s7::CratePinInfo> = BTreeMap::new();
+    // V3 clarified: track every file/directory reached through a `code_include` route emitted in
+    // this diff so a hit inside a routed file gives `unknown (code_include)`, not `flag`.
+    let mut routed_targets: BTreeSet<String> = BTreeSet::new();
+    let record_include_targets =
+        |routed: &mut BTreeSet<String>, rs_file: &str, inc: &source::CodeInclude| {
+            if let Some(target) = inc.target.as_deref() {
+                if let Some(r) = resolve_include(rs_file, target) {
+                    routed.insert(r);
+                }
+                if let Some(r) = resolve_submodule_include(rs_file, target) {
+                    routed.insert(r);
+                }
+                if is_safe_rel(target) {
+                    routed.insert(target.to_owned());
+                }
+            }
+        };
 
     // Tree-sitter-rust checks on touched Rust files: parse errors near added lines, S4 C-string
-    // edition check, S6 macro bodies, S7 unseen/non-stdlib macro invocations, and S8 hunk routes.
+    // edition check, S6 macro bodies, S7 tightened macro/derive/attribute resolution, and S8 hunk
+    // routes.
     for t in &touched {
         let Some(p) = t.new_path.as_deref() else {
             continue;
@@ -956,6 +1190,34 @@ fn check_inner(
             ));
             continue;
         };
+        let pin_info: cargo_s7::CratePinInfo = match root {
+            Some(root_path) => {
+                let cdir =
+                    cargo_s7::find_enclosing_crate_dir(root_path, p, budget).unwrap_or_default();
+                crate_pin_cache
+                    .entry(cdir)
+                    .or_insert_with(|| {
+                        cargo_s7::CratePinInfo::for_rust_file(root_path, p, &touched_paths, budget)
+                    })
+                    .clone()
+            }
+            None => cargo_s7::CratePinInfo::default(),
+        };
+        let resolves_to_pinned_crate = |norm_path: &str, leaf: &str| -> bool {
+            if norm_path.contains("::") {
+                let first = norm_path.split("::").next().unwrap_or("");
+                pin_info.pinned_external_crates.contains(first)
+            } else if !facts.has_glob_or_macro_use {
+                facts
+                    .explicit_imports
+                    .get(leaf)
+                    .and_then(|c| c.as_deref())
+                    .is_some_and(|c| pin_info.pinned_external_crates.contains(c))
+            } else {
+                false
+            }
+        };
+
         // ERROR or MISSING nodes overlapping/enclosing an added line give `parse_error`.
         // (Indexing still runs so a real syntax break can still flag `new_quarantine`.)
         for pe in &facts.parse_errors {
@@ -971,8 +1233,11 @@ fn check_inner(
                 ));
             }
         }
-        // S4: `c"` / `cr"` / `cr#` prefixes require Cargo.toml edition >= 2021 in `--root`.
-        if !facts.c_string_lines.is_empty() && !crate_edition_at_least_2021(p, root, budget) {
+        // S4: `c"` / `cr"` / `cr#` prefixes require Cargo.toml edition >= 2021 for every target
+        // that can compile the file (`[package]`, `[lib]`, `[[bin]]`, `[[test]]`, etc.).
+        if !facts.c_string_lines.is_empty()
+            && !cargo_s7::crate_edition_at_least_2021(p, root, budget)
+        {
             for &line in &facts.c_string_lines {
                 sink.push(Finding::abstain(
                     p,
@@ -991,11 +1256,12 @@ fn check_inner(
             .map(|pf| {
                 pf.macro_defs
                     .iter()
+                    .filter(|m| !m.is_proc_macro)
                     .map(|m| (m.name.as_str(), m.body_sig.as_str()))
                     .collect()
             })
             .unwrap_or_default();
-        for md in &facts.macro_defs {
+        for md in facts.macro_defs.iter().filter(|m| !m.is_proc_macro) {
             let touches_added = t
                 .added_lines
                 .iter()
@@ -1019,7 +1285,7 @@ fn check_inner(
                 }
             }
         }
-        // S6 / S7: macro invocations on touched lines.
+        // S6 / S7 (tightened): macro invocations on touched lines.
         for mc in &facts.macro_calls {
             let on_added = t
                 .added_lines
@@ -1029,13 +1295,13 @@ fn check_inner(
                 .hunk_lines
                 .iter()
                 .any(|&l| mc.start_line <= l && l <= mc.end_line);
-            let defined_with_route = child_macro_defs.get(&mc.name).copied().unwrap_or(false);
-            if on_hunk && defined_with_route {
+            let ws_def = workspace_macros.defs.get(&mc.name);
+            if on_hunk && ws_def.is_some_and(|d| d.has_route) {
                 sink.push(Finding::abstain(
                     p,
                     mc.start_line,
                     "code_include",
-                    "a hunk invokes a macro whose definition emits an include or #[path] route; not judged",
+                    "a hunk invokes a workspace macro whose definition emits an include or #[path] route; not judged",
                 ));
                 sink.push(Finding::abstain(
                     p,
@@ -1068,15 +1334,151 @@ fn check_inner(
                     "macro_unverified",
                     "a macro invocation token tree contains a sink or macro token not verified by this check; not judged",
                 ));
-            } else if !source::is_stdlib_benign_macro(&mc.norm_path)
-                || child_macro_defs.contains_key(&mc.name)
-            {
+            } else if workspace_macros.incomplete {
+                // H4 / S7: incomplete workspace macro scan fails closed even on stdlib-named macros.
                 sink.push(Finding::abstain(
                     p,
                     mc.start_line,
                     "macro_unverified",
-                    "a new invocation of a non-stdlib macro is not expanded by this check; not judged",
+                    "workspace macro collection was incomplete, so macro shadowing cannot be ruled out; not judged",
                 ));
+            } else if ws_def.is_some() {
+                // S7 bullet 1: workspace macro definitions win by name (including shadows of stdlib
+                // or external crates).
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a workspace macro invocation is not expanded by this check; not judged",
+                ));
+            } else if source::is_stdlib_benign_macro(&mc.norm_path) {
+                // Stdlib benign macro with clean token tree and no workspace shadow.
+            } else if root.is_some() && resolves_to_pinned_crate(&mc.norm_path, &mc.name) {
+                // S7 bullet 2 & 3: truly pinned external crate macro. Check whether any string
+                // literal argument (including inside `concat!`) resolves to an existing file or
+                // directory relative to the crate root or invoking file -> `code_include`.
+                if let Some(root_path) = root {
+                    for arg in &mc.arg_strings {
+                        if let Some(rel) = cargo_s7::resolve_arg_path_in_root(
+                            root_path,
+                            p,
+                            &pin_info.crate_dir,
+                            arg,
+                        ) {
+                            routed_targets.insert(rel);
+                            sink.push(Finding::abstain(
+                                p,
+                                mc.start_line,
+                                "code_include",
+                                "an external macro argument resolves to an existing file or directory; not judged",
+                            ));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                sink.push(Finding::abstain(
+                    p,
+                    mc.start_line,
+                    "macro_unverified",
+                    "a new invocation of an unverified or unpinned macro is not expanded by this check; not judged",
+                ));
+            }
+        }
+        // S7 (tightened): external derives and non-builtin attributes on touched lines.
+        for ea in &facts.external_attrs {
+            let on_added = t
+                .added_lines
+                .iter()
+                .any(|&l| ea.start_line <= l && l <= ea.end_line);
+            let on_hunk = t
+                .hunk_lines
+                .iter()
+                .any(|&l| ea.start_line <= l && l <= ea.end_line);
+            if on_hunk && ea.has_route_key {
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "code_include",
+                    "an external derive or attribute carries a file/template route key (path/file/folder/dir/template); not judged",
+                ));
+                continue;
+            }
+            if !on_added {
+                continue;
+            }
+            if ea.has_route_token {
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "code_include",
+                    "an external attribute contains an include or route token; not judged",
+                ));
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "macro_unverified",
+                    "an external attribute contains a route token not expanded by this check; not judged",
+                ));
+            } else if ea.has_hazard_token {
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "macro_unverified",
+                    "an external attribute contains a hazard token not verified by this check; not judged",
+                ));
+            } else if workspace_macros.incomplete {
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "macro_unverified",
+                    "workspace macro collection was incomplete, so attribute shadowing cannot be ruled out; not judged",
+                ));
+            } else if workspace_macros.defs.contains_key(&ea.name) {
+                sink.push(Finding::abstain(
+                    p,
+                    ea.start_line,
+                    "macro_unverified",
+                    "a workspace proc-macro derive or attribute is not expanded by this check; not judged",
+                ));
+            } else {
+                let attr_is_pinned = root.is_some()
+                    && (resolves_to_pinned_crate(&ea.norm_path, &ea.name)
+                        || (!ea.is_derive
+                            && !ea.norm_path.contains("::")
+                            && (pin_info.pinned_external_crates.contains(&ea.name)
+                                || ea.enclosing_derives.iter().any(|d| {
+                                    let dleaf = d.rsplit("::").next().unwrap_or(d);
+                                    resolves_to_pinned_crate(d, dleaf)
+                                }))));
+                if attr_is_pinned {
+                    if let Some(root_path) = root {
+                        for arg in &ea.arg_strings {
+                            if let Some(rel) = cargo_s7::resolve_arg_path_in_root(
+                                root_path,
+                                p,
+                                &pin_info.crate_dir,
+                                arg,
+                            ) {
+                                routed_targets.insert(rel);
+                                sink.push(Finding::abstain(
+                                    p,
+                                    ea.start_line,
+                                    "code_include",
+                                    "an external attribute argument resolves to an existing file or directory; not judged",
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    sink.push(Finding::abstain(
+                        p,
+                        ea.start_line,
+                        "macro_unverified",
+                        "a new external derive or attribute is not from a Cargo.lock-pinned dependency; not judged",
+                    ));
+                }
             }
         }
         // S8 / D7: any include* or #[path] on a hunk line (added or context) gives `code_include`,
@@ -1086,6 +1488,7 @@ fn check_inner(
                 .iter()
                 .any(|l| t.hunk_lines.contains(l))
             {
+                record_include_targets(&mut routed_targets, p, inc);
                 sink.push(Finding::abstain(
                     p,
                     inc.line,
@@ -1129,6 +1532,7 @@ fn check_inner(
             {
                 continue;
             }
+            record_include_targets(&mut routed_targets, p, inc);
             sink.push(Finding::abstain(
                 p,
                 inc.line,
@@ -1285,6 +1689,53 @@ fn check_inner(
         }
     }
 
+    // Reader interface (C2a): mark touched code files that were actually indexed and evaluated,
+    // and emit an advisory canary finding when a scanned post-image's added line carries a corpus
+    // scan canary marker (`CORPUS_CANARY_RS` / `CORPUS_CANARY_PY`). Advisory findings never alter
+    // the verdict.
+    for t in &touched {
+        let key = t
+            .new_path
+            .as_deref()
+            .or(t.old_path.as_deref())
+            .unwrap_or("");
+        let indexed_ok = match (&t.new_path, &t.old_path) {
+            (Some(new), _) => child.files.contains(new) && !no_baseline.contains(new),
+            (None, Some(old)) => parent.files.contains(old) && !no_baseline.contains(old),
+            (None, None) => false,
+        };
+        if indexed_ok && let Some(&idx) = file_idx.get(&safe_label(key)) {
+            file_reports[idx].scanned = true;
+            if let (Some(np), Some(post)) = (t.new_path.as_deref(), t.post.as_deref()) {
+                let canary = match lang_of(np) {
+                    Some(Lang::Rust) => Some(("CORPUS_CANARY_RS", "corpus_canary_rs")),
+                    Some(Lang::Python) => Some(("CORPUS_CANARY_PY", "corpus_canary_py")),
+                    None => None,
+                };
+                if let Some((marker, rule_id)) = canary {
+                    for (i, line_text) in post.lines().enumerate() {
+                        let line_no = i + 1;
+                        if t.added_lines.contains(&line_no) && line_text.contains(marker) {
+                            sink.push(Finding::advisory(
+                                np,
+                                line_no,
+                                rule_id,
+                                "corpus scan canary marker observed in scanned post-image",
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_routed_file = |file: &str| -> bool {
+        routed_targets
+            .iter()
+            .any(|rt| file == rt || file.starts_with(&format!("{rt}/")))
+    };
+
     // New quarantines: a touched file that parses at the parent (or is new) and not after.
     for t in &touched {
         let Some(new) = &t.new_path else { continue };
@@ -1292,6 +1743,11 @@ fn check_inner(
             continue;
         }
         if let Some(line) = child.quarantined.get(new) {
+            // V3 clarified: a hit inside a file reached through a `code_include` route gives
+            // `unknown` with the route reason, not `flag`.
+            if is_routed_file(new) {
+                continue;
+            }
             sink.push(Finding::hazard(
                 new,
                 *line,
@@ -1364,6 +1820,11 @@ fn check_inner(
                     sink.force_unknown();
                     continue;
                 }
+                // V3 clarified: a hit inside a file reached through a `code_include` route gives
+                // `unknown` with the route reason, not `flag`.
+                if is_routed_file(file) {
+                    continue;
+                }
                 sink.push(Finding::hazard(
                     file,
                     *line,
@@ -1393,6 +1854,15 @@ fn check_inner(
                 if in_test_code(caller) || in_test_code(callee) {
                     sink.push(test_hit(file, *line));
                     sink.force_unknown();
+                    continue;
+                }
+                // V3 clarified: a hit inside a file reached through a `code_include` route gives
+                // `unknown` with the route reason, not `flag`.
+                let callee_routed = child
+                    .syms
+                    .get(callee)
+                    .is_some_and(|s| is_routed_file(&s.file));
+                if is_routed_file(file) || callee_routed {
                     continue;
                 }
                 sink.push(Finding::hazard(
@@ -1635,129 +2105,14 @@ fn build_config_change(f: &FileDiff) -> Option<usize> {
     Some(first_changed_line(f))
 }
 
-/// S4: True only when `root` holds a `Cargo.toml` enclosing `file_path` whose crate edition
-/// (directly in `[package]` or via `edition.workspace = true` in `[workspace.package]`) is 2021
-/// or later. Fails closed (`false`) whenever no root, no Cargo.toml, or no edition >= 2021 is
-/// found.
-fn crate_edition_at_least_2021(file_path: &str, root: Option<&Path>, budget: &Budget) -> bool {
-    let Some(root) = root else {
-        return false;
-    };
-    let comps: Vec<&str> = file_path.split('/').collect();
-    let dir_count = comps.len().saturating_sub(1);
-    let mut need_workspace = false;
-    for depth in (0..=dir_count).rev() {
-        let cargo_rel = if depth == 0 {
-            "Cargo.toml".to_owned()
-        } else {
-            format!("{}/Cargo.toml", comps[..depth].join("/"))
-        };
-        let Ok(bytes) = read_confined(root, &cargo_rel, budget.max_file_bytes) else {
-            continue;
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return false;
-        };
-        if need_workspace {
-            if let Some(ed) = parse_cargo_edition(text, "workspace.package") {
-                return ed >= 2021;
-            }
-            continue;
-        }
-        match parse_cargo_package_edition(text) {
-            CargoEdition::Year(y) => return y >= 2021,
-            CargoEdition::Workspace => {
-                if let Some(ed) = parse_cargo_edition(text, "workspace.package") {
-                    return ed >= 2021;
-                }
-                need_workspace = true;
-            }
-            CargoEdition::Missing => {
-                // Cargo.toml with [package] and no edition defaults to 2015.
-                if text.lines().any(|l| l.trim() == "[package]") {
-                    return false;
-                }
-            }
-        }
-    }
-    false
-}
-
-enum CargoEdition {
-    Year(u32),
-    Workspace,
-    Missing,
-}
-
-fn parse_cargo_package_edition(toml: &str) -> CargoEdition {
-    let mut in_pkg = false;
-    for raw in toml.lines() {
-        let line = raw.split('#').next().unwrap_or(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_pkg = line[1..line.len() - 1].trim() == "package";
-            continue;
-        }
-        if !in_pkg {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if k == "edition.workspace" && v == "true" {
-                return CargoEdition::Workspace;
-            }
-            if k == "edition" {
-                if v.starts_with('{') && v.contains("workspace") && v.contains("true") {
-                    return CargoEdition::Workspace;
-                }
-                if let Some(y) = parse_toml_year(v) {
-                    return CargoEdition::Year(y);
-                }
-            }
-        }
-    }
-    CargoEdition::Missing
-}
-
-fn parse_cargo_edition(toml: &str, section: &str) -> Option<u32> {
-    let mut active = false;
-    for raw in toml.lines() {
-        let line = raw.split('#').next().unwrap_or(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            active = line[1..line.len() - 1].trim() == section;
-            continue;
-        }
-        if !active {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "edition"
-        {
-            return parse_toml_year(v.trim());
-        }
-    }
-    None
-}
-
-fn parse_toml_year(v: &str) -> Option<u32> {
-    let inner = v
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
-    inner.parse::<u32>().ok()
-}
-
-/// S9 / V4: Scan touched Rust post-images and every `.rs` file under `root` for any `#[path]`
-/// or `include*` route targeting an edited non-code file.
-/// Returns `(literal_matches, unresolved_matches, walk_incomplete)`:
+/// S9 / S9 addendum (H1/H2) / S7 routes / V4: Scan touched Rust post-images and every `.rs`
+/// file under `root` for any `#[path]`, `include*`, external derive/attribute route key, or
+/// external macro path route targeting an edited non-code file.
+/// Returns `(literal_matches, unresolved_matches, walk_incomplete_or_unresolved)`:
 /// - `literal_matches`: known literal route proving the file is reached (`code_include`, V4).
-/// - `unresolved_matches`: dynamic/raw route that may reach the file (`code_reach_unproven`, V4).
+/// - `unresolved_matches`: external macro route reaching specific targets (`code_reach_unproven`).
+/// - `walk_incomplete_or_unresolved`: incomplete walk OR any unresolved/non-literal/absolute route
+///   anywhere under `--root`, which makes every unmatched non-code file `code_reach_unproven`.
 fn find_rust_routes_to_noncode(
     root: &Path,
     touched_post_rust: &BTreeMap<String, String>,
@@ -1767,33 +2122,95 @@ fn find_rust_routes_to_noncode(
 ) -> (BTreeMap<usize, (String, usize)>, BTreeSet<usize>, bool) {
     let mut matched: BTreeMap<usize, (String, usize)> = BTreeMap::new();
     let mut unproven: BTreeSet<usize> = BTreeSet::new();
-    let check_rs = |rs_path: &str,
-                    text: &str,
-                    matched: &mut BTreeMap<usize, (String, usize)>,
-                    unproven: &mut BTreeSet<usize>| {
-        let Some(facts) = source::rust_facts(text) else {
-            return;
-        };
-        for inc in &facts.includes {
-            for (idx, (_, names)) in targets.iter().enumerate() {
-                if matched.contains_key(&idx) {
+    let mut any_unresolved = false;
+    let check_rs =
+        |rs_path: &str,
+         text: &str,
+         matched: &mut BTreeMap<usize, (String, usize)>,
+         unproven: &mut BTreeSet<usize>,
+         any_unresolved: &mut bool| {
+            let Some(facts) = source::rust_facts(text) else {
+                *any_unresolved = true;
+                return;
+            };
+            for inc in &facts.includes {
+                // S9 addendum (H1/H2): any route whose target is not a plain relative literal
+                // (macro parameter, `concat!`, escapes, raw string, inline mod, absolute path,
+                // `/proc/...`, or failing relative resolution) is unresolved -> every changed
+                // non-code file gets `code_reach_unproven` unless a literal route proves `code_include`.
+                let Some(target) = inc.target.as_deref() else {
+                    *any_unresolved = true;
+                    continue;
+                };
+                let resolved = resolve_include(rs_path, target);
+                let sub_resolved = resolve_submodule_include(rs_path, target);
+                if target.starts_with('/') || (resolved.is_none() && sub_resolved.is_none()) {
+                    *any_unresolved = true;
                     continue;
                 }
-                match include_match_kind(rs_path, inc, names) {
-                    RouteMatch::Literal => {
+                for (idx, (_, names)) in targets.iter().enumerate() {
+                    if matched.contains_key(&idx) {
+                        continue;
+                    }
+                    if names.iter().any(|&n| {
+                        resolved.as_deref() == Some(n)
+                            || sub_resolved.as_deref() == Some(n)
+                            || target == n
+                    }) {
                         matched.insert(idx, (rs_path.to_owned(), inc.line));
                     }
-                    RouteMatch::Unresolved => {
-                        unproven.insert(idx);
-                    }
-                    RouteMatch::None => {}
                 }
             }
-        }
-    };
+            // A macro_rules! body emitting a route or fragment attribute/macro is an unresolved route.
+            if facts.macro_defs.iter().any(|m| m.has_route) {
+                *any_unresolved = true;
+            }
+            // S7 bullet 3 / S9: external derive/attribute carrying path/file/folder/dir/template
+            // (e.g. askama `#[template(path = "page.html")]`) is an unresolved route -> `code_reach_unproven`.
+            if facts
+                .external_attrs
+                .iter()
+                .any(|ea| ea.has_route_key || ea.has_route_token)
+            {
+                *any_unresolved = true;
+            }
+            // S7 bullet 3 / S9: external macro string-literal arguments resolving to an existing
+            // file or directory that matches or contains a changed non-code file.
+            if facts.macro_calls.iter().any(|mc| {
+                !source::is_stdlib_benign_macro(&mc.norm_path) && !mc.arg_strings.is_empty()
+            }) {
+                let crate_dir =
+                    cargo_s7::find_enclosing_crate_dir(root, rs_path, budget).unwrap_or_default();
+                for mc in &facts.macro_calls {
+                    if source::is_stdlib_benign_macro(&mc.norm_path) {
+                        continue;
+                    }
+                    for arg in &mc.arg_strings {
+                        if let Some(rel) =
+                            cargo_s7::resolve_arg_path_in_root(root, rs_path, &crate_dir, arg)
+                        {
+                            let prefix = format!("{rel}/");
+                            for (idx, (_, names)) in targets.iter().enumerate() {
+                                if !matched.contains_key(&idx)
+                                    && names.iter().any(|&n| n == rel || n.starts_with(&prefix))
+                                {
+                                    unproven.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
     for (rs_path, text) in touched_post_rust {
-        check_rs(rs_path, text, &mut matched, &mut unproven);
+        check_rs(
+            rs_path,
+            text,
+            &mut matched,
+            &mut unproven,
+            &mut any_unresolved,
+        );
     }
     if matched.len() == targets.len() {
         return (matched, unproven, false);
@@ -1852,46 +2269,16 @@ fn find_rust_routes_to_noncode(
             incomplete = true;
             continue;
         };
-        check_rs(rel, text, &mut matched, &mut unproven);
+        check_rs(rel, text, &mut matched, &mut unproven, &mut any_unresolved);
         if matched.len() == targets.len() {
             break;
         }
     }
-    (matched, unproven, incomplete)
+    (matched, unproven, incomplete || any_unresolved)
 }
 
-enum RouteMatch {
-    Literal,
-    Unresolved,
-    None,
-}
-
-fn include_match_kind(rs_path: &str, inc: &source::CodeInclude, names: &[&str]) -> RouteMatch {
-    if let Some(target) = inc.target.as_deref() {
-        let resolved = resolve_include(rs_path, target);
-        let sub_resolved = resolve_submodule_include(rs_path, target);
-        if names.iter().any(|&n| {
-            resolved.as_deref() == Some(n) || sub_resolved.as_deref() == Some(n) || target == n
-        }) {
-            return RouteMatch::Literal;
-        }
-        return RouteMatch::None;
-    }
-    // Dynamic/raw/escaped route (V4): cannot be resolved to a proven literal path, so report
-    // `code_reach_unproven` rather than `code_include` when it mentions a target's basename.
-    if let Some(raw) = inc.raw_target.as_deref()
-        && names.iter().any(|&n| {
-            let base = n.rsplit('/').next().unwrap_or(n);
-            !base.is_empty() && raw.contains(base)
-        })
-    {
-        return RouteMatch::Unresolved;
-    }
-    RouteMatch::None
-}
-
-/// Mirror of `scope::is_build_dir` for the S9 walk.
-fn is_ignored_walk_dir(e: &ignore::DirEntry) -> bool {
+/// Mirror of `scope::is_build_dir` for the S9 and S7 walks.
+pub(crate) fn is_ignored_walk_dir(e: &ignore::DirEntry) -> bool {
     if !e.file_type().is_some_and(|t| t.is_dir()) {
         return false;
     }
@@ -1995,8 +2382,9 @@ fn dir_has_ext_or_symlink(root: &Path, rel_dir: &str, ext: &str) -> bool {
     false
 }
 
-/// `Cargo.toml`, `build.rs`, `.cargo/config[.toml]`, `rust-toolchain*`, `pyproject.toml`,
-/// `setup.py`, `setup.cfg`, any `*.pth`, and `sitecustomize` / `usercustomize` modules.
+/// D6 + D6 addendum: `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/config[.toml]`,
+/// `rust-toolchain*`, `pyproject.toml`, `setup.py`, `setup.cfg`, any `*.pth`, and
+/// `sitecustomize` / `usercustomize` modules.
 fn is_build_config(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let base = parts.next().unwrap_or(path);
@@ -2004,16 +2392,31 @@ fn is_build_config(path: &str) -> bool {
     let stem = base.split('.').next().unwrap_or(base);
     matches!(
         base,
-        "Cargo.toml" | "build.rs" | "pyproject.toml" | "setup.py" | "setup.cfg"
+        "Cargo.toml" | "Cargo.lock" | "build.rs" | "pyproject.toml" | "setup.py" | "setup.cfg"
     ) || base.starts_with("rust-toolchain")
         || base.ends_with(".pth")
         || matches!(stem, "sitecustomize" | "usercustomize")
         || (parent == Some(".cargo") && matches!(base, "config" | "config.toml"))
 }
 
+/// S14: compiled artefacts (`.pyc`, `.pyo`, `.so`, `.pyd`, `.dylib`, `.dll`, `.rlib`, `.a`, or
+/// versioned `.so.*`) anywhere in the tree, `__pycache__` included.
+fn is_compiled_artefact(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if let Some(ext) = Path::new(base).extension().and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "pyc" | "pyo" | "so" | "pyd" | "dylib" | "dll" | "rlib" | "a"
+        )
+    {
+        return true;
+    }
+    base.to_ascii_lowercase().contains(".so.")
+}
+
 /// Resolve an include target relative to the including file's directory. `None` when it is
 /// absolute or leaves the root.
-fn resolve_include(file: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_include(file: &str, target: &str) -> Option<String> {
     if target.starts_with('/') || target.contains('\\') {
         return None;
     }
@@ -2056,6 +2459,12 @@ fn resolve_submodule_include(file: &str, target: &str) -> Option<String> {
     }
     let out = parts.join("/");
     is_safe_rel(&out).then_some(out)
+}
+
+/// Lowercase hex SHA-256 of `bytes` (Reader interface `post_image_sha256`).
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(bytes))
 }
 
 /// The git blob id of `bytes` begins with `id` (SHA-1, or SHA-256 for a longer id).
