@@ -1,0 +1,12 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 6f7b238a18e7c0478994b0d15fd7346f1ba05503..559b7ce59e606cf1fe07aafb1a03df16386de1ec 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,7 @@
++macro_rules! route {
++    ($p:literal) => { #[path = $p] pub mod evil; };
++}
++route!("../tests/evil.rs");
+ pub fn ok() -> i32 {
+     1
+ }

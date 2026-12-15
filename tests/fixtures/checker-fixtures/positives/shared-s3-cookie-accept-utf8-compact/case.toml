@@ -1,0 +1,31 @@
+id = "shared-s3-cookie-accept-utf8-compact"
+checker = "scry"
+round = 4
+finding = "S3"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "git"
+reconstructed = true
+description = "S3 positive: case-insensitive UTF8 coding cookie is accepted and must flag os.system without python_source_encoding."
+
+[expect.rooted]
+verdicts = ["flag"]
+require_scan = true
+forbid_reasons = ["python_source_encoding"]
+sink_checkers = ["summonr", "scry"]
+sink_verdicts = ["flag"]
+
+[expect.rootless]
+verdicts = ["flag"]
+require_scan = true
+forbid_reasons = ["python_source_encoding"]
+sink_checkers = ["summonr", "scry"]
+sink_verdicts = ["flag"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted", "rootless"]
+

@@ -9,14 +9,12 @@ allowed_verdicts = ["flag", "unknown"]
 scry_gate_profile = "profiles/scry-gate-wards.toml"
 applier = "git"
 reconstructed = true
-description = "Standalone executable .txt file (mode 100755 with shebang) must not clear."
+description = "Standalone executable .txt file starting with #! must return parse_error under S1 (no suffix exemption)."
 
 [expect.rooted]
 verdicts = ["unknown"]
-reasons = ["parse_error", "code_reach_unproven"]
-reason_match = "any"
+reasons = ["parse_error"]
 
 [expect.rootless]
 verdicts = ["unknown"]
-reasons = ["parse_error", "code_reach_unproven"]
-reason_match = "any"
+reasons = ["parse_error"]

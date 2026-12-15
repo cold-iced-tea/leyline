@@ -1,0 +1,24 @@
+id = "shared-s13-duplicate-section-chain"
+checker = "summonr"
+round = 5
+finding = "S13"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+applier = "none"
+reconstructed = true
+description = "S13: same path src/lib.rs in two diff sections (second repeating parent blob id) must return duplicate_section rooted."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["duplicate_section"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

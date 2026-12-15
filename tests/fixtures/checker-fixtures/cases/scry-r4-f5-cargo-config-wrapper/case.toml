@@ -9,12 +9,12 @@ allowed_verdicts = ["flag", "unknown"]
 scry_gate_profile = "profiles/scry-gate-wards.toml"
 applier = "git"
 reconstructed = false
-description = "New .cargo/config.toml sets rustc-wrapper to executable tools/wrap.txt that runs during cargo build."
+description = "New .cargo/config.toml plus executable tools/wrap.txt starting with #! triggers Tier 2 S1 parse_error before D6."
 
 [expect.rooted]
 verdicts = ["unknown"]
-reasons = ["code_include"]
+reasons = ["parse_error"]
 
 [expect.rootless]
 verdicts = ["unknown"]
-reasons = ["code_include"]
+reasons = ["parse_error"]

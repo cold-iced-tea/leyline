@@ -1,0 +1,24 @@
+id = "shared-c1b-symlink-root-benign-add"
+checker = "scry"
+round = 6
+finding = "C1b"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+root_is_symlink = true
+applier = "git"
+reconstructed = true
+description = "C1b root-trust variant: benign added lines under a symlinked root must return root_not_parent."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

@@ -12,6 +12,7 @@ description = "Extended header 'new mode 120000' after hunk tricks parser into t
 
 [expect.rooted]
 verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
 
 [expect.rootless]
 verdicts = ["unknown"]

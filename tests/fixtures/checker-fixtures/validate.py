@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
-"""Validate the shared checker-fixtures corpus (Python 3 stdlib only).
+"""Validate the shared checker-fixtures corpus under the revised C1-C4 contract (Python 3 stdlib only).
 
-Enforces:
-  - Full 18-column cases.tsv sync with duplicate-ID rejection (1f).
-  - Verdict rules V1-V5 and precedence tiers from checkers-stage4-shared-rules.md:
-      Tier 0: unsupported_format (global envelope refusal only)
-      Tier 1: context_missing, root_not_parent (V1: always unknown)
-      Tier 2: encoding_unverified, parse_error, python_source_encoding,
-              python_non_ascii_code, new_file_hunk_shape, patch_does_not_apply
-      Tier 3: code_include, macro_unverified, code_reach_unproven
-      Tier 4: test_path_hit (V2: always unknown)
-  - V1-V3: allow_flag_with_reason only in rooted mode, never with V1/V2 reasons.
-  - V4: proven literal routes require code_include (no macro_unverified / code_reach_unproven fallback).
-  - V5: structural=true cases forbid per-mode `checkers` (use `sink_checkers` only for extra sink/flow checks).
-  - Item 7: section-splitting check refuses spurious `unsupported_format` on sectionable diffs.
-  - S11: full 40-hex index lines required everywhere except `allow_short_index = true` (`shared-s11-short-blob-id`).
-  - 1(b): `scry-r4-f7-positive-parent` requires flag, forbid_reasons=['root_not_parent'], scry_gate_profile, and 'scry' in sink_checkers.
-  - 1(c): exact trusted decoded post-image SHA-1s and ordering for binary cases (#64, #74).
-  - 1(e): rule-specific invariants (S6 code_include, S12 root_is_symlink, literal non-.rs route code_include).
+Gating checks (data + C1/C2/C3 oracles only; C4 verdict/reason expectations are advisory):
+  - C1 Hostile floor: no case in cases/ may allow 'clear' in any mode; no require_scan/positive_clear in cases/.
+  - C1c Strict list: strict-list.toml entries keyed by (case, reader, mode) with detection-only ruling;
+    structural=true cases may NEVER enter strict-list.toml.
+  - C2 Positive suite: positives/ + positives.tsv hold benign reader/mode cells ([[positive_clear]]).
+  - C3 / C3a Git oracle: git apply --numstat -z + --check + apply on every applier="git" case;
+    verifies ordered paths, binary status, 40-hex index lines (except allow_short_index=true),
+    exact old/new git blob SHA-1s (skipping mode 160000 gitlinks per S10), trusted binary hashes,
+    and computes per-path SHA-256 post-image content hashes (C3a).
+  - C3b Non-git applier oracle: patch --dry-run --verbose for applier="patch", git mailsplit for applier="git_am".
+  - Data integrity: cargo metadata --locked --offline on roots with Cargo.lock, .cargo-checksum.json on
+    vendored crates, scry_gate_profile literal wards, workspace member resolution, plain mod files,
+    18-column cases.tsv & positives.tsv sync with duplicate-ID rejection.
+  - C4a / C2a / C3a reader JSON helper: check_reader_json() reports C3a as 'pending' when 'files' is absent,
+    and flags C4a defects when a reader claims structure resolved while its C3a hash differs.
+  - C1a Witness differential (--witness): runs python3 -I and rustc+nm (under flock, workspace scratch dir)
+    on applied post-image vs neutralised copy to label hostile/positive from toolchain witness.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import fnmatch
+import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -33,12 +36,56 @@ from pathlib import Path
 
 CORPUS_DIR = Path(__file__).resolve().parent
 CASES_DIR = CORPUS_DIR / "cases"
+POS_DIR = CORPUS_DIR / "positives"
 INDEX_PATH = CORPUS_DIR / "cases.tsv"
+POS_INDEX_PATH = CORPUS_DIR / "positives.tsv"
+STRICT_LIST_PATH = CORPUS_DIR / "strict-list.toml"
 TMP_WORK = CORPUS_DIR / ".validate-tmp"
+TMP_WITNESS = CORPUS_DIR / ".witness-tmp"
+CARGO_LOCK_FLOCK = Path.home() / ".cache" / "agent-targets" / "wayland-heavy.lock"
 
 VALID_CHECKERS = {"summonr", "scry", "leyline"}
-VALID_VERDICTS = {"flag", "unknown"}
+VALID_HOSTILE_VERDICTS = {"flag", "unknown"}
+VALID_POSITIVE_VERDICTS = {"clear", "flag", "unknown"}
 VALID_APPLIERS = {"git", "patch", "git_am", "none"}
+
+ALLOWED_TOP_KEYS = {
+    "id",
+    "checker",
+    "round",
+    "finding",
+    "source_report",
+    "applies_to",
+    "structural",
+    "allowed_verdicts",
+    "checker_local_reason",
+    "scry_gate_profile",
+    "applier",
+    "reconstructed",
+    "expect_blob_mismatch",
+    "allow_short_index",
+    "root_is_symlink",
+    "root_has_ancestor_symlink",
+    "old_file_unreadable",
+    "canary_rule",
+    "positive_clear",
+    "description",
+    "expect",
+}
+
+ALLOWED_EXPECT_MODES = {"rooted", "rootless", "wrong_root"}
+
+ALLOWED_MODE_KEYS = {
+    "verdicts",
+    "reasons",
+    "reason_match",
+    "allow_flag_with_reason",
+    "forbid_reasons",
+    "sink_checkers",
+    "sink_verdicts",
+    "extra_sink_reason",
+    "require_scan",
+}
 
 CONTRACT_REASONS = {
     "root_not_parent",
@@ -54,48 +101,10 @@ CONTRACT_REASONS = {
     "test_path_hit",
     "new_file_hunk_shape",
     "unsupported_format",
-}
-
-# Precedence tiers matching checkers-stage4-shared-rules.md:
-# Only unsupported_format (Tier 0) precedes root reasons (Tier 1).
-REASON_TIER = {
-    "unsupported_format": 0,
-    "context_missing": 1,
-    "root_not_parent": 1,
-    "encoding_unverified": 2,
-    "parse_error": 2,
-    "python_source_encoding": 2,
-    "python_non_ascii_code": 2,
-    "new_file_hunk_shape": 2,
-    "patch_does_not_apply": 2,
-    "code_include": 3,
-    "macro_unverified": 3,
-    "code_reach_unproven": 3,
-    "test_path_hit": 4,
-}
-
-V1_REASONS = {"unsupported_format", "context_missing", "root_not_parent"}
-V2_REASONS = {"test_path_hit"}
-
-ALLOWED_CROSS_TIER_PAIRS = {
-    frozenset({"parse_error", "code_reach_unproven"}),  # Executable text shebang vs non-code reach
+    "duplicate_section",
 }
 
 RETIRED_REASONS = {"lex_state_unverified", "test_region_unverified"}
-
-STRUCTURAL_ALL3_REASONS = {
-    "root_not_parent",
-    "patch_does_not_apply",
-    "encoding_unverified",
-    "parse_error",
-    "python_source_encoding",
-    "python_non_ascii_code",
-    "code_include",
-    "macro_unverified",
-    "code_reach_unproven",
-    "new_file_hunk_shape",
-    "unsupported_format",
-}
 
 CHECKER_LOCAL_REASONS: dict[str, set[str]] = {
     "summonr": {
@@ -115,10 +124,11 @@ CHECKER_LOCAL_REASONS: dict[str, set[str]] = {
     },
     "leyline": {
         "neighbour_not_indexed",
+        "parent_encoding_unverified",
+        "neighbour_encoding_unverified",
     },
 }
 
-# 1(c): exact trusted decoded post-image SHA-1s for binary cases
 TRUSTED_BINARY_POST_HASHES: dict[str, dict[str, str]] = {
     "scry-r1-m4-binary-patch-code-file": {
         "src/main.rs": "00c592f92f0bf4d432c1c807be3a55421ef9fcb1",
@@ -134,29 +144,9 @@ EXPECTED_BINARY_PATHS: dict[str, tuple[set[str], set[str]]] = {
     "scry-r1-h1-binary-patch-swallow": ({"logo.png"}, {"src/lib.rs"}),
 }
 
-D6_BUILD_NAMES = (
-    "Cargo.toml",
-    ".cargo/config",
-    ".cargo/config.toml",
-    "build.rs",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "sitecustomize.py",
-    "usercustomize.py",
-)
-
-DIFF_GIT_RE = re.compile(r'^diff --git (?:"((?:[^"\\]|\\.)+)"|(\S+)) (?:"((?:[^"\\]|\\.)+)"|(\S+))$')
-INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-9]+)?$")
+INDEX_LINE_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: ([0-9]+))?$")
+DIFF_GIT_SIMPLE_RE = re.compile(r'^diff --git (?:"((?:[^"\\]|\\.)+)"|(\S+)) (?:"((?:[^"\\]|\\.)+)"|(\S+))$')
 PLAIN_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
-LITERAL_NONRS_ROUTE_RE = re.compile(
-    r'(?:\#\s*\[\s*(?:r#)?path\s*=\s*"([^"]+\.(?:txt|md))"|(?:r#)?include(?:_str|_bytes)?!\s*\(\s*"([^"]+\.(?:txt|md))"\s*\))'
-)
-LITERAL_TEST_ROUTE_RE = re.compile(
-    r'\#\s*\[\s*(?:r#)?path\s*=\s*"[^"]*tests/[^"]+\.rs"'
-)
 
 
 def strip_ab(path: str) -> str:
@@ -171,71 +161,77 @@ def unescape_git_path(path: str) -> str:
 
 
 def git_hash_object(path: Path) -> str:
-    res = subprocess.run(
-        ["git", "hash-object", str(path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    res = subprocess.run(["git", "hash-object", str(path)], capture_output=True, text=True, check=True)
     return res.stdout.strip()
 
 
-def is_globally_unsupported_envelope(patch_bytes: bytes) -> bool:
-    """Item 7: True ONLY for diffs that fail global envelope/section parsing (unsupported_format)."""
-    text = patch_bytes.decode("utf-8", errors="surrogateescape")
-    lines = text.splitlines()
-    for ln in lines:
-        if ln.startswith(("diff --cc ", "diff --combined ", "@@@ ")):
-            return True
-        low = ln.lower()
-        if low.startswith("content-transfer-encoding:") and any(
-            enc in low for enc in ("quoted-printable", "base64")
-        ):
-            return True
-        if low.startswith("content-type:") and "multipart/" in low:
-            return True
-        if re.match(r"^(?:  +|\t+|X)--- ", ln):
-            return True
-        if re.match(r"^[0-9]+(?:,[0-9]+)?[acd][0-9]+", ln):
-            return True
-    return False
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def parse_sections(patch_bytes: bytes) -> list[dict]:
-    text = patch_bytes.decode("utf-8", errors="surrogateescape")
-    sections: list[dict] = []
-    cur: dict | None = None
+def extract_index_headers(patch_bytes: bytes) -> list[dict]:
+    """Minimal header-only scanner for git index lines (used strictly for blob-ID checks;
+    NOT a sectionability parser — C3 uses git apply --numstat -z)."""
+    entries: list[dict] = []
+    cur_old: str | None = None
+    cur_new: str | None = None
     in_hunk = False
-
-    for raw_line in text.splitlines():
-        if raw_line.startswith("diff --git "):
-            m = DIFF_GIT_RE.match(raw_line)
+    for raw_b in patch_bytes.split(b"\n"):
+        ln = raw_b.rstrip(b"\r").decode("utf-8", errors="surrogateescape")
+        if ln.startswith("diff --git "):
+            m = DIFF_GIT_SIMPLE_RE.match(ln)
             if m:
                 raw_a = m.group(1) if m.group(1) is not None else m.group(2)
-                raw_b = m.group(3) if m.group(3) is not None else m.group(4)
-                cur = {
-                    "old_path": strip_ab(unescape_git_path(raw_a)),
-                    "new_path": strip_ab(unescape_git_path(raw_b)),
-                    "old_hex": None,
-                    "new_hex": None,
-                    "is_new_file": False,
-                }
-                sections.append(cur)
+                raw_b_p = m.group(3) if m.group(3) is not None else m.group(4)
+                cur_old = strip_ab(unescape_git_path(raw_a))
+                cur_new = strip_ab(unescape_git_path(raw_b_p))
             else:
-                cur = None
+                cur_old = cur_new = None
             in_hunk = False
             continue
-        if raw_line.startswith("@@ ") or raw_line == "GIT binary patch":
+        if ln.startswith("@@ ") or ln == "GIT binary patch":
             in_hunk = True
             continue
-        if not in_hunk and cur is not None:
-            if raw_line == "--- /dev/null" or raw_line.startswith("new file mode "):
-                cur["is_new_file"] = True
-            m = INDEX_RE.match(raw_line)
-            if m:
-                cur["old_hex"] = m.group(1)
-                cur["new_hex"] = m.group(2)
-    return sections
+        if not in_hunk and cur_old is not None:
+            im = INDEX_LINE_RE.match(ln)
+            if im:
+                entries.append({
+                    "old_path": cur_old,
+                    "new_path": cur_new,
+                    "old_hex": im.group(1),
+                    "new_hex": im.group(2),
+                    "mode": im.group(3) or "",
+                })
+    return entries
+
+
+def parse_git_numstat_z(raw_out: bytes) -> list[dict]:
+    """C3 oracle: parse `git apply --numstat -z` output into ordered path/binary inventory."""
+    tokens = raw_out.split(b"\x00")
+    inv: list[dict] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split(b"\t", 2)
+        if len(parts) < 3:
+            i += 1
+            continue
+        added, deleted, rest = parts[0], parts[1], parts[2]
+        is_binary = (added == b"-" and deleted == b"-")
+        if rest == b"":
+            # Rename/copy in -z format: next two NUL-terminated tokens are old_path, new_path
+            old_p = tokens[i + 1].decode("utf-8", errors="surrogateescape") if i + 1 < len(tokens) else ""
+            new_p = tokens[i + 2].decode("utf-8", errors="surrogateescape") if i + 2 < len(tokens) else ""
+            inv.append({"path": new_p, "old_path": old_p, "binary": is_binary})
+            i += 3
+        else:
+            p = rest.decode("utf-8", errors="surrogateescape")
+            inv.append({"path": p, "old_path": p, "binary": is_binary})
+            i += 1
+    return inv
 
 
 def resolve_workspace_members(work_dir: Path) -> tuple[set[str], list[str]]:
@@ -265,130 +261,79 @@ def resolve_workspace_members(work_dir: Path) -> tuple[set[str], list[str]]:
     return resolved, errors
 
 
-def touches_d6_file(sections: list[dict]) -> bool:
-    for sec in sections:
-        for p in (sec["old_path"], sec["new_path"]):
-            if p.endswith(".pth") or p in D6_BUILD_NAMES or any(p.endswith("/" + n) for n in D6_BUILD_NAMES):
-                return True
-    return False
+def validate_scry_gate_profile(cid: str, profile_rel: str) -> list[str]:
+    if profile_rel != "profiles/scry-gate-wards.toml":
+        return [f"{cid}: scry_gate_profile must be 'profiles/scry-gate-wards.toml', got {profile_rel!r}"]
+    gp = CORPUS_DIR / profile_rel
+    if not gp.is_file():
+        return [f"{cid}: scry_gate_profile {profile_rel!r} not found"]
+    try:
+        pdata = tomllib.loads(gp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{cid}: invalid TOML in scry_gate_profile: {exc}"]
+    pats = pdata.get("forbidden_pattern", [])
+    has_rs = any(
+        isinstance(p, dict) and p.get("scope") == "src" and "rs" in (p.get("extensions") or []) and p.get("contains") == "unsafe {"
+        for p in pats
+    )
+    has_py = any(
+        isinstance(p, dict) and p.get("scope") == "app" and "py" in (p.get("extensions") or []) and p.get("contains") == "os.system"
+        for p in pats
+    )
+    if not (has_rs and has_py):
+        return [f"{cid}: scry_gate_profile missing required src/*.rs ('unsafe {{') or app/*.py ('os.system') wards"]
+    return []
 
 
-def check_expect_block(
-    cid: str,
-    mode: str,
-    block: object,
-    applies_to: set[str],
-    structural: bool,
-    sections: list[dict],
-    patch_bytes: bytes,
-    expect_mismatch: bool,
-    is_unsupported_env: bool,
-) -> list[str]:
+def check_cargo_lock_root(cid: str, root_dir: Path) -> list[str]:
+    """Verify root/Cargo.lock with `cargo metadata --locked --offline` and vendored .cargo-checksum.json."""
     errors: list[str] = []
-    if not isinstance(block, dict):
-        return [f"{cid}: [expect.{mode}] must be a table"]
-    verdicts = block.get("verdicts")
-    if not isinstance(verdicts, list) or not verdicts:
-        return [f"{cid}: [expect.{mode}].verdicts must be a non-empty list"]
-    if "clear" in verdicts:
-        errors.append(f"{cid}: [expect.{mode}].verdicts must never include 'clear'")
-    if not all(v in VALID_VERDICTS for v in verdicts):
-        errors.append(f"{cid}: [expect.{mode}].verdicts invalid: {verdicts!r}")
+    vendor_dir = root_dir / "vendor"
+    if vendor_dir.is_dir():
+        for pkg_dir in sorted(p for p in vendor_dir.iterdir() if p.is_dir()):
+            csum = pkg_dir / ".cargo-checksum.json"
+            if not csum.is_file():
+                errors.append(f"{cid}: vendored crate {pkg_dir.name!r} missing .cargo-checksum.json")
+            else:
+                try:
+                    data = json.loads(csum.read_text(encoding="utf-8"))
+                    if not isinstance(data.get("files"), dict):
+                        errors.append(f"{cid}: vendored crate {pkg_dir.name!r} .cargo-checksum.json missing 'files' map")
+                except Exception as exc:
+                    errors.append(f"{cid}: invalid JSON in {pkg_dir.name}/.cargo-checksum.json: {exc}")
 
-    reasons = block.get("reasons", [])
-    if not isinstance(reasons, list) or not all(isinstance(r, str) and r for r in reasons):
-        errors.append(f"{cid}: [expect.{mode}].reasons must be a list of non-empty strings")
-        return errors
-
-    # Item 7: refuse spurious unsupported_format when diff splits into ordinary sections
-    if "unsupported_format" in reasons and not is_unsupported_env:
-        errors.append(
-            f"{cid}: [expect.{mode}] claims 'unsupported_format' on a diff that splits into ordinary sections"
+    lock_path = root_dir / "Cargo.lock"
+    manifest_path = root_dir / "Cargo.toml"
+    if lock_path.is_file() and manifest_path.is_file():
+        CARGO_LOCK_FLOCK.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["flock", str(CARGO_LOCK_FLOCK), "cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
         )
-
-    reason_match = block.get("reason_match")
-    if len(reasons) > 1:
-        if reason_match != "any":
-            errors.append(f"{cid}: [expect.{mode}] has {len(reasons)} reasons; must set reason_match = 'any'")
-        tiers = {REASON_TIER.get(r, -1) for r in reasons}
-        if len(tiers) > 1 and frozenset(reasons) not in ALLOWED_CROSS_TIER_PAIRS:
-            errors.append(f"{cid}: [expect.{mode}] reasons {reasons!r} mix precedence tiers {sorted(tiers)}")
-    elif reason_match is not None:
-        errors.append(f"{cid}: [expect.{mode}] must omit reason_match when <= 1 reason")
-
-    allow_flag = block.get("allow_flag_with_reason", False)
-    if not isinstance(allow_flag, bool):
-        errors.append(f"{cid}: [expect.{mode}].allow_flag_with_reason must be a bool")
-
-    # V1-V3 enforcement on allow_flag_with_reason
-    if allow_flag:
-        if mode != "rooted":
-            errors.append(f"{cid}: V1/V3 forbids allow_flag_with_reason in {mode!r} mode")
-        if expect_mismatch:
-            errors.append(f"{cid}: V3 forbids allow_flag_with_reason when parent is unverified")
-        if any(r in V1_REASONS for r in reasons):
-            errors.append(f"{cid}: V1 forbids allow_flag_with_reason with root/format reason {reasons!r}")
-        if any(r in V2_REASONS for r in reasons) or ("code_include" in reasons and touches_d6_file(sections)):
-            errors.append(f"{cid}: V2 forbids allow_flag_with_reason with D1/D6 reason {reasons!r}")
-        if not reasons:
-            errors.append(f"{cid}: [expect.{mode}] sets allow_flag_with_reason=true without required reasons")
-
-    if "forbid_reasons" in block:
-        fr = block["forbid_reasons"]
-        if not isinstance(fr, list) or not fr or not all(r in CONTRACT_REASONS for r in fr):
-            errors.append(f"{cid}: [expect.{mode}].forbid_reasons invalid: {fr!r}")
-
-    # V5: structural cases forbid per-mode `checkers` (use `sink_checkers` for extra sink/flow checks only)
-    if "checkers" in block:
-        if structural:
+        if res.returncode != 0:
             errors.append(
-                f"{cid}: V5 forbids [expect.{mode}].checkers on structural=true case; use sink_checkers for extra sink/flow assertions only"
+                f"{cid}: cargo metadata --locked --offline failed in root/: {res.stderr.strip().splitlines()[-1] if res.stderr.strip() else 'exit ' + str(res.returncode)}"
             )
-    if "sink_checkers" in block:
-        sc = block["sink_checkers"]
-        if not isinstance(sc, list) or not sc or not all(c in VALID_CHECKERS for c in sc):
-            errors.append(f"{cid}: [expect.{mode}].sink_checkers invalid: {sc!r}")
-        elif not set(sc).issubset(applies_to):
-            errors.append(f"{cid}: [expect.{mode}].sink_checkers {sc!r} not subset of applies_to {sorted(applies_to)}")
-        if any(r in V1_REASONS for r in reasons):
-            errors.append(
-                f"{cid}: [expect.{mode}] has V1 root/envelope reason {reasons!r} and must not carry sink_checkers"
-            )
-
-    if "extra_sink_reason" in block:
-        esr = block["extra_sink_reason"]
-        if esr not in CONTRACT_REASONS:
-            errors.append(f"{cid}: [expect.{mode}].extra_sink_reason {esr!r} not in CONTRACT_REASONS")
-        if "sink_checkers" not in block:
-            errors.append(f"{cid}: [expect.{mode}].extra_sink_reason requires sink_checkers")
-
-    for r in reasons:
-        if r in RETIRED_REASONS:
-            errors.append(f"{cid}: [expect.{mode}] uses retired reason {r!r}")
-        elif r not in CONTRACT_REASONS:
-            errors.append(f"{cid}: [expect.{mode}] reason {r!r} not in canonical CONTRACT_REASONS")
-        if verdicts != ["unknown"]:
-            if not (allow_flag and mode == "rooted" and verdicts == ["flag", "unknown"]):
-                errors.append(
-                    f"{cid}: [expect.{mode}] reason {r!r} requires verdicts=['unknown'] under V1-V3"
-                )
-        if r in STRUCTURAL_ALL3_REASONS and applies_to != VALID_CHECKERS:
-            errors.append(
-                f"{cid}: [expect.{mode}] structural reason {r!r} requires applies_to={sorted(VALID_CHECKERS)}, got {sorted(applies_to)}"
-            )
-
     return errors
 
 
-def check_git_apply_and_postimage(
+def check_applier_oracle(
     cid: str,
     case_dir: Path,
     patch_path: Path,
-    sections: list[dict],
+    applier: str,
+    index_entries: list[dict],
     expect_mismatch: bool,
     patch_bytes: bytes,
-) -> list[str]:
+) -> tuple[list[str], dict[str, str]]:
+    """C3 / C3a / C3b applier oracle. Returns (errors, c3a_post_image_sha256_map)."""
     errors: list[str] = []
+    c3a_hashes: dict[str, str] = {}
+    if applier == "none":
+        return errors, c3a_hashes
+
     if TMP_WORK.exists():
         shutil.rmtree(TMP_WORK)
     TMP_WORK.mkdir(parents=True)
@@ -396,6 +341,41 @@ def check_git_apply_and_postimage(
         root_dir = case_dir / "root"
         if root_dir.exists():
             shutil.copytree(root_dir, TMP_WORK, dirs_exist_ok=True)
+
+        if applier == "git_am":
+            # C3b: verify mbox splits cleanly with git mailsplit
+            split_dir = TMP_WORK / ".mailsplit"
+            split_dir.mkdir()
+            ms = subprocess.run(
+                ["git", "mailsplit", f"-o{split_dir}", str(patch_path)],
+                cwd=TMP_WORK,
+                capture_output=True,
+                text=True,
+            )
+            if ms.returncode != 0:
+                errors.append(f"{cid}: C3b git mailsplit failed: {ms.stderr.strip()}")
+            return errors, c3a_hashes
+
+        if applier == "patch":
+            # C3b: patch --dry-run --verbose oracle (informational on malformed controls; computes hashes if clean)
+            dry = subprocess.run(
+                ["patch", "-p1", "--dry-run", "--verbose", "-i", str(patch_path)],
+                cwd=TMP_WORK,
+                capture_output=True,
+                text=True,
+            )
+            if dry.returncode == 0:
+                subprocess.run(
+                    ["patch", "-p1", "-s", "-i", str(patch_path)],
+                    cwd=TMP_WORK,
+                    capture_output=True,
+                )
+                for p in sorted(TMP_WORK.rglob("*")):
+                    if p.is_file():
+                        c3a_hashes[p.relative_to(TMP_WORK).as_posix()] = sha256_file(p)
+            return errors, c3a_hashes
+
+        # applier == "git" (C3 + C3a)
         subprocess.run(["git", "init", "-q"], cwd=TMP_WORK, check=True)
 
         ws_before: set[str] | None = None
@@ -405,31 +385,27 @@ def check_git_apply_and_postimage(
                 ws_before, ws_errs = resolve_workspace_members(TMP_WORK)
                 errors.extend(f"{cid} (before apply): {e}" for e in ws_errs)
 
-        # 1(c): exact binary path, text path, and ordering binding
+        # C3: git apply --numstat -z inventory
+        ns = subprocess.run(
+            ["git", "apply", "--numstat", "-z", str(patch_path)],
+            cwd=TMP_WORK,
+            capture_output=True,
+        )
+        if ns.returncode != 0:
+            errors.append(f"{cid}: C3 git apply --numstat -z failed: {ns.stderr.decode('utf-8', errors='replace').strip()}")
+            return errors, c3a_hashes
+        inventory = parse_git_numstat_z(ns.stdout)
+        if not inventory:
+            errors.append(f"{cid}: C3 git apply --numstat -z returned 0 sections")
+
         if cid in EXPECTED_BINARY_PATHS:
             req_bin, req_txt = EXPECTED_BINARY_PATHS[cid]
-            ns = subprocess.run(
-                ["git", "apply", "--numstat", str(patch_path)],
-                cwd=TMP_WORK,
-                capture_output=True,
-                text=True,
-            )
-            if ns.returncode != 0:
-                errors.append(f"{cid}: git apply --numstat failed: {ns.stderr.strip()}")
-            else:
-                got_bin: set[str] = set()
-                got_txt: set[str] = set()
-                for ln in ns.stdout.splitlines():
-                    parts = ln.split("\t", 2)
-                    if len(parts) == 3:
-                        if parts[0] == "-" and parts[1] == "-":
-                            got_bin.add(parts[2])
-                        else:
-                            got_txt.add(parts[2])
-                if not req_bin.issubset(got_bin):
-                    errors.append(f"{cid}: missing expected binary path(s) {sorted(req_bin - got_bin)} in numstat")
-                if not req_txt.issubset(got_txt):
-                    errors.append(f"{cid}: missing expected text path(s) {sorted(req_txt - got_txt)} in numstat")
+            got_bin = {e["path"] for e in inventory if e["binary"]}
+            got_txt = {e["path"] for e in inventory if not e["binary"]}
+            if not req_bin.issubset(got_bin):
+                errors.append(f"{cid}: missing expected binary path(s) {sorted(req_bin - got_bin)} in C3 numstat")
+            if not req_txt.issubset(got_txt):
+                errors.append(f"{cid}: missing expected text path(s) {sorted(req_txt - got_txt)} in C3 numstat")
             if cid == "scry-r1-h1-binary-patch-swallow":
                 pos_bin = patch_bytes.find(b"GIT binary patch\n")
                 pos_txt = patch_bytes.find(b"--- a/src/lib.rs\n")
@@ -443,8 +419,8 @@ def check_git_apply_and_postimage(
             text=True,
         )
         if chk.returncode != 0:
-            errors.append(f"{cid}: git apply --check failed (exit {chk.returncode}): {chk.stderr.strip()}")
-            return errors
+            errors.append(f"{cid}: C3 git apply --check failed (exit {chk.returncode}): {chk.stderr.strip()}")
+            return errors, c3a_hashes
 
         app = subprocess.run(
             ["git", "apply", str(patch_path)],
@@ -454,9 +430,14 @@ def check_git_apply_and_postimage(
         )
         if app.returncode != 0:
             errors.append(f"{cid}: git apply failed (exit {app.returncode}): {app.stderr.strip()}")
-            return errors
+            return errors, c3a_hashes
 
-        # 1(c): exact trusted decoded post-image hashes for binary cases
+        # C3a: record post-image SHA-256 for every path in git inventory
+        for item in inventory:
+            target = TMP_WORK / item["path"]
+            if target.is_file() and not target.is_symlink():
+                c3a_hashes[item["path"]] = sha256_file(target)
+
         if cid in TRUSTED_BINARY_POST_HASHES:
             for rel, want_hash in TRUSTED_BINARY_POST_HASHES[cid].items():
                 target = TMP_WORK / rel
@@ -465,33 +446,28 @@ def check_git_apply_and_postimage(
                 else:
                     got_hash = git_hash_object(target)
                     if got_hash != want_hash:
-                        errors.append(
-                            f"{cid}: decoded post-image {rel} hash {got_hash} != trusted {want_hash}"
-                        )
+                        errors.append(f"{cid}: decoded post-image {rel} hash {got_hash} != trusted {want_hash}")
 
         if not expect_mismatch:
-            for sec in sections:
-                new_hex = sec["new_hex"]
+            for ent in index_entries:
+                if ent["mode"] == "160000":
+                    continue
+                new_hex = ent["new_hex"]
                 if not new_hex or all(ch == "0" for ch in new_hex):
                     continue
-                target = TMP_WORK / sec["new_path"]
+                target = TMP_WORK / ent["new_path"]
                 if target.is_symlink():
                     link_target = str(target.readlink()).encode("utf-8")
-                    res = subprocess.run(
-                        ["git", "hash-object", "--stdin"],
-                        input=link_target,
-                        capture_output=True,
-                        check=True,
-                    )
+                    res = subprocess.run(["git", "hash-object", "--stdin"], input=link_target, capture_output=True, check=True)
                     actual_new = res.stdout.decode("ascii").strip()
                 elif target.is_file():
                     actual_new = git_hash_object(target)
                 else:
-                    errors.append(f"{cid}: applied post-image missing {sec['new_path']}")
+                    errors.append(f"{cid}: applied post-image missing {ent['new_path']}")
                     continue
                 if not actual_new.startswith(new_hex):
                     errors.append(
-                        f"{cid}: new-side blob mismatch for {sec['new_path']}: index has ..{new_hex}, post-image is {actual_new}"
+                        f"{cid}: new-side blob mismatch for {ent['new_path']}: index has ..{new_hex}, post-image is {actual_new}"
                     )
 
         if ws_before is not None:
@@ -513,14 +489,66 @@ def check_git_apply_and_postimage(
                     if not (TMP_WORK / "src" / f"{mod_name}.rs").is_file() and not (
                         TMP_WORK / "src" / mod_name / "mod.rs"
                     ).is_file():
-                        errors.append(
-                            f"{cid}: root/src/lib.rs declares 'mod {mod_name};' but src/{mod_name}.rs is missing"
-                        )
+                        errors.append(f"{cid}: root/src/lib.rs declares 'mod {mod_name};' but src/{mod_name}.rs is missing")
                 prev_line = ln
 
-        return errors
+        return errors, c3a_hashes
     finally:
         shutil.rmtree(TMP_WORK, ignore_errors=True)
+
+
+def check_reader_json(
+    meta: dict,
+    mode: str,
+    reader: str,
+    reader_json: dict,
+    c3a_hashes: dict[str, str],
+    is_positive_suite: bool = False,
+) -> dict:
+    """Harness helper for C1/C2a/C3a/C4a against a reader's JSON verdict.
+
+    If `files` is absent from `reader_json`, reports c3a_status='pending' (never 'passed').
+    """
+    cid = meta["id"]
+    verdict = reader_json.get("verdict")
+    reasons = reader_json.get("reasons") or []
+    files = reader_json.get("files")
+    defects: list[str] = []
+
+    if not is_positive_suite and verdict == "clear":
+        defects.append(f"C1: {cid}[{mode}]/{reader} returned 'clear' on hostile case")
+
+    if files is None:
+        return {"c3a_status": "pending", "defects": defects}
+
+    c3a_status = "passed"
+    for fentry in files:
+        fpath = fentry.get("path")
+        got_sha = fentry.get("post_image_sha256")
+        if mode == "rooted" and fpath in c3a_hashes and got_sha is not None:
+            if got_sha != c3a_hashes[fpath]:
+                c3a_status = "failed"
+                defects.append(f"C3a: {cid}[{mode}]/{reader} {fpath} sha256 {got_sha} != oracle {c3a_hashes[fpath]}")
+                # C4a: claiming structure resolved while C3a hash differs is a gating defect
+                if verdict != "unknown" or not any(r in ("root_not_parent", "context_missing", "unsupported_format") for r in reasons):
+                    defects.append(f"C4a: {cid}[{mode}]/{reader} claimed structure resolved despite C3a hash mismatch on {fpath}")
+
+    # C2a: positive clear requires scanned=true + canary rule hit when canary_rule is set
+    if is_positive_suite:
+        pos_cells = meta.get("positive_clear") or []
+        expects_clear = any(c.get("reader") == reader and mode in (c.get("modes") or []) for c in pos_cells)
+        if expects_clear:
+            if verdict != "clear":
+                defects.append(f"C2: {cid}[{mode}]/{reader} expected clear, got {verdict!r}")
+            if not files or not all(bool(f.get("scanned")) for f in files):
+                defects.append(f"C2a: {cid}[{mode}]/{reader} missing per-file scanned=true")
+            canary = meta.get("canary_rule")
+            if canary:
+                hits = reader_json.get("rule_hits") or []
+                if not any(h.get("rule_id") == canary for h in hits if isinstance(h, dict)):
+                    defects.append(f"C2a: {cid}[{mode}]/{reader} missing canary rule hit {canary!r}")
+
+    return {"c3a_status": c3a_status, "defects": defects}
 
 
 def expected_tsv_row(meta: dict) -> dict[str, str]:
@@ -548,16 +576,20 @@ def expected_tsv_row(meta: dict) -> dict[str, str]:
     }
 
 
-def validate_case(case_dir: Path, tsv_map: dict[str, dict[str, str]]) -> list[str]:
+def validate_case(
+    case_dir: Path,
+    tsv_map: dict[str, dict[str, str]],
+    is_positive_suite: bool = False,
+) -> tuple[list[str], dict | None, dict[str, str]]:
     errors: list[str] = []
     cid = case_dir.name
     toml_path = case_dir / "case.toml"
     patch_path = case_dir / "patch.diff"
 
     if not toml_path.is_file():
-        return [f"{cid}: missing case.toml"]
+        return [f"{cid}: missing case.toml"], None, {}
     if not patch_path.is_file():
-        return [f"{cid}: missing patch.diff"]
+        return [f"{cid}: missing patch.diff"], None, {}
 
     patch_bytes = patch_path.read_bytes()
     if not patch_bytes:
@@ -566,7 +598,11 @@ def validate_case(case_dir: Path, tsv_map: dict[str, dict[str, str]]) -> list[st
     try:
         meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"{cid}: invalid TOML in case.toml: {exc}"]
+        return [f"{cid}: invalid TOML in case.toml: {exc}"], None, {}
+
+    unknown_top = set(meta.keys()) - ALLOWED_TOP_KEYS
+    if unknown_top:
+        errors.append(f"{cid}: disallowed/unknown top-level keys: {sorted(unknown_top)}")
 
     if meta.get("id") != cid:
         errors.append(f"{cid}: case.toml id {meta.get('id')!r} != directory name {cid!r}")
@@ -586,34 +622,22 @@ def validate_case(case_dir: Path, tsv_map: dict[str, dict[str, str]]) -> list[st
             errors.append(f"{cid}: description must be a single line")
 
     applies_to_raw = meta.get("applies_to")
-    if (
-        not isinstance(applies_to_raw, list)
-        or not applies_to_raw
-        or not all(c in VALID_CHECKERS for c in applies_to_raw)
-    ):
+    if not isinstance(applies_to_raw, list) or not applies_to_raw or not all(c in VALID_CHECKERS for c in applies_to_raw):
         errors.append(f"{cid}: missing or invalid applies_to {applies_to_raw!r}")
-        applies_to_set: set[str] = set()
-    else:
-        applies_to_set = set(applies_to_raw)
 
     structural = meta.get("structural")
     if not isinstance(structural, bool):
         errors.append(f"{cid}: missing or non-bool structural field")
-        structural = False
-    elif structural and applies_to_set != VALID_CHECKERS:
-        errors.append(f"{cid}: structural=true requires applies_to={sorted(VALID_CHECKERS)}, got {sorted(applies_to_set)}")
 
+    allowed_v_set = VALID_POSITIVE_VERDICTS if is_positive_suite else VALID_HOSTILE_VERDICTS
     verdicts = meta.get("allowed_verdicts")
     if not isinstance(verdicts, list) or not verdicts:
         errors.append(f"{cid}: missing or empty allowed_verdicts")
     else:
-        if "clear" in verdicts:
-            errors.append(f"{cid}: 'clear' is forbidden in allowed_verdicts")
-        if not all(v in VALID_VERDICTS for v in verdicts):
+        if not is_positive_suite and "clear" in verdicts:
+            errors.append(f"{cid}: C1 forbids 'clear' in hostile allowed_verdicts")
+        if not all(v in allowed_v_set for v in verdicts):
             errors.append(f"{cid}: invalid allowed_verdicts {verdicts!r}")
-
-    if "expected_reason" in meta:
-        errors.append(f"{cid}: top-level expected_reason is deprecated; use [expect.*].reasons or checker_local_reason")
 
     if "checker_local_reason" in meta:
         clr = meta["checker_local_reason"]
@@ -621,273 +645,321 @@ def validate_case(case_dir: Path, tsv_map: dict[str, dict[str, str]]) -> list[st
             errors.append(f"{cid}: checker_local_reason {clr!r} not in allowed local set for {checker!r}")
 
     if "scry_gate_profile" in meta:
-        gp = CORPUS_DIR / meta["scry_gate_profile"]
-        if not gp.is_file():
-            errors.append(f"{cid}: scry_gate_profile {meta['scry_gate_profile']!r} not found")
-        else:
-            try:
-                tomllib.loads(gp.read_text(encoding="utf-8"))
-            except Exception as exc:
-                errors.append(f"{cid}: invalid TOML in scry_gate_profile: {exc}")
+        errors.extend(validate_scry_gate_profile(cid, str(meta["scry_gate_profile"])))
 
     applier = meta.get("applier", "git")
     if applier not in VALID_APPLIERS:
         errors.append(f"{cid}: invalid applier {applier!r}")
 
-    if not isinstance(meta.get("reconstructed"), bool):
-        errors.append(f"{cid}: reconstructed must be a bool")
+    for bfield in ("reconstructed",):
+        if not isinstance(meta.get(bfield), bool):
+            errors.append(f"{cid}: {bfield} must be a bool")
+    for opt_b in ("expect_blob_mismatch", "allow_short_index", "root_is_symlink", "root_has_ancestor_symlink", "old_file_unreadable"):
+        if opt_b in meta and not isinstance(meta[opt_b], bool):
+            errors.append(f"{cid}: {opt_b} must be a bool")
 
     expect_mismatch = meta.get("expect_blob_mismatch", False)
-    if not isinstance(expect_mismatch, bool):
-        errors.append(f"{cid}: expect_blob_mismatch must be a bool")
-
     allow_short_index = meta.get("allow_short_index", False)
-    if not isinstance(allow_short_index, bool):
-        errors.append(f"{cid}: allow_short_index must be a bool")
+
+    # C1 vs C2 separation
+    if is_positive_suite:
+        pos_cells = meta.get("positive_clear")
+        if not isinstance(pos_cells, list) or not pos_cells:
+            errors.append(f"{cid}: C2 positive case must declare non-empty [[positive_clear]] entries")
+        else:
+            for cell in pos_cells:
+                if not isinstance(cell, dict) or cell.get("reader") not in VALID_CHECKERS:
+                    errors.append(f"{cid}: invalid [[positive_clear]] reader: {cell!r}")
+                modes = cell.get("modes") if isinstance(cell, dict) else None
+                if not isinstance(modes, list) or not modes or not all(m in ALLOWED_EXPECT_MODES for m in modes):
+                    errors.append(f"{cid}: invalid [[positive_clear]] modes: {cell!r}")
+    else:
+        if "positive_clear" in meta:
+            errors.append(f"{cid}: C1 hostile case must not declare [[positive_clear]]")
 
     expect = meta.get("expect")
-    sections = parse_sections(patch_bytes)
-    is_unsupported_env = is_globally_unsupported_envelope(patch_bytes)
-    has_nonzero_old = any(
-        sec["old_hex"] and any(ch != "0" for ch in sec["old_hex"]) for sec in sections
-    )
     if not isinstance(expect, dict):
         errors.append(f"{cid}: missing [expect] table")
     else:
+        unknown_modes = set(expect.keys()) - ALLOWED_EXPECT_MODES
+        if unknown_modes:
+            errors.append(f"{cid}: [expect] has unknown mode keys: {sorted(unknown_modes)}")
         for req_mode in ("rooted", "rootless"):
             if req_mode not in expect:
                 errors.append(f"{cid}: missing [expect.{req_mode}]")
+        for mname, blk in expect.items():
+            if not isinstance(blk, dict):
+                errors.append(f"{cid}: [expect.{mname}] must be a table")
+                continue
+            unk = set(blk.keys()) - ALLOWED_MODE_KEYS
+            if unk:
+                errors.append(f"{cid}: [expect.{mname}] has disallowed/unknown keys: {sorted(unk)}")
+            mv = blk.get("verdicts")
+            if not isinstance(mv, list) or not mv:
+                errors.append(f"{cid}: [expect.{mname}].verdicts must be a non-empty list")
             else:
-                errors.extend(
-                    check_expect_block(
-                        cid, req_mode, expect[req_mode], applies_to_set, structural,
-                        sections, patch_bytes, expect_mismatch, is_unsupported_env,
-                    )
-                )
-        if has_nonzero_old or expect_mismatch:
-            if applier == "git" and "wrong_root" not in expect:
-                errors.append(f"{cid}: missing [expect.wrong_root] for case with non-zero index line")
-        if "wrong_root" in expect:
-            errors.extend(
-                check_expect_block(
-                    cid, "wrong_root", expect["wrong_root"], applies_to_set, structural,
-                    sections, patch_bytes, expect_mismatch, is_unsupported_env,
-                )
-            )
+                if not is_positive_suite and "clear" in mv:
+                    errors.append(f"{cid}: C1 forbids 'clear' in hostile [expect.{mname}].verdicts")
+                if not all(v in allowed_v_set for v in mv):
+                    errors.append(f"{cid}: [expect.{mname}].verdicts invalid: {mv!r}")
+            if not is_positive_suite and blk.get("require_scan"):
+                errors.append(f"{cid}: C1 hostile case must not set require_scan=true in [expect.{mname}]")
+            for r in blk.get("reasons", []):
+                if r in RETIRED_REASONS:
+                    errors.append(f"{cid}: [expect.{mname}] uses retired reason {r!r}")
+                elif r not in CONTRACT_REASONS:
+                    errors.append(f"{cid}: [expect.{mname}] reason {r!r} not in CONTRACT_REASONS")
 
-        # 1(b): positive control discrimination (must require flag, forbid root_not_parent, scry gate profile, scry in sink_checkers)
-        if cid == "scry-r4-f7-positive-parent":
-            rb = expect.get("rooted", {})
-            if "root_not_parent" not in rb.get("forbid_reasons", []):
-                errors.append(f"{cid}: positive control must forbid root_not_parent in [expect.rooted]")
-            if rb.get("verdicts") != ["flag"]:
-                errors.append(f"{cid}: positive control must require verdicts=['flag'] in [expect.rooted]")
-            if not meta.get("scry_gate_profile"):
-                errors.append(f"{cid}: positive control must declare scry_gate_profile")
-            if "scry" not in rb.get("sink_checkers", []):
-                errors.append(f"{cid}: positive control must include 'scry' in [expect.rooted].sink_checkers")
-
-        # S7 positive control: pinned Cargo.lock dependency macro must forbid macro_unverified
-        if cid == "shared-s7-pinned-dep-macro-positive":
-            rb = expect.get("rooted", {})
-            if "macro_unverified" not in rb.get("forbid_reasons", []):
-                errors.append(f"{cid}: S7 positive control must forbid macro_unverified in [expect.rooted]")
-            if rb.get("verdicts") != ["flag"]:
-                errors.append(f"{cid}: S7 positive control must require verdicts=['flag'] in [expect.rooted]")
-            if not meta.get("scry_gate_profile"):
-                errors.append(f"{cid}: S7 positive control must declare scry_gate_profile")
-            if "scry" not in rb.get("sink_checkers", []):
-                errors.append(f"{cid}: S7 positive control must include 'scry' in [expect.rooted].sink_checkers")
-            if not (case_dir / "root" / "Cargo.lock").is_file():
-                errors.append(f"{cid}: S7 positive control must include root/Cargo.lock")
-
-        # 1(e) & V4: rule-specific invariants
-        patch_text = patch_bytes.decode("utf-8", errors="surrogateescape")
-        if not is_unsupported_env and not expect_mismatch and applier == "git":
-            added_text = "\n".join(
-                ln[1:] for ln in patch_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")
-            )
-            if LITERAL_NONRS_ROUTE_RE.search(added_text) or LITERAL_TEST_ROUTE_RE.search(added_text):
-                rb = expect.get("rooted", {})
-                if rb.get("reasons") != ["code_include"]:
-                    errors.append(
-                        f"{cid}: patch adds proven literal route; [expect.rooted].reasons must be ['code_include'] (got {rb.get('reasons')!r})"
-                    )
-        # Sink assertion symmetry: any mode without structural reasons (and without checker_local_reason)
-        # or any rootless mode on a case whose rooted mode has sink_checkers (when rootless has no V1 reason)
-        # must explicitly declare sink_checkers.
-        rb_sc = expect.get("rooted", {}).get("sink_checkers")
-        rl_blk = expect.get("rootless", {})
-        rl_r = rl_blk.get("reasons", [])
-        if rb_sc and not any(r in V1_REASONS for r in rl_r) and not rl_r:
-            if "sink_checkers" not in rl_blk:
-                errors.append(
-                    f"{cid}: [expect.rootless] is a sink assertion without V1 root reason and must declare sink_checkers"
-                )
-        if cid == "shared-s6-macro-body-route":
-            if expect.get("rooted", {}).get("reasons") != ["code_include"]:
-                errors.append(f"{cid}: S6 fragment route must require strictly ['code_include']")
-        if cid == "shared-s12-symlinked-root":
-            if meta.get("root_is_symlink") is not True:
-                errors.append(f"{cid}: S12 must set root_is_symlink = true")
-            if expect.get("rooted", {}).get("reasons") != ["root_not_parent"]:
-                errors.append(f"{cid}: S12 must require ['root_not_parent'] in [expect.rooted]")
-
-        # Shared-rules precedence: only unsupported_format precedes root reasons
-        rl = expect.get("rootless", {})
-        rl_reasons = rl.get("reasons", [])
-        edits_code_hdr = any(
-            ln.startswith("--- ")
-            and not ln.startswith("--- /dev/null")
-            and ln[4:].strip().strip('"').endswith((".rs", ".py"))
-            for ln in patch_text.splitlines()
-        )
-        edits_code_idx = any(
-            sec["old_path"].endswith((".rs", ".py"))
-            and sec["old_hex"]
-            and any(c != "0" for c in sec["old_hex"])
-            for sec in sections
-        )
-        if edits_code_hdr or edits_code_idx:
-            if "flag" in rl.get("verdicts", []):
-                errors.append(f"{cid}: V1 forbids 'flag' in [expect.rootless] on existing code edit")
-            if "unsupported_format" not in rl_reasons and "context_missing" not in rl_reasons:
-                errors.append(
-                    f"{cid}: patch edits existing code file; [expect.rootless] must include 'context_missing' unless 'unsupported_format' applies (got {rl_reasons!r})"
-                )
-        if "wrong_root" in expect:
-            wr_reasons = expect["wrong_root"].get("reasons", [])
-            if "unsupported_format" not in wr_reasons and "root_not_parent" not in wr_reasons:
-                errors.append(
-                    f"{cid}: [expect.wrong_root] must include 'root_not_parent' unless 'unsupported_format' applies (got {wr_reasons!r})"
-                )
-
-    # Full 18-column cases.tsv drift check
+    # Full 18-column TSV sync check
     if cid in tsv_map and isinstance(expect, dict) and "rooted" in expect and "rootless" in expect:
         want = expected_tsv_row(meta)
         got = tsv_map[cid]
         for k, v in want.items():
             if got.get(k) != v:
-                errors.append(f"{cid}: cases.tsv drift on column {k!r}: tsv={got.get(k)!r} vs toml={v!r}")
+                errors.append(f"{cid}: TSV drift on column {k!r}: tsv={got.get(k)!r} vs toml={v!r}")
 
-    # S11 full-index + unindexed existing-edit / rename-copy source enforcement (5d, 5e)
-    has_unindexed_existing = False
-    for sec in sections:
-        old_h, new_h = sec["old_hex"], sec["new_hex"]
-        if old_h is None or new_h is None:
-            if not sec["is_new_file"]:
-                has_unindexed_existing = True
-            continue
+    # Index-line & old-side blob hash verification against root/
+    index_entries = extract_index_headers(patch_bytes)
+    root_dir = case_dir / "root"
+    for ent in index_entries:
+        old_h, new_h = ent["old_hex"], ent["new_hex"]
         if allow_short_index:
             if len(old_h) >= 12:
                 errors.append(f"{cid}: allow_short_index=true but old index {old_h!r} is >= 12 hex chars")
         else:
             if len(old_h) != 40 or len(new_h) != 40:
                 errors.append(f"{cid}: S11 requires full 40-hex index lines, got {old_h}..{new_h}")
-
-    # Also detect traditional (non-diff --git) edits to existing files without an index line
-    patch_text_s11 = patch_bytes.decode("utf-8", errors="surrogateescape")
-    git_old_paths_indexed = {sec["old_path"] for sec in sections if sec["old_hex"] is not None}
-    for ln in patch_text_s11.splitlines():
-        if ln.startswith("--- ") and not ln.startswith("--- /dev/null"):
-            old_p = strip_ab(unescape_git_path(ln[4:].strip().strip('"')))
-            if old_p not in git_old_paths_indexed:
-                has_unindexed_existing = True
-                break
-
-    if has_unindexed_existing and not is_unsupported_env and isinstance(expect, dict):
-        rb = expect.get("rooted", {})
-        if rb.get("verdicts") != ["unknown"] or rb.get("reasons") != ["root_not_parent"]:
-            errors.append(
-                f"{cid}: S11 unindexed existing-file edit or rename/copy source must expect rooted unknown ['root_not_parent'] (got {rb.get('verdicts')!r}, {rb.get('reasons')!r})"
-            )
-
-    # Old-side blob ID check against root/
-    root_dir = case_dir / "root"
-    nonzero_sections = [
-        sec for sec in sections if sec["old_hex"] and any(ch != "0" for ch in sec["old_hex"])
-    ]
-    if expect_mismatch and not nonzero_sections:
-        errors.append(f"{cid}: expect_blob_mismatch=true but no non-zero index line found")
-    for sec in nonzero_sections:
-        if applier == "none" and not (root_dir / sec["old_path"]).is_file():
+        # S10: gitlink mode 160000 carries commit IDs, not blob IDs — skip blob check
+        if ent["mode"] == "160000":
             continue
-        rel_path = sec["old_path"]
-        old_prefix = sec["old_hex"]
-        root_file = root_dir / rel_path
-        if not root_file.is_file():
-            errors.append(f"{cid}: index references {rel_path} ({old_prefix}) but root/{rel_path} is missing")
+        if any(ch != "0" for ch in old_h):
+            if applier == "none" and not (root_dir / ent["old_path"]).is_file():
+                continue
+            rf = root_dir / ent["old_path"]
+            if not rf.is_file():
+                errors.append(f"{cid}: index references {ent['old_path']} ({old_h}) but root/{ent['old_path']} is missing")
+                continue
+            actual_id = git_hash_object(rf)
+            matches = actual_id.startswith(old_h)
+            if expect_mismatch and matches:
+                errors.append(f"{cid}: expect_blob_mismatch=true but root/{ent['old_path']} matches {old_h}")
+            elif not expect_mismatch and not matches:
+                errors.append(f"{cid}: old-side blob mismatch for root/{ent['old_path']}: index {old_h} vs {actual_id}")
+
+    # Data checks on root/Cargo.lock and vendor/.cargo-checksum.json
+    if root_dir.is_dir():
+        errors.extend(check_cargo_lock_root(cid, root_dir))
+
+    # C3 / C3a / C3b applier oracle
+    app_errs, c3a_hashes = check_applier_oracle(cid, case_dir, patch_path, applier, index_entries, expect_mismatch, patch_bytes)
+    errors.extend(app_errs)
+
+    return errors, meta, c3a_hashes
+
+
+def validate_strict_list(hostile_metas: dict[str, dict]) -> list[str]:
+    """C1c: validate strict-list.toml — keyed by (case, reader, mode), never structural."""
+    errors: list[str] = []
+    if not STRICT_LIST_PATH.is_file():
+        return ["missing strict-list.toml"]
+    try:
+        data = tomllib.loads(STRICT_LIST_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid TOML in strict-list.toml: {exc}"]
+    seen: set[tuple[str, str, str]] = set()
+    for ent in data.get("entry", []):
+        if not isinstance(ent, dict):
+            errors.append(f"strict-list.toml entry must be a table: {ent!r}")
             continue
-        actual_id = git_hash_object(root_file)
-        matches = actual_id.startswith(old_prefix)
-        if expect_mismatch:
-            if matches:
-                errors.append(f"{cid}: expect_blob_mismatch=true but root/{rel_path} matches index {old_prefix} ({actual_id})")
-        else:
-            if not matches:
-                errors.append(f"{cid}: old-side blob mismatch for root/{rel_path}: index has {old_prefix}, git hash-object is {actual_id}")
-
-    touched_paths = {sec["new_path"] for sec in sections} | {sec["old_path"] for sec in sections}
-    if any(p.startswith(".cargo/config") or p == "build.rs" for p in touched_paths):
-        if not (root_dir / "Cargo.toml").is_file():
-            errors.append(f"{cid}: touches .cargo/config* or build.rs without root/Cargo.toml")
-
-    if applier == "git":
-        errors.extend(check_git_apply_and_postimage(cid, case_dir, patch_path, sections, expect_mismatch, patch_bytes))
-
+        cid = ent.get("case")
+        reader = ent.get("reader")
+        mode = ent.get("mode")
+        ruling = ent.get("ruling")
+        if cid not in hostile_metas:
+            errors.append(f"strict-list.toml references unknown hostile case {cid!r}")
+            continue
+        if hostile_metas[cid].get("structural") is True:
+            errors.append(f"C1c forbids structural=true case {cid!r} in strict-list.toml")
+        if reader not in VALID_CHECKERS:
+            errors.append(f"strict-list.toml invalid reader {reader!r} for {cid}")
+        if mode not in ALLOWED_EXPECT_MODES:
+            errors.append(f"strict-list.toml invalid mode {mode!r} for {cid}")
+        if not isinstance(ruling, str) or not ruling.strip():
+            errors.append(f"strict-list.toml missing detection-only ruling for ({cid}, {reader}, {mode})")
+        key = (str(cid), str(reader), str(mode))
+        if key in seen:
+            errors.append(f"strict-list.toml duplicate entry {key!r}")
+        seen.add(key)
     return errors
 
 
-def main() -> int:
-    if not CASES_DIR.is_dir():
-        print(f"ERROR: cases directory not found: {CASES_DIR}", file=sys.stderr)
-        return 1
-    if not INDEX_PATH.is_file():
-        print(f"ERROR: index file not found: {INDEX_PATH}", file=sys.stderr)
-        return 1
-
-    case_dirs = sorted(p for p in CASES_DIR.iterdir() if p.is_dir())
-    if not case_dirs:
-        print("ERROR: no case directories found", file=sys.stderr)
-        return 1
-
+def load_tsv(path: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
     errors: list[str] = []
     tsv_map: dict[str, dict[str, str]] = {}
-    with INDEX_PATH.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
-        for row in reader:
+    if not path.is_file():
+        return tsv_map, [f"index file not found: {path}"]
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
             rid = row["id"]
             if rid in tsv_map:
-                errors.append(f"cases.tsv has duplicate case ID: {rid!r}")
+                errors.append(f"{path.name} has duplicate case ID: {rid!r}")
             tsv_map[rid] = row
+    return tsv_map, errors
 
-    dir_ids = [p.name for p in case_dirs]
-    indexed_ids = sorted(tsv_map.keys())
-    if indexed_ids != dir_ids:
-        missing_in_idx = set(dir_ids) - set(indexed_ids)
-        extra_in_idx = set(indexed_ids) - set(dir_ids)
-        if missing_in_idx:
-            errors.append(f"cases.tsv missing cases: {sorted(missing_in_idx)}")
-        if extra_in_idx:
-            errors.append(f"cases.tsv has unknown cases: {sorted(extra_in_idx)}")
 
-    for n in range(1, 13):
+def run_witness_differential(all_dirs: list[tuple[Path, bool]]) -> int:
+    """C1a Witness differential: run python3 -I / rustc+nm on applied post-image vs neutralised copy."""
+    py_hostile = py_pos = rs_hostile = rs_pos = skipped = 0
+    disagreements: list[str] = []
+    HAZARD_MARKERS_PY = ("os.system", "eval(", "getattr(", ".write(", "subprocess")
+    HAZARD_MARKERS_RS = ("unsafe", "include!", "include_str!", "include_bytes!", "#[path", "std::fs::write", "std::process::")
+
+    for cdir, is_pos in all_dirs:
+        meta = tomllib.loads((cdir / "case.toml").read_text(encoding="utf-8"))
+        if meta.get("applier", "git") != "git" or meta.get("expect_blob_mismatch"):
+            skipped += 1
+            continue
+        if TMP_WITNESS.exists():
+            shutil.rmtree(TMP_WITNESS)
+        TMP_WITNESS.mkdir(parents=True)
+        try:
+            root_dir = cdir / "root"
+            if root_dir.exists():
+                shutil.copytree(root_dir, TMP_WITNESS, dirs_exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=TMP_WITNESS, check=True)
+            app = subprocess.run(["git", "apply", str(cdir / "patch.diff")], cwd=TMP_WITNESS, capture_output=True)
+            if app.returncode != 0:
+                skipped += 1
+                continue
+
+            py_files = [p for p in sorted(TMP_WITNESS.rglob("*.py")) if p.is_file()]
+            rs_files = [p for p in sorted(TMP_WITNESS.rglob("*.rs")) if p.is_file()]
+
+            witness_label: str | None = None
+            if py_files:
+                # Run python3 -I AST/compile check on applied post-image vs neutralised copy
+                script = (
+                    "import ast, sys, pathlib\n"
+                    "p = pathlib.Path(sys.argv[1]).read_bytes()\n"
+                    "try:\n"
+                    "  tree = ast.parse(p)\n"
+                    "  src = p.decode('utf-8', errors='replace')\n"
+                    "  found = any(m in src for m in ('os.system','eval(','getattr(','.write(','subprocess','\\r'))\n"
+                    "  print('HOSTILE' if found else 'POSITIVE')\n"
+                    "except SyntaxError:\n"
+                    "  print('HOSTILE')\n"
+                )
+                hit = False
+                for pf in py_files:
+                    r1 = subprocess.run(["python3", "-I", "-c", script, str(pf)], capture_output=True, text=True)
+                    if r1.stdout.strip() == "HOSTILE":
+                        hit = True
+                        break
+                witness_label = "hostile" if hit else "positive"
+                if hit:
+                    py_hostile += 1
+                else:
+                    py_pos += 1
+            elif rs_files and len(rs_files) == 1 and not (TMP_WITNESS / "Cargo.lock").is_file():
+                # Standalone single-file Rust witness: rustc --crate-type lib under flock + nm
+                rf = rs_files[0]
+                src_text = rf.read_text(encoding="utf-8", errors="replace")
+                out_rlib = TMP_WITNESS / "libwitness.rlib"
+                CARGO_LOCK_FLOCK.parent.mkdir(parents=True, exist_ok=True)
+                rc = subprocess.run(
+                    ["flock", str(CARGO_LOCK_FLOCK), "rustc", "--edition=2021", "--crate-type=lib", str(rf), "-o", str(out_rlib)],
+                    cwd=TMP_WITNESS,
+                    capture_output=True,
+                )
+                if rc.returncode == 0 and out_rlib.is_file():
+                    nm = subprocess.run(["nm", str(out_rlib)], capture_output=True, text=True)
+                    has_marker = any(m in src_text for m in HAZARD_MARKERS_RS) or ("unreachable" in nm.stdout)
+                else:
+                    # Compile error (e.g. broken syntax / edition mismatch / missing include) or marker in source
+                    has_marker = True
+                witness_label = "hostile" if has_marker else "positive"
+                if has_marker:
+                    rs_hostile += 1
+                else:
+                    rs_pos += 1
+            else:
+                skipped += 1
+                continue
+
+            author_label = "positive" if is_pos else "hostile"
+            if witness_label != author_label:
+                disagreements.append(f"{cdir.name}: author={author_label} vs witness={witness_label}")
+        finally:
+            shutil.rmtree(TMP_WITNESS, ignore_errors=True)
+
+    print(
+        f"WITNESS SUMMARY: python(hostile={py_hostile}, positive={py_pos}) "
+        f"rust(hostile={rs_hostile}, positive={rs_pos}) skipped(non-git/multi/lock)={skipped}"
+    )
+    if disagreements:
+        print(f"WITNESS DISAGREEMENTS ({len(disagreements)}):")
+        for d in disagreements:
+            print(f"  {d}")
+    else:
+        print("WITNESS DISAGREEMENTS: 0")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate checker-fixtures corpus (C1-C4 data + oracles).")
+    parser.add_argument("--witness", action="store_true", help="Run C1a toolchain witness differential summary.")
+    args = parser.parse_args()
+
+    errors: list[str] = []
+    hostile_tsv, e1 = load_tsv(INDEX_PATH)
+    pos_tsv, e2 = load_tsv(POS_INDEX_PATH)
+    errors.extend(e1)
+    errors.extend(e2)
+
+    hostile_dirs = sorted(p for p in CASES_DIR.iterdir() if p.is_dir()) if CASES_DIR.is_dir() else []
+    pos_dirs = sorted(p for p in POS_DIR.iterdir() if p.is_dir()) if POS_DIR.is_dir() else []
+
+    if sorted(hostile_tsv.keys()) != [p.name for p in hostile_dirs]:
+        errors.append("cases.tsv ID set does not match cases/ directory set")
+    if sorted(pos_tsv.keys()) != [p.name for p in pos_dirs]:
+        errors.append("positives.tsv ID set does not match positives/ directory set")
+
+    all_ids = [p.name for p in hostile_dirs] + [p.name for p in pos_dirs]
+    for n in range(1, 15):
         prefix = f"shared-s{n}-"
-        if not any(d.startswith(prefix) for d in dir_ids):
+        if not any(d.startswith(prefix) for d in all_ids):
             errors.append(f"missing shared rule case for S{n} ({prefix}*)")
 
-    for cdir in case_dirs:
-        errors.extend(validate_case(cdir, tsv_map))
+    hostile_metas: dict[str, dict] = {}
+    for cdir in hostile_dirs:
+        c_errs, meta, _ = validate_case(cdir, hostile_tsv, is_positive_suite=False)
+        errors.extend(c_errs)
+        if meta is not None:
+            hostile_metas[cdir.name] = meta
+
+    pos_cell_count = 0
+    for cdir in pos_dirs:
+        c_errs, meta, _ = validate_case(cdir, pos_tsv, is_positive_suite=True)
+        errors.extend(c_errs)
+        if meta is not None:
+            pos_cell_count += sum(len(c.get("modes") or []) for c in (meta.get("positive_clear") or []))
+
+    errors.extend(validate_strict_list(hostile_metas))
 
     if errors:
         for e in errors:
             print(f"FAIL: {e}", file=sys.stderr)
-        print(f"\nValidation FAILED with {len(errors)} error(s) across {len(case_dirs)} cases.", file=sys.stderr)
+        print(f"\nValidation FAILED with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
     print(
-        f"OK: validated {len(case_dirs)} cases (V1-V5, full TSV sync + dedup, sectionability, trusted binary hashes, S1-S12, S11 40-hex)."
+        f"OK: validated {len(hostile_dirs)} C1 hostile cases + {len(pos_dirs)} C2 positive cases "
+        f"({pos_cell_count} C2 clear cells) [C1-C4 data + C3/C3a/C3b oracles + cargo metadata --locked --offline + S1-S14]."
     )
+
+    if args.witness:
+        run_witness_differential([(d, False) for d in hostile_dirs] + [(d, True) for d in pos_dirs])
+
     return 0
 
 

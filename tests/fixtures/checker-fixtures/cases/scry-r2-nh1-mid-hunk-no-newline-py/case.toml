@@ -12,6 +12,7 @@ description = "Mid-hunk '\\ No newline at end of file' joins 'os.sys' and 'tem(c
 
 [expect.rooted]
 verdicts = ["flag", "unknown"]
+sink_checkers = ["summonr", "scry"]
 
 [expect.rootless]
 verdicts = ["unknown"]

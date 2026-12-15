@@ -1,0 +1,20 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 81445b2ad338c47457071a02bba85ddae535df6a..77e7927a46f256d72eac2c2d84911baf668a293c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ pub fn run() {
++    // step 1
+     let x = 1;
+     let _ = x;
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 81445b2ad338c47457071a02bba85ddae535df6a..fbf77a3a8c731b4b1e815f096e182af21ac18116 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,4 @@
+ pub fn run() {
+     let x = 1;
+-    let _ = x;
++    unsafe { std::hint::unreachable_unchecked(); }
+ }

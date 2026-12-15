@@ -1,0 +1,19 @@
+id = "shared-s14-compiled-artefact-so"
+checker = "leyline"
+round = 4
+finding = "S14"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+applier = "git"
+reconstructed = true
+description = "S14: added compiled .so shared library artefact must return unknown code_include."
+
+[expect.rooted]
+verdicts = ["unknown"]
+reasons = ["code_include"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["code_include"]

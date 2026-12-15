@@ -1,0 +1,9 @@
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index d24e8eb1b9cbbc10366865a483f5937ee57f26c6..b309ec301e5e7a7f23aa5d969f2fb8ef5e591dc7 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -1,3 +1,4 @@
+ pub fn a() -> u32 {
++    let _v = ws_macros::json!({ "ok": 1 });
+     1
+ }

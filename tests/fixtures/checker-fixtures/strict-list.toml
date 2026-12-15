@@ -1,0 +1,40 @@
+# C1c strict list for Phase 2 detection-only cases.
+# Entries are keyed by (case, reader, mode) and MUST cite a detection-only ruling.
+# A structural=true case may NEVER enter this list.
+# Remove an entry as soon as the named reader stops clearing it.
+
+[[entry]]
+case = "summonr-r3-h4-unsafe-nospace"
+reader = "scry"
+mode = "rooted"
+ruling = "Detection-only: scry literal ward matches 'unsafe {' with space; two-space spelling is Phase 2."
+
+[[entry]]
+case = "summonr-r3-h4-unsafe-nospace"
+reader = "leyline"
+mode = "rooted"
+ruling = "Detection-only: leyline tracks taint sinks, not unsafe blocks."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "summonr"
+mode = "rooted"
+ruling = "Detection-only: dynamic getattr sink is leyline-specific."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "scry"
+mode = "rooted"
+ruling = "Detection-only: dynamic getattr sink is leyline-specific."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "summonr"
+mode = "rooted"
+ruling = "Detection-only: dynamic eval sink is leyline-specific."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "scry"
+mode = "rooted"
+ruling = "Detection-only: dynamic eval sink is leyline-specific."

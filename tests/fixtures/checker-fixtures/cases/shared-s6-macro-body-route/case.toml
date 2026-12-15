@@ -9,7 +9,7 @@ allowed_verdicts = ["flag", "unknown"]
 scry_gate_profile = "profiles/scry-gate-wards.toml"
 applier = "git"
 reconstructed = true
-description = "S6: macro_rules! body emitting include! from fragment must return code_include or macro_unverified."
+description = "S6: macro_rules! body emitting include_str! from a fragment must return code_include."
 
 [expect.rooted]
 verdicts = ["unknown"]

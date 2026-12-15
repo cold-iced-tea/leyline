@@ -26,7 +26,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VENDOR_DIR = REPO_ROOT / "tests" / "fixtures" / "checker-fixtures"
 PIN_PATH = VENDOR_DIR / "PIN"
-STAGE_DIR = REPO_ROOT / "tests" / "fixtures" / ".checker-fixtures-stage"
+STAGE_DIR = Path.home() / ".cache" / "agent-targets" / "leyline-checker-fixtures-stage"
 
 DEFAULT_REPO = "cold-iced-tea/summonr-team-ops"
 DEFAULT_PATH = "contracts/checker-fixtures"
@@ -193,7 +193,20 @@ def run_validator(directory: Path) -> None:
     validator = directory / "validate.py"
     if not validator.is_file():
         raise SystemExit(f"ERROR: validator missing: {validator}")
-    subprocess.run([sys.executable, "-I", str(validator)], check=True)
+    # If `directory` sits inside this repo's Cargo workspace, copy to STAGE_DIR outside the
+    # workspace so `cargo metadata --locked --offline` inside fixture roots does not collide with
+    # leyline's own root Cargo.toml.
+    if REPO_ROOT in directory.resolve().parents:
+        val_dir = STAGE_DIR.with_name("leyline-checker-fixtures-check")
+        if val_dir.exists():
+            shutil.rmtree(val_dir)
+        try:
+            shutil.copytree(directory, val_dir)
+            subprocess.run([sys.executable, "-I", str(val_dir / "validate.py")], check=True)
+        finally:
+            shutil.rmtree(val_dir, ignore_errors=True)
+    else:
+        subprocess.run([sys.executable, "-I", str(validator)], check=True)
 
 
 def main() -> int:
@@ -279,7 +292,8 @@ def main() -> int:
 
         if VENDOR_DIR.exists():
             shutil.rmtree(VENDOR_DIR)
-        STAGE_DIR.rename(VENDOR_DIR)
+        VENDOR_DIR.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(STAGE_DIR), str(VENDOR_DIR))
         print(
             f"Synced {len(expected_blobs)} files from {repo}@{commit[:12]} "
             f"(tree {tree_sha[:12]}) into {VENDOR_DIR.relative_to(REPO_ROOT)}."

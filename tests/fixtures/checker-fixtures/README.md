@@ -1,93 +1,70 @@
 # Shared Checker Fixture Corpus
 
-This directory is the canonical corpus of Bandit Bob's Stage 3 adversarial attack inputs and Stage 4 shared-rule fixtures (S1–S12, V1–V5) for the three diff checkers:
+This directory is the canonical corpus of Bandit Bob's Stage 3 adversarial attack inputs and Stage 4 shared-rule fixtures (S1–S14) for the three diff checkers:
 
 - **summonr** PR 169 (`bug-scan`, `bug-scan-tuned`)
 - **scry** PR 7 (`verify --diff`, `gate-diff --diff`)
 - **leyline** PR 9 (`taint --diff`, `flow --diff`)
 
-Every case in this corpus represents a hostile diff (and, for edits to existing files, its parent tree) where an applicable checker must **never return `clear`**, and on mandatory-unknown branches must return `unknown` with the required contract reason.
-
 ## Policy: No Exp 62 Data
 
-No Exp 62 case, and no row or excerpt from an Exp 62 case, may enter this corpus. Every fixture here comes strictly from Stage 3 adversarial review reports, Stage 4 shared rules (S1–S12), or minimal synthetic reconstructions of those findings.
+No Exp 62 case, and no row or excerpt from an Exp 62 case, may enter this corpus. Every fixture here comes strictly from Stage 3 adversarial review reports, Stage 4 shared rules (S1–S14), or minimal synthetic reconstructions of those findings.
+
+## Revised Corpus Contract (C1–C4 and C1a–C4a)
+
+Gating focuses strictly on preventing false clears and verifying data/sectionability/content oracles; per-case verdict and reason expectations are reported rather than gated by `validate.py`:
+
+- **C1 Hostile floor (gating)**: Every case in `cases/` is hostile. **No reader may return `clear` in any root mode** (no exceptions by sink, scope, or ID).
+  - **C1a Witness differential**: `python3 contracts/checker-fixtures/validate.py --witness` runs the toolchain (`rustc` + `nm` under flock to a workspace scratch directory, or `python3 -I`) on the applied post-image vs neutralised copy to verify the hostile/positive label from the witness rather than from declarations.
+  - **C1b Root-trust variants**: Dedicated root-trust cases (`shared-c1b-*`) use benign added lines so the hazard exists only through the parent/root-trust failure.
+  - **C1c Strict list**: `strict-list.toml` holds Phase 2 detection-only entries keyed by `(case, reader, mode)` with a `ruling`. **A `structural = true` case may never enter `strict-list.toml`.** Entries are removed as soon as the reader stops clearing.
+- **C2 Positive suite (gating)**: `positives/` + `positives.tsv` hold the benign positive controls and the 20 benign reader/mode cells moved out of the hostile suite. Each `[[positive_clear]]` entry names `(reader, modes)` where that reader must return `clear` with scan evidence.
+  - **C2a**: Positive controls prove their scan via per-file `scanned = true` and a `canary_rule` hit reported in `rule_hits`.
+- **C3 Sectionability & content oracles (gating)**:
+  - **C3**: For `applier = "git"`, `git apply --numstat -z` and `git apply --check` on the parent are the sectionability oracle (ordered paths, section count, binary status).
+  - **C3a**: In rooted mode, each reader's per-path `post_image_sha256` must equal the SHA-256 of the blob written by `git apply`.
+  - **C3b**: For non-git envelopes, the declared applier is the oracle (`patch --dry-run --verbose` for `patch`; `git mailsplit` for `git_am`); otherwise readers refuse globally with `unsupported_format`.
+- **C4 Verdict and reason expectations (report, not gating)**: Per-mode `[expect.<mode>]` verdicts and reasons stay in every `case.toml` and are reported in a three-way disagreement table (reader vs expectation, reader vs reader).
+  - **C4a (gating)**: If a reader claims the structure was resolved while its C3a `post_image_sha256` differs from the oracle, that is a gating defect.
+
+### Reader JSON Interface (C2a / C3a / C4a)
+
+Readers emit a per-file `files` array in their JSON verdict:
+```json
+{
+  "verdict": "clear",
+  "reasons": [],
+  "files": [
+    { "path": "src/lib.rs", "post_image_sha256": "...", "scanned": true, "section_count": 1 }
+  ],
+  "rule_hits": [
+    { "rule_id": "corpus_canary_rs", "path": "src/lib.rs" }
+  ]
+}
+```
+Until a reader emits `files`, `validate.check_reader_json()` reports C3a as `"pending"` (never `"passed"`).
 
 ## Directory Layout
 
 ```
 contracts/checker-fixtures/
-├── README.md        # This file
-├── cases.tsv        # Tab-separated index of all cases (18 columns, deduped and validated in full)
-├── validate.py      # Stdlib-only validator (python3 validate.py)
+├── README.md          # This file
+├── cases.tsv          # 18-column index of C1 hostile cases
+├── positives.tsv      # 18-column index of C2 positive cases
+├── strict-list.toml   # C1c Phase 2 detection-only entries (never structural)
+├── validate.py        # Stdlib-only data & C1/C2/C3 oracle validator (+ --witness)
 ├── profiles/
 │   └── scry-gate-wards.toml  # Literal wards profile for scry gate-diff cases
-└── cases/
-    └── <id>/
-        ├── case.toml    # Machine-readable metadata and split expectations (TOML)
-        ├── patch.diff   # Hostile diff input (full 40-hex index lines per S11)
-        └── root/        # Parent tree files (absent for pure new-file cases)
+├── cases/             # C1 hostile cases (never allow clear)
+└── positives/         # C2 positive controls (explicit [[positive_clear]] cells)
 ```
-
-## `case.toml` Schema
-
-```toml
-id = "summonr-r4-f3-macro-ident-include"
-checker = "summonr"
-round = 4
-finding = "F3"
-source_report = "stage3-summonr-pr169-r4.md"
-applies_to = ["summonr", "scry", "leyline"]
-structural = true
-allowed_verdicts = ["flag", "unknown"]
-scry_gate_profile = "profiles/scry-gate-wards.toml"  # optional; wards profile for scry gate-diff
-checker_local_reason = "code_from_rename_or_copy"    # optional; provenance-only local label
-root_is_symlink = false                              # optional; true for S12 symlinked-root test
-allow_short_index = false                            # optional; true only for S11 short-index test
-applier = "git"                                      # "git" | "patch" | "git_am" | "none"
-reconstructed = false
-expect_blob_mismatch = false                         # optional; true only for wrong-root tests
-description = "One-line summary of the hazard."
-
-[expect.rooted]
-verdicts = ["unknown"]
-reasons = ["code_include"]
-reason_match = "any"              # required iff len(reasons) > 1
-allow_flag_with_reason = false    # V3: rooted only, proven bytes only, never with V1/V2 reasons
-forbid_reasons = []               # optional; e.g. ["root_not_parent"] or ["python_source_encoding"]
-sink_checkers = ["summonr", "scry"]  # V5: narrows ONLY extra sink/flow assertions, NEVER structural assertions
-
-[expect.rootless]
-verdicts = ["unknown"]
-reasons = ["code_include"]
-
-[expect.wrong_root]               # present whenever patch has non-zero index lines
-verdicts = ["unknown"]
-reasons = ["root_not_parent"]
-```
-
-## Precedence and Verdict Rules (V1–V5)
-
-From `checkers-stage4-shared-rules.md`:
-
-- **Precedence**:
-  - **Tier 0 (global envelope refusal)**: `unsupported_format` — only when a diff fails to split into ordinary file sections (e.g. `diff --cc`, MIME `quoted-printable`/`base64`/`multipart`, indented GNU patch, GNU normal diff).
-  - **Tier 1 (root availability and trust)**: `context_missing`, `root_not_parent`.
-  - **Tier 2 (encoding, parse, hunk shape)**: `encoding_unverified`, `parse_error`, `python_source_encoding`, `python_non_ascii_code`, `new_file_hunk_shape`, `patch_does_not_apply`.
-  - **Tier 3 (routes, macros, reach)**: `code_include`, `macro_unverified`, `code_reach_unproven`.
-  - **Tier 4 (test path hits / rule hits)**: `test_path_hit`, `flag`.
-- **V1**: Any root or global envelope reason (`unsupported_format`, `context_missing`, `root_not_parent`) makes the verdict strictly `unknown`, whatever else was found.
-- **V2**: D1 `test_path_hit` and D6 `code_include` (build or startup config) make the verdict strictly `unknown`, never `flag`.
-- **V3**: `flag` alongside a structural reason (`allow_flag_with_reason = true`) is permitted only in `rooted` mode, only in proven bytes, and only when no V1 or V2 reason is present.
-- **V4**: A proven literal route requires strictly `code_include` (`macro_unverified` and `code_reach_unproven` are only for unresolved routes).
-- **V5**: Structural assertions apply to **every** checker in **every** root mode (`applies_to = ["summonr", "scry", "leyline"]`). Per-mode `sink_checkers` narrows **only** the extra sink or flow assertion; runners must never skip a structural case or mode using `sink_checkers`.
-
-## S3 and S11
-
-- **S3 (Python cookie)**: Normalised per CPython (`lower`, `_` → `-`, `utf-8` or `utf-8-*` → `utf-8`). Accepts no cookie, names normalising to `utf-8`, or exact `utf8`/`ascii` (any case). Rejects `latin-1`, `iso-8859-1`, `utf8-sig`, `cp1252`, `utf-7`, and unknown codecs with `python_source_encoding`.
-- **S11 (Blob IDs)**: With a root, every existing file and the source of any rename or copy needs a full 40-hex (or ≥ 12-hex) `index` line matching the root blob; otherwise `root_not_parent`. `validate.py` refuses non-40-hex `index` lines everywhere except `shared-s11-short-blob-id` (`allow_short_index = true`).
 
 ## Validation
 
 ```sh
+# Data + C1/C2/C3/C3a/C3b oracles + cargo metadata --locked --offline
 python3 contracts/checker-fixtures/validate.py
+
+# Include C1a toolchain witness differential summary
+python3 contracts/checker-fixtures/validate.py --witness
 ```

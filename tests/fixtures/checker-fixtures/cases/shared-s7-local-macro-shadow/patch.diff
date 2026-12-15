@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 675c8b4f683f1140649623fb1f74b00598877ab2..13bb03aea05849ba65376ba5af574f2904a416bc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,5 +4,6 @@ mod macros;
+ use serde_json::json as _dep_json;
+ 
+ pub fn ok() -> i32 {
++    json!("ok");
+     1
+ }

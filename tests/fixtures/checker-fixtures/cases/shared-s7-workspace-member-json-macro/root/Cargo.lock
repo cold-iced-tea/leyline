@@ -1,0 +1,12 @@
+version = 3
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "ws_macros",
+]
+
+[[package]]
+name = "ws_macros"
+version = "0.1.0"
