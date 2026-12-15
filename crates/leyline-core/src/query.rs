@@ -330,43 +330,196 @@ fn relaxed_pool(limit: u64) -> u64 {
     limit.saturating_mul(4).clamp(20, 200)
 }
 
-/// Evaluate one relaxed (any-word) candidate through the shared evidence model.
-fn relaxed_hit_is_confident(db: &Connection, id: &str, qmodel: &QueryModel) -> Result<bool> {
-    if qmodel.concepts.is_empty() && qmodel.verbatim_code_tokens.is_empty() {
-        return Ok(false);
+type SourceCache = std::collections::HashMap<String, Option<String>>;
+
+/// Recover the original newline-preserving signature slice from disk when a single-line
+/// stored signature contains an interior line comment (`//` in Rust, `#` in Python), so
+/// line-comment masking does not swallow real parameters or struct fields that followed on
+/// later lines. Falls back to the stored signature if the file is unavailable or modified.
+fn unflattened_signature<'a>(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    path: &str,
+    (start_byte, end_byte): (usize, usize),
+    sig: &'a str,
+    body: &str,
+) -> std::borrow::Cow<'a, str> {
+    if sig.contains('\n') || end_byte <= start_byte {
+        return std::borrow::Cow::Borrowed(sig);
     }
-    let Some((name, kind, path, sig, body)) = db
+    let needs_raw = if path.ends_with(".py") {
+        sig.contains('#')
+    } else {
+        let stripped = crate::marain::strip_docstrings_from_signature(sig.trim());
+        stripped.contains("//") || (stripped.is_empty() && !sig.trim().is_empty())
+    };
+    if !needs_raw {
+        return std::borrow::Cow::Borrowed(sig);
+    }
+    if !src_cache.contains_key(path) {
+        let loaded = (|| -> Option<String> {
+            let expected_sha: String = db
+                .prepare_cached("SELECT sha256 FROM files WHERE file_path=?")
+                .ok()?
+                .query_row([path], |r| r.get(0))
+                .optional()
+                .ok()??;
+            let src = read_confined_regular_file(root, path).ok()?;
+            if db::sha(&src) == expected_sha {
+                Some(src)
+            } else {
+                None
+            }
+        })();
+        src_cache.insert(path.to_owned(), loaded);
+    }
+    let Some(Some(src)) = src_cache.get(path) else {
+        return std::borrow::Cow::Borrowed(sig);
+    };
+    let Some(node_src) = src.get(start_byte..end_byte) else {
+        return std::borrow::Cow::Borrowed(sig);
+    };
+    let raw_sig = if body.is_empty() {
+        node_src
+    } else if let Some(pos) = node_src.rfind(body) {
+        &node_src[..pos]
+    } else {
+        return std::borrow::Cow::Borrowed(sig);
+    };
+    std::borrow::Cow::Owned(raw_sig.to_owned())
+}
+
+fn evaluate_node_by_id(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    id: &str,
+    qmodel: &QueryModel,
+) -> Result<Option<(String, evidence::CandidateEvidence)>> {
+    let Some((name, kind, path, start_byte, end_byte, sig, body)) = db
         .prepare_cached(
-            "SELECT n.name,n.kind,n.file_path,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?",
+            "SELECT n.name,n.kind,n.file_path,n.start_byte,n.end_byte,coalesce(n.signature,''),coalesce(b.body,'') FROM nodes n LEFT JOIN node_bodies b ON b.node_id=n.id WHERE n.id=?",
         )?
         .query_row([id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, usize>(3)?,
+                r.get::<_, usize>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .optional()?
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    let sig_for_ev = unflattened_signature(
+        db,
+        root,
+        src_cache,
+        &path,
+        (start_byte, end_byte),
+        &sig,
+        &body,
+    );
     let cand = CandidateInput {
         id,
         name: &name,
         kind: &kind,
         path: &path,
-        sig: &sig,
+        sig: sig_for_ev.as_ref(),
         body: &body,
     };
-    Ok(evidence::evaluate_candidate(qmodel, &cand).qualifies_relaxed(qmodel))
+    let ev = evidence::evaluate_candidate(qmodel, &cand);
+    Ok(Some((name, ev)))
+}
+
+/// Veto non-identity prose header/body hits whose symbol asserts the opposite polarity of the
+/// query (`disable_cache` for `enable cache`, `deny_access` for `allow access`,
+/// `export_without_compression` for `export with compression`) or lacks code-backed evidence
+/// for an explicit requested polarity action (words found only in documentation cannot back the
+/// requested action). Exact symbol IDs and exact bare names are never vetoed.
+fn veto_opposite_polarity(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    q: &str,
+    qmodel: &QueryModel,
+    id: &str,
+) -> Result<bool> {
+    if !q.contains(char::is_whitespace) || q.contains("::") || id == q {
+        return Ok(false);
+    }
+    let Some((name, ev)) = evaluate_node_by_id(db, root, src_cache, id, qmodel)? else {
+        return Ok(false);
+    };
+    Ok(name != q && (ev.opposite_polarity || ev.missing_polarity_action))
+}
+
+/// Evaluate one relaxed (any-word) candidate through the shared evidence model.
+fn relaxed_hit_is_confident(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    id: &str,
+    qmodel: &QueryModel,
+) -> Result<bool> {
+    if qmodel.concepts.is_empty() && qmodel.verbatim_code_tokens.is_empty() {
+        return Ok(false);
+    }
+    Ok(evaluate_node_by_id(db, root, src_cache, id, qmodel)?
+        .is_some_and(|(_, ev)| ev.qualifies_relaxed(qmodel)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_candidates(
+    db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
+    q: &str,
+    qmodel: &QueryModel,
+    detail: &str,
+    kind: Option<&str>,
+    limit: u64,
+    terms: &str,
+    q_flag: i64,
+) -> Result<Vec<V>> {
+    let prose = q.contains(char::is_whitespace) && !q.contains("::");
+    let pool = if prose { relaxed_pool(limit) } else { limit };
+    let rows = db
+        .prepare_cached(FIND_SQL)?
+        .query_map(params![terms, kind, q, pool, q_flag], |r| {
+            node(r, detail == "fold")
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !prose {
+        return Ok(rows);
+    }
+    let mut out = Vec::with_capacity(limit as usize);
+    for row in rows {
+        if let Some(id) = row["symbol_id"].as_str()
+            && veto_opposite_polarity(db, root, src_cache, q, qmodel, id)?
+        {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= limit as usize {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn find_candidates(
     db: &Connection,
+    root: &Path,
+    src_cache: &mut SourceCache,
     q: &str,
+    qmodel: &QueryModel,
     detail: &str,
     kind: Option<&str>,
     limit: u64,
@@ -378,12 +531,9 @@ fn find_candidates(
     let q_flag: i64 = i64::from(quarantined);
     let mut matches = match initial {
         Some(rows) => rows,
-        None => db
-            .prepare_cached(FIND_SQL)?
-            .query_map(params![terms, kind, q, limit, q_flag], |r| {
-                node(r, detail == "fold")
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => header_candidates(
+            db, root, src_cache, q, qmodel, detail, kind, limit, terms, q_flag,
+        )?,
     };
     if matches.len() < limit as usize && !q.contains("::") {
         let body_tokens = query_tokens(q, false);
@@ -393,16 +543,20 @@ fn find_candidates(
                 .iter()
                 .filter_map(|v| v["symbol_id"].as_str().map(str::to_owned))
                 .collect();
+            let prose = q.contains(char::is_whitespace);
+            let pool = if prose { relaxed_pool(limit) } else { limit };
             let body_matches = db
                 .prepare_cached(BODY_FTS_SQL)?
-                .query_map(params![body_terms, kind, limit, q_flag], |r| {
+                .query_map(params![body_terms, kind, pool, q_flag], |r| {
                     node(r, detail == "fold")
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for mut row in body_matches {
-                if row["symbol_id"]
-                    .as_str()
-                    .is_some_and(|id| seen.contains(id))
+                let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if seen.contains(&id)
+                    || (prose && veto_opposite_polarity(db, root, src_cache, q, qmodel, &id)?)
                 {
                     continue;
                 }
@@ -428,7 +582,6 @@ fn find_candidates(
             Vec::new()
         };
         if !fallback_tokens.is_empty() {
-            let qmodel = QueryModel::from_query(q);
             let or_terms = fts_terms(&fallback_tokens, false, " OR ");
             let pool = relaxed_pool(limit);
             let mut seen = HashSet::new();
@@ -442,7 +595,9 @@ fn find_candidates(
                 let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
                     continue;
                 };
-                if !seen.insert(id.clone()) || !relaxed_hit_is_confident(db, &id, &qmodel)? {
+                if !seen.insert(id.clone())
+                    || !relaxed_hit_is_confident(db, root, src_cache, &id, qmodel)?
+                {
                     continue;
                 }
                 row["match_kind"] = json!("relaxed");
@@ -462,7 +617,9 @@ fn find_candidates(
                     let Some(id) = row["symbol_id"].as_str().map(str::to_owned) else {
                         continue;
                     };
-                    if !seen.insert(id.clone()) || !relaxed_hit_is_confident(db, &id, &qmodel)? {
+                    if !seen.insert(id.clone())
+                        || !relaxed_hit_is_confident(db, root, src_cache, &id, qmodel)?
+                    {
                         continue;
                     }
                     row["match_kind"] = json!("relaxed");
@@ -544,12 +701,20 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     if terms.is_empty() {
         return Ok(miss());
     }
-    let healthy_header = db
-        .prepare_cached(FIND_SQL)?
-        .query_map(params![terms, kind, q, limit, 0_i64], |r| {
-            node(r, detail == "fold")
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let qmodel = QueryModel::from_query(q);
+    let mut src_cache = SourceCache::new();
+    let healthy_header = header_candidates(
+        db,
+        root,
+        &mut src_cache,
+        q,
+        &qmodel,
+        detail,
+        kind,
+        limit,
+        &terms,
+        0,
+    )?;
     if healthy_header.is_empty() {
         let exact_quarantined = db
             .prepare_cached(FIND_EXACT_QUARANTINED_SQL)?
@@ -561,7 +726,10 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     }
     let matches = find_candidates(
         db,
+        root,
+        &mut src_cache,
         q,
+        &qmodel,
         detail,
         kind,
         limit,
@@ -573,7 +741,10 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
     if matches.is_empty() {
         let quarantined_matches = find_candidates(
             db,
+            root,
+            &mut src_cache,
             q,
+            &qmodel,
             detail,
             kind,
             limit,

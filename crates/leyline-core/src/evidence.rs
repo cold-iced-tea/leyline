@@ -377,6 +377,19 @@ pub(crate) struct QueryConcept {
     pub(crate) norms: Vec<String>,
     /// Conservative inflectional roots matching this concept.
     pub(crate) roots: Vec<String>,
+    /// Whether this concept names an explicit toggle action (`enable`/`disable`) that must be
+    /// backed by code evidence (words in documentation alone never back the action).
+    pub(crate) is_polarity_action: bool,
+}
+
+impl QueryConcept {
+    fn is_negative_toggle(&self, query: &QueryModel) -> bool {
+        query.polarity.toggle == Some(false) && self.roots.iter().any(|r| r == "disable")
+    }
+
+    fn is_positive_toggle(&self, query: &QueryModel) -> bool {
+        query.polarity.toggle == Some(true) && self.roots.iter().any(|r| r == "enable")
+    }
 }
 
 /// Extracted query concepts, verbatim code tokens, polarity, and kind affinity — parsed once
@@ -553,8 +566,15 @@ impl QueryModel {
                 concepts.push(QueryConcept {
                     norms: vec![norm.to_owned()],
                     roots,
+                    is_polarity_action: false,
                 });
             }
+        }
+
+        for c in &mut concepts {
+            c.is_polarity_action = (polarity.toggle == Some(true)
+                && c.roots.iter().any(|r| r == "enable"))
+                || (polarity.toggle == Some(false) && c.roots.iter().any(|r| r == "disable"));
         }
 
         Self {
@@ -711,6 +731,162 @@ fn is_numeric_operand_concept(concept: &QueryConcept) -> bool {
                 | "num"
         )
     })
+}
+
+fn is_negative_toggle_name_piece(p: &str) -> bool {
+    matches!(
+        p,
+        "no" | "without" | "non" | "unset" | "clear" | "remove" | "off" | "disable" | "suppress"
+    )
+}
+
+fn is_clearing_method(m: &str) -> bool {
+    matches!(
+        m,
+        "take" | "clear" | "disable" | "unset" | "remove" | "reset" | "off"
+    )
+}
+
+fn is_enabling_method(m: &str) -> bool {
+    matches!(m, "enable" | "on")
+}
+
+fn text_matches_roots(text: &str, roots: &HashSet<String>) -> bool {
+    for tok in split_lexical_tokens(text) {
+        for piece in ident_pieces(tok) {
+            if inflection_roots(&piece).iter().any(|r| roots.contains(r)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect executable mutations in masked `body_code` that disable/clear (`want_pos == false`,
+/// e.g. `self.budget = None`, `self.cache = false`, `self.budget.take()`, `self.cache.clear()`,
+/// `del self.cache`) or enable (`want_pos == true`, e.g. `self.cache = true`, `self.cache.enable()`)
+/// a field or variable matching one of `target_roots`.
+fn body_has_toggle_mutation(
+    body_code: &str,
+    target_roots: &HashSet<String>,
+    want_pos: bool,
+) -> bool {
+    if target_roots.is_empty() {
+        return false;
+    }
+    for raw_seg in body_code.split(['\n', ';', '{', '}']) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // 1. Python `del <target>`
+        if !want_pos
+            && let Some(rest) = seg
+                .strip_prefix("del ")
+                .or_else(|| seg.strip_prefix("del\t"))
+            && text_matches_roots(rest.trim(), target_roots)
+        {
+            return true;
+        }
+        // 2. Clearing or enabling method call `<receiver>.<method>(...)`
+        let bytes = seg.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b != b'.' {
+                continue;
+            }
+            let after_dot = seg[idx + 1..].trim_start();
+            let meth_len = after_dot
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                .count();
+            if meth_len == 0 {
+                continue;
+            }
+            let meth = &after_dot[..meth_len];
+            let meth_matches = if want_pos {
+                is_enabling_method(meth)
+            } else {
+                is_clearing_method(meth)
+            };
+            if !meth_matches {
+                continue;
+            }
+            if !after_dot[meth_len..].trim_start().starts_with('(') {
+                continue;
+            }
+            // Walk back over the receiver expression immediately preceding `.`.
+            let before = seg[..idx].trim_end();
+            let recv_start = before
+                .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                .map_or(0, |p| p + 1);
+            let receiver = &before[recv_start..];
+            if text_matches_roots(receiver, target_roots) {
+                return true;
+            }
+        }
+        // 3. Mutating assignment `<lhs> = <None|false|False|null|true|True>` (excluding
+        //    declarations/bindings like `let budget = None` and control-flow `if let`).
+        let first_word = split_lexical_tokens(seg).next().unwrap_or("");
+        if matches!(
+            first_word,
+            "let" | "const" | "static" | "fn" | "def" | "if" | "while" | "for" | "match" | "return"
+        ) {
+            continue;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'=' {
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|j| bytes[j]);
+            let next = bytes.get(i + 1).copied();
+            if matches!(
+                prev,
+                Some(
+                    b'=' | b'!'
+                        | b'<'
+                        | b'>'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                )
+            ) || matches!(next, Some(b'=' | b'>'))
+            {
+                continue;
+            }
+            let lhs = seg[..i].trim();
+            let rhs = seg[i + 1..].trim_start();
+            if lhs.is_empty() || rhs.is_empty() || !text_matches_roots(lhs, target_roots) {
+                continue;
+            }
+            let tok_len = rhs
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b':')
+                .count();
+            if tok_len == 0 {
+                continue;
+            }
+            let tok = &rhs[..tok_len];
+            let tail = rhs[tok_len..].trim_start();
+            if tail.starts_with('(') || tail.starts_with('.') {
+                continue;
+            }
+            let leaf = tok.rsplit("::").next().unwrap_or(tok);
+            let rhs_matches = if want_pos {
+                matches!(leaf, "true" | "True")
+            } else {
+                matches!(leaf, "None" | "false" | "False" | "null")
+            };
+            if rhs_matches {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Check whether a candidate asserts the opposite polarity of any query qualifier, in either
@@ -1276,6 +1452,7 @@ pub(crate) struct CandidateEvidence {
     #[allow(dead_code)]
     pub(crate) is_stub: bool,
     pub(crate) opposite_polarity: bool,
+    pub(crate) missing_polarity_action: bool,
     pub(crate) verbatim_code_hit: bool,
 }
 
@@ -1283,13 +1460,17 @@ impl CandidateEvidence {
     /// Whether this candidate qualifies as a relaxed answer under the shared evidence model.
     ///
     /// Only `IdentSig` and `ExecCode` evidence count; `DocComment` and `Path` never qualify a
-    /// candidate. Opposite-polarity candidates are disqualified.
+    /// candidate. Opposite-polarity candidates and hits lacking code-backed evidence for an
+    /// explicit requested polarity action are disqualified.
     pub(crate) fn qualifies_relaxed(&self, query: &QueryModel) -> bool {
         if self.opposite_polarity {
             return false;
         }
         if self.verbatim_code_hit {
             return true;
+        }
+        if self.missing_polarity_action {
+            return false;
         }
         let n = query.concepts.len();
         if n == 0 || self.code_cov == 0 {
@@ -1405,13 +1586,10 @@ pub(crate) fn evaluate_candidate(
     } else {
         ""
     };
-    let (sig_code, sig_non_code) = if is_python {
-        let masked = crate::foil::mask_non_code_per_line(&[sig_stripped.as_str()], true).join("\n");
-        let non_code = extract_non_code(&sig_stripped, &masked);
-        (masked, non_code)
-    } else {
-        (sig_stripped, String::new())
-    };
+    let sig_lines: Vec<&str> = sig_stripped.lines().collect();
+    let sig_joined = sig_lines.join("\n");
+    let sig_code = crate::foil::mask_non_code_per_line(&sig_lines, is_python).join("\n");
+    let sig_non_code = extract_non_code(&sig_joined, &sig_code);
 
     let body_lines: Vec<&str> = cand.body.lines().collect();
     let body_joined = body_lines.join("\n");
@@ -1476,6 +1654,26 @@ pub(crate) fn evaluate_candidate(
     }
     let arith_op_supported = has_matched_arith_op(&matched_ident_roots, &body_code);
 
+    // Check code-backed toggle evidence (setter name like `no_<target>` or executable mutation
+    // like `self.<target> = None` / `false` / `.clear()` / `.take()`).
+    let target_roots: HashSet<String> = query
+        .concepts
+        .iter()
+        .filter(|c| !c.is_polarity_action)
+        .flat_map(|c| c.roots.iter().cloned())
+        .collect();
+    let has_target_in_name = query
+        .concepts
+        .iter()
+        .any(|c| !c.is_polarity_action && name_ch.matches(c));
+    let name_neg_toggle = query.polarity.toggle == Some(false)
+        && has_target_in_name
+        && name_pieces.iter().any(|p| is_negative_toggle_name_piece(p));
+    let body_neg_toggle = query.polarity.toggle == Some(false)
+        && body_has_toggle_mutation(&body_code, &target_roots, false);
+    let body_pos_toggle = query.polarity.toggle == Some(true)
+        && body_has_toggle_mutation(&body_code, &target_roots, true);
+
     // 3. Record per-concept evidence tier and channel counts.
     let mut tiers = Vec::with_capacity(query.concepts.len());
     let mut code_cov = 0usize;
@@ -1487,9 +1685,15 @@ pub(crate) fn evaluate_candidate(
     let mut exact_name_word_cov = 0usize;
 
     for c in &query.concepts {
-        let in_name = name_ch.matches(c);
-        let in_ident_sig = ident_sig_ch.matches(c);
-        let in_exec = exec_ch.matches(c) || (arith_op_supported && is_numeric_operand_concept(c));
+        let neg_toggle_name = c.is_negative_toggle(query) && name_neg_toggle;
+        let neg_toggle_exec = c.is_negative_toggle(query) && body_neg_toggle;
+        let pos_toggle_exec = c.is_positive_toggle(query) && body_pos_toggle;
+        let in_name = name_ch.matches(c) || neg_toggle_name;
+        let in_ident_sig = ident_sig_ch.matches(c) || neg_toggle_name;
+        let in_exec = exec_ch.matches(c)
+            || (arith_op_supported && is_numeric_operand_concept(c))
+            || neg_toggle_exec
+            || pos_toggle_exec;
         let in_doc = doc_ch.matches(c);
         let in_path = path_ch.matches(c);
 
@@ -1593,7 +1797,8 @@ pub(crate) fn evaluate_candidate(
                 .predicates
                 .iter()
                 .any(|(pref, _)| **p == *pref);
-            in_concept || in_pred_prefix
+            let in_neg_toggle = name_neg_toggle && is_negative_toggle_name_piece(p);
+            in_concept || in_pred_prefix || in_neg_toggle
         })
         .count();
     let name_piece_count = distinct_name_pieces.len();
@@ -1606,6 +1811,11 @@ pub(crate) fn evaluate_candidate(
     let is_callable = matches!(cand.kind, "function" | "method");
     let is_stub = is_stub_callable(cand.kind, cand.path, cand.body);
     let opposite_polarity = has_opposite_polarity(query, cand.kind, &name_pieces, &body_code);
+    let missing_polarity_action = query
+        .concepts
+        .iter()
+        .zip(&tiers)
+        .any(|(c, t)| c.is_polarity_action && !t.is_code_backed());
 
     CandidateEvidence {
         tiers,
@@ -1624,6 +1834,7 @@ pub(crate) fn evaluate_candidate(
         is_callable,
         is_stub,
         opposite_polarity,
+        missing_polarity_action,
         verbatim_code_hit,
     }
 }
@@ -1727,6 +1938,60 @@ mod tests {
         // Non-callables are not stubs
         assert!(!is_stub_callable("class", "a.py", "pass"));
         assert!(!is_stub_callable("struct", "a.rs", ""));
+    }
+
+    #[test]
+    fn rust_signature_masking_preserves_fields_and_lifetimes_without_comment_credit() {
+        let q = QueryModel::from_query("current number of threads");
+        let cand = CandidateInput {
+            id: "lib.rs:PoolBuilder",
+            name: "PoolBuilder",
+            kind: "struct",
+            path: "lib.rs",
+            sig: "pub struct PoolBuilder<'a> {\n    /// The number of threads.\n    num_threads: usize,\n    current: &'a str,\n}",
+            body: "",
+        };
+        let ev = evaluate_candidate(&q, &cand);
+        // `current` and `threads` come from real fields (`IdentSig`), while `number` is ONLY
+        // in the field doc comment (`DocComment`), never `IdentSig`.
+        assert_eq!(ev.ident_sig_cov, 2);
+        assert_eq!(ev.code_cov, 2);
+        assert_eq!(ev.doc_cov, 2); // `number` and `threads` in field doc comment
+        assert_eq!(
+            ev.tiers,
+            vec![
+                EvidenceTier::IdentSig,
+                EvidenceTier::DocComment,
+                EvidenceTier::IdentSig
+            ]
+        );
+    }
+
+    #[test]
+    fn toggle_mutation_detects_negative_assignment_and_excludes_let_binding() {
+        let q = QueryModel::from_query("disable retry budget");
+        let setter = CandidateInput {
+            id: "retry.rs:Builder::no_budget",
+            name: "no_budget",
+            kind: "method",
+            path: "src/retry.rs",
+            sig: "/// Set no retry budget.\npub fn no_budget(mut self) -> Self",
+            body: "{\n    self.budget = None;\n    self\n}",
+        };
+        let consumer = CandidateInput {
+            id: "retry.rs:Policy::retry",
+            name: "retry",
+            kind: "method",
+            path: "src/retry.rs",
+            sig: "/// Does not disable retry budget.\nfn retry(&mut self)",
+            body: "{\n    let budget: Option<u32> = None;\n    if let Some(ref b) = self.budget { b.withdraw(); }\n}",
+        };
+        let ev_setter = evaluate_candidate(&q, &setter);
+        assert!(!ev_setter.missing_polarity_action);
+        assert!(ev_setter.qualifies_relaxed(&q));
+        let ev_consumer = evaluate_candidate(&q, &consumer);
+        assert!(ev_consumer.missing_polarity_action);
+        assert!(!ev_consumer.qualifies_relaxed(&q));
     }
 
     #[test]

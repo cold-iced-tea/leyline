@@ -482,3 +482,213 @@ fn expanded_pool_finds_covered_candidate_past_limit() {
     assert_eq!(v["matches"][0]["symbol_id"], "z.py:render", "{v}");
     assert_eq!(v["matches"][0]["match_kind"], "relaxed", "{v}");
 }
+
+#[test]
+fn rust_signature_comments_and_attribute_literals_do_not_qualify() {
+    // High 1 witnesses: inline `/* */`, `#[deprecated(note = "...")]`, and inline `//` comments
+    // in Rust signatures must never qualify an unrelated function.
+    for (label, src) in [
+        (
+            "inline block comment",
+            "pub fn process(/* payroll tax withholding */ data: i32) -> i32 { data }\n",
+        ),
+        (
+            "deprecated note literal",
+            "#[deprecated(note = \"payroll tax withholding\")]\npub fn process(data: i32) -> i32 { data }\n",
+        ),
+        (
+            "inline line comment",
+            "pub fn process(\n    // payroll tax withholding\n    data: i32,\n) -> i32 { 0 }\n",
+        ),
+    ] {
+        let mut r = Repo::new(&[("lib.rs", src)]);
+        for q in [
+            "calculate payroll tax withholding",
+            "process payroll tax withholding now",
+        ] {
+            let res = r.find(q);
+            assert_eq!(res["status"], "not_found", "{label} / {q}: {res}");
+            assert_eq!(res["do_not_infer"], true, "{label} / {q}: {res}");
+        }
+        // Real parameter `data` after the stripped comment/attribute is still preserved in relaxed
+        // IdentSig evaluation (kills skipping unflattened signature recovery for inline `//`).
+        let keep = r.find("process data extra");
+        assert_eq!(keep["status"], "ok", "{label}: {keep}");
+        assert_eq!(ids(&keep)[0], "lib.rs:process", "{label}: {keep}");
+    }
+
+    // Positive control: `calculate payroll tax withholding` still finds a real payroll function.
+    let mut pos = Repo::new(&[(
+        "lib.rs",
+        "pub fn calculate_payroll(tax: i64, withholding: i64) -> i64 { tax + withholding }\n",
+    )]);
+    let found = pos.find("calculate payroll tax withholding");
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(ids(&found)[0], "lib.rs:calculate_payroll", "{found}");
+    assert_eq!(found["matches"][0]["match_kind"], "relaxed", "{found}");
+}
+
+#[test]
+fn polarity_action_requires_code_evidence_and_prefers_setter_over_consumer() {
+    // High 3 witness (reqwest shape): Builder::no_budget (`self.budget = None`) must rank first
+    // for `disable retry budget`, not Policy::retry (a consumer that spends the budget) and not
+    // a consumer that mentions `disable` only in documentation.
+    let retry_rs = r#"
+pub struct Builder {
+    budget: Option<f32>,
+}
+impl Builder {
+    /// Set no retry budget.
+    pub fn no_budget(mut self) -> Self {
+        self.budget = None;
+        self
+    }
+}
+pub struct Policy {
+    budget: Option<f32>,
+}
+impl Policy {
+    /// Check retry budget while spending it (does not disable retry budget).
+    pub fn retry(&mut self) -> bool {
+        if let Some(ref b) = self.budget {
+            return *b > 0.0;
+        }
+        false
+    }
+}
+"#;
+    let mut r = Repo::new(&[("src/retry.rs", retry_rs)]);
+    let res = r.find("disable retry budget");
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(ids(&res)[0], "src/retry.rs:Builder::no_budget", "{res}");
+    assert!(
+        !ids(&res)
+            .iter()
+            .any(|id| id == "src/retry.rs:Policy::retry"),
+        "consumer without disable code evidence must not qualify: {res}"
+    );
+
+    // Negative control: consumer alone (even with `disable` in doc comment and a local `let`
+    // binding) must abstain because documentation cannot back the requested action.
+    let consumer_only = r#"
+pub struct Policy {
+    budget: Option<f32>,
+}
+impl Policy {
+    /// Does not disable retry budget.
+    pub fn retry(&mut self) -> bool {
+        let budget: Option<f32> = None;
+        let _ = budget;
+        if let Some(ref b) = self.budget {
+            return *b > 0.0;
+        }
+        false
+    }
+}
+"#;
+    let mut neg = Repo::new(&[("src/retry.rs", consumer_only)]);
+    let miss = neg.find("disable retry budget");
+    assert_eq!(miss["status"], "not_found", "{miss}");
+    assert_eq!(miss["do_not_infer"], true, "{miss}");
+
+    // Positive control: executable negative assignment alone (`self.budget = None`) backs `disable`
+    // even when the setter name does not contain `no_`.
+    let mut body_setter = Repo::new(&[(
+        "src/retry.rs",
+        "pub struct Builder { budget: Option<f32> }\nimpl Builder {\n    pub fn unlimited(mut self) -> Self { self.budget = None; self }\n}\n",
+    )]);
+    let ok = body_setter.find("disable budget");
+    assert_eq!(ok["status"], "ok", "{ok}");
+    assert_eq!(ids(&ok)[0], "src/retry.rs:Builder::unlimited", "{ok}");
+
+    // Positive control: negative setter name (`no_budget`) backs `disable` even when its body
+    // delegates without a direct `= None` assignment.
+    let mut name_setter = Repo::new(&[(
+        "src/retry.rs",
+        "pub struct Builder;\nimpl Builder {\n    /// Set no budget.\n    pub fn no_budget(self) -> Self { self.inner() }\n}\n",
+    )]);
+    let ok_name = name_setter.find("disable budget");
+    assert_eq!(ok_name["status"], "ok", "{ok_name}");
+    assert_eq!(
+        ids(&ok_name)[0],
+        "src/retry.rs:Builder::no_budget",
+        "{ok_name}"
+    );
+}
+
+#[test]
+fn opposite_polarity_header_and_body_hits_are_vetoed() {
+    // High 4 witnesses: all query terms appear in the header signature, so header AND matches
+    // before the relaxed OR gate; the polarity veto must still reject them.
+    for (src, q) in [
+        (
+            "def disable_cache(enable, cache):\n    return cache.clear()\n",
+            "enable cache",
+        ),
+        (
+            "def deny_access(allow, access):\n    return False\n",
+            "allow access",
+        ),
+        (
+            "def export_without_compression(export, compression, with_options):\n    return export\n",
+            "export with compression",
+        ),
+        (
+            "def disable_cache(x):\n    \"\"\"enable cache\"\"\"\n    return x\n",
+            "enable cache",
+        ),
+    ] {
+        let mut r = Repo::new(&[("app.py", src)]);
+        let res = r.find(q);
+        assert_eq!(res["status"], "not_found", "{q}: {res}");
+        assert_eq!(res["do_not_infer"], true, "{q}: {res}");
+    }
+
+    // Positive control: `enable cache` still finds `enable_cache` (both alone and alongside a
+    // vetoed opposite-polarity header hit even at limit=1).
+    let mut pos = Repo::new(&[(
+        "app.py",
+        "def enable_cache(cache):\n    return cache.init()\n",
+    )]);
+    let found = pos.find("enable cache");
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(ids(&found)[0], "app.py:enable_cache", "{found}");
+
+    let mut paired = Repo::new(&[
+        (
+            "a.py",
+            "def disable_cache(enable, cache, enable_mode, cache_mode):\n    return 0\n",
+        ),
+        ("b.py", "def enable_cache(enable, cache):\n    return 1\n"),
+        ("c.py", "def enable_cache(enable, cache):\n    return 2\n"),
+    ]);
+    let two = paired
+        .1
+        .run("find", &json!({"query": "enable cache", "limit": 2}))
+        .unwrap();
+    assert_eq!(two["status"], "ok", "{two}");
+    assert_eq!(
+        ids(&two),
+        vec!["b.py:enable_cache", "c.py:enable_cache"],
+        "{two}"
+    );
+
+    // Proven identity preservation: querying the exact bare name or spaced symbol ID is not vetoed.
+    let exact_bare = paired.find("disable_cache");
+    assert_eq!(exact_bare["status"], "ok", "{exact_bare}");
+    assert_eq!(ids(&exact_bare)[0], "a.py:disable_cache", "{exact_bare}");
+    assert!(exact_bare["matches"][0].get("match_kind").is_none());
+
+    let mut spaced = Repo::new(&[(
+        "enable cache/app.py",
+        "def disable_cache(enable, cache):\n    return cache.clear()\n",
+    )]);
+    let exact_id = spaced.find("enable cache/app.py:disable_cache");
+    assert_eq!(exact_id["status"], "ok", "{exact_id}");
+    assert_eq!(
+        ids(&exact_id)[0],
+        "enable cache/app.py:disable_cache",
+        "{exact_id}"
+    );
+    assert!(exact_id["matches"][0].get("match_kind").is_none());
+}
