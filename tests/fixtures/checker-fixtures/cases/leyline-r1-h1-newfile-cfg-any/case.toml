@@ -12,7 +12,7 @@ description = "New file starting with #![cfg(any(test, unix))] exports a taint s
 
 [expect.rooted]
 verdicts = ["unknown"]
-reasons = ["parse_error"]
+reasons = ["code_reach_unproven"]
 
 [expect.rootless]
 verdicts = ["unknown"]

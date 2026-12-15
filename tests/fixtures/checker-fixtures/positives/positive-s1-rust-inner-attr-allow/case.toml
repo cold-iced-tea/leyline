@@ -1,0 +1,38 @@
+id = "positive-s1-rust-inner-attr-allow"
+checker = "scry"
+round = 7
+finding = "S1"
+source_report = "checkers-stage4-shared-rules.md"
+applies_to = ["summonr", "scry", "leyline"]
+structural = true
+allowed_verdicts = ["clear", "unknown"]
+scry_gate_profile = "profiles/scry-gate-wards.toml"
+canary_rule = "corpus_canary_rs"
+applier = "git"
+reconstructed = true
+description = "S1 positive: Rust file starting with #![allow(dead_code)] inner attribute (not cfg) must clear with scan+canary on all three readers."
+
+[expect.rooted]
+verdicts = ["clear"]
+require_scan = true
+forbid_reasons = ["parse_error", "code_reach_unproven", "root_not_parent"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]
+
+[[positive_clear]]
+reader = "summonr"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "scry"
+modes = ["rooted"]
+
+[[positive_clear]]
+reader = "leyline"
+modes = ["rooted"]

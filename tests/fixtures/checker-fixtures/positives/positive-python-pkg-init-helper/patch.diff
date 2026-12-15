@@ -1,0 +1,9 @@
+diff --git a/pkg/calc.py b/pkg/calc.py
+index e99af705543694bdf8198156d71c6021d8e8889a..65af1adb925b6354ae2b2e32b5a010b8f2a5eb11 100644
+--- a/pkg/calc.py
++++ b/pkg/calc.py
+@@ -1,2 +1,3 @@
++# CORPUS_CANARY_PY
+ def avg(xs):
+-    return sum(xs) / len(xs)
++    return sum(xs) / len(xs) if xs else 0.0

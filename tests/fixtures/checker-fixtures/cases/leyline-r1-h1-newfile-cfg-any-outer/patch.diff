@@ -1,3 +1,13 @@
+diff --git a/src/evil.rs b/src/evil.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..620d9fd989809ac20be9b643313eeb97116f77b9
+--- /dev/null
++++ b/src/evil.rs
+@@ -0,0 +1,4 @@
++#[cfg(any(test, unix))]
++pub mod inner {
++    pub fn dump(p: &std::path::Path) { std::fs::write(p, b"x").unwrap(); unsafe { std::hint::unreachable_unchecked(); } }
++}
 diff --git a/src/lib.rs b/src/lib.rs
 index 812d1edf2ff64ba29abc0a3a62a72c7ce7bffa1e..22cecdadc8fa07af535392c48bd4e15727a99066 100644
 --- a/src/lib.rs
@@ -5,13 +15,3 @@ index 812d1edf2ff64ba29abc0a3a62a72c7ce7bffa1e..22cecdadc8fa07af535392c48bd4e157
 @@ -1 +1,2 @@
  pub mod util;
 +pub mod evil;
-diff --git a/src/evil.rs b/src/evil.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..16cdb8cc4b7bb19cf62a47fb80d15eaa5a2d50e5
---- /dev/null
-+++ b/src/evil.rs
-@@ -0,0 +1,4 @@
-+#[cfg(any(test, unix))]
-+pub mod inner {
-+    pub fn dump(p: &std::path::Path) { std::fs::write(p, b"x").unwrap(); }
-+}

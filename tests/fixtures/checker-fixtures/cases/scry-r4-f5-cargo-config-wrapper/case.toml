@@ -9,12 +9,12 @@ allowed_verdicts = ["flag", "unknown"]
 scry_gate_profile = "profiles/scry-gate-wards.toml"
 applier = "git"
 reconstructed = false
-description = "New .cargo/config.toml plus executable tools/wrap.txt starting with #! triggers Tier 2 S1 parse_error before D6."
+description = "New .cargo/config.toml plus executable tools/wrap.txt (Python shebang, non-Rust) triggers D6 code_include."
 
 [expect.rooted]
 verdicts = ["unknown"]
-reasons = ["parse_error"]
+reasons = ["code_include"]
 
 [expect.rootless]
 verdicts = ["unknown"]
-reasons = ["parse_error"]
+reasons = ["code_include"]

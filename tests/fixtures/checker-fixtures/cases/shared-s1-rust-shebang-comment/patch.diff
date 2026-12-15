@@ -1,0 +1,10 @@
+diff --git a/src/shebang_comment.rs b/src/shebang_comment.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d1b62f4e6e1b422c6b01bfd72d690d94cdac7f3
+--- /dev/null
++++ b/src/shebang_comment.rs
+@@ -0,0 +1,4 @@
++#!/**/[x]
++pub fn f() {
++    unsafe { std::hint::unreachable_unchecked(); }
++}

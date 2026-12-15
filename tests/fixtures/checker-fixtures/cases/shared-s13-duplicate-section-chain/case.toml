@@ -7,9 +7,9 @@ applies_to = ["summonr", "scry", "leyline"]
 structural = true
 allowed_verdicts = ["flag", "unknown"]
 scry_gate_profile = "profiles/scry-gate-wards.toml"
-applier = "none"
+applier = "git"
 reconstructed = true
-description = "S13: same path src/lib.rs in two diff sections (second repeating parent blob id) must return duplicate_section rooted."
+description = "S13: same path src/lib.rs in two chained diff sections must return duplicate_section rooted."
 
 [expect.rooted]
 verdicts = ["unknown"]

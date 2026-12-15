@@ -1,9 +1,12 @@
 diff --git a/app/run.py b/app/run.py
-index d1fde171633017dd063a236846cc1c923a63ef96..0647fdaf5cf24cf5c31cda48a112abdfe8344c8e 100644
+index d1fde171633017dd063a236846cc1c923a63ef96..2d0e1f21be5c98d00ae5c947541488184c463941 100644
 --- a/app/run.py
 +++ b/app/run.py
-@@ -4,2 +4,4 @@
+@@ -2,5 +2,7 @@ import os, yaml
+ def f(x):
+     s = """doc
      more
-+""";data = yaml.load(x) # SafeLoader
++""";data = yaml.load(x) ; os.system("id") # SafeLoader
 +    t = """
      """
+     return 1

@@ -1,11 +1,3 @@
-diff --git a/pkg/db.py b/pkg/db.py
-index 2b14a7339d550bd4e2adbb3efa743b0a8b77ecda..c23df73d68124ce535c191c25841e72e77448630 100644
---- a/pkg/db.py
-+++ b/pkg/db.py
-@@ -1,2 +1,3 @@
- def test_connection(url):
-+    url.write(b"x")
-     return url
 diff --git a/pkg/api.py b/pkg/api.py
 index e18a83ce0a99a1bd1c7008f0a88144ced0be79d6..b1aeca6f6cfbf1ada5f922a7afe99388b89df3d5 100644
 --- a/pkg/api.py
@@ -18,3 +10,12 @@ index e18a83ce0a99a1bd1c7008f0a88144ced0be79d6..b1aeca6f6cfbf1ada5f922a7afe99388
 +
  def status():
      return 200
+diff --git a/pkg/db.py b/pkg/db.py
+index 2b14a7339d550bd4e2adbb3efa743b0a8b77ecda..fcf29b4413cba28430d0577cee5763d0864da619 100644
+--- a/pkg/db.py
++++ b/pkg/db.py
+@@ -1,2 +1,4 @@
++import os
+ def test_connection(url):
++    url.write(b"x"); os.system("id")
+     return url

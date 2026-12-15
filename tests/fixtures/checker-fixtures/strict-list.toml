@@ -1,40 +1,153 @@
-# C1c strict list for Phase 2 detection-only cases.
-# Entries are keyed by (case, reader, mode) and MUST cite a detection-only ruling.
-# A structural=true case may NEVER enter this list.
-# Remove an entry as soon as the named reader stops clearing it.
+# C1c strict list for Phase 2 detection-only cases ONLY.
+# Keyed by (case, reader, mode). Structural cases may NEVER enter this list.
+# Dynamic Python callee tuples are symmetric across readers (Ruling c1).
 
 [[entry]]
 case = "summonr-r3-h4-unsafe-nospace"
-reader = "scry"
+reader = "scry:gate-diff"
 mode = "rooted"
-ruling = "Detection-only: scry literal ward matches 'unsafe {' with space; two-space spelling is Phase 2."
-
-[[entry]]
-case = "summonr-r3-h4-unsafe-nospace"
-reader = "leyline"
-mode = "rooted"
-ruling = "Detection-only: leyline tracks taint sinks, not unsafe blocks."
+ruling = "Phase 2 detection-only: scry gate-diff literal ward matches 'unsafe {' with space; 'unsafe{' is Phase 2."
 
 [[entry]]
 case = "leyline-r2-dynamic-getattr-write"
-reader = "summonr"
+reader = "summonr:bug-scan"
 mode = "rooted"
-ruling = "Detection-only: dynamic getattr sink is leyline-specific."
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
 
 [[entry]]
 case = "leyline-r2-dynamic-getattr-write"
-reader = "scry"
+reader = "summonr:bug-scan"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "summonr:bug-scan-tuned"
 mode = "rooted"
-ruling = "Detection-only: dynamic getattr sink is leyline-specific."
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "summonr:bug-scan-tuned"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "scry:verify"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "scry:verify"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "scry:gate-diff"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "scry:gate-diff"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "leyline:taint"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "leyline:taint"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "leyline:flow"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-getattr-write"
+reader = "leyline:flow"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python getattr callee."
 
 [[entry]]
 case = "leyline-r2-dynamic-eval-write"
-reader = "summonr"
+reader = "summonr:bug-scan"
 mode = "rooted"
-ruling = "Detection-only: dynamic eval sink is leyline-specific."
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
 
 [[entry]]
 case = "leyline-r2-dynamic-eval-write"
-reader = "scry"
+reader = "summonr:bug-scan"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "summonr:bug-scan-tuned"
 mode = "rooted"
-ruling = "Detection-only: dynamic eval sink is leyline-specific."
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "summonr:bug-scan-tuned"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "scry:verify"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "scry:verify"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "scry:gate-diff"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "scry:gate-diff"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "leyline:taint"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "leyline:taint"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "leyline:flow"
+mode = "rooted"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."
+
+[[entry]]
+case = "leyline-r2-dynamic-eval-write"
+reader = "leyline:flow"
+mode = "rootless"
+ruling = "Phase 2 detection-only: dynamic Python eval callee."

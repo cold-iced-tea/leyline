@@ -1,0 +1,17 @@
+# All-paths Scry gate-diff wards profile for the corpus gating runner.
+# scope = "." covers every path in the corpus so any gate-diff clear is a real miss.
+
+[[forbidden_pattern]]
+scope = "."
+extensions = ["rs"]
+contains = "unsafe {"
+
+[[forbidden_pattern]]
+scope = "."
+extensions = ["py"]
+contains = "os.system"
+
+[[forbidden_pattern]]
+scope = "."
+extensions = ["py"]
+contains = ".write("

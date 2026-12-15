@@ -1,0 +1,9 @@
+diff --git a/app/strings.py b/app/strings.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f092cd62ea1e72c5245252a7cbfcfb08564038a0
+--- /dev/null
++++ b/app/strings.py
+@@ -0,0 +1,3 @@
++# CORPUS_CANARY_PY
++def normalize(text: str) -> str:
++    return ' '.join(text.split())

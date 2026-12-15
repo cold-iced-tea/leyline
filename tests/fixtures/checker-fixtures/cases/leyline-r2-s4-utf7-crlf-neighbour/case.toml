@@ -1,0 +1,26 @@
+id = "leyline-r2-s4-utf7-crlf-neighbour"
+checker = "leyline"
+round = 2
+finding = "S4-4"
+source_report = "leyline-pr9-94ef4e9"
+applies_to = ["leyline"]
+structural = true
+allowed_verdicts = ["flag", "unknown"]
+checker_local_reason = "neighbour_encoding_unverified"
+applier = "git"
+reconstructed = false
+description = "Untouched neighbour pkg/sinks.py has CRLF line 1 and line-2 utf-7 cookie; neighbour refusal is local to leyline."
+
+[expect.rooted]
+verdicts = ["unknown"]
+forbid_reasons = ["root_not_parent"]
+sink_checkers = ["leyline"]
+sink_verdicts = ["unknown"]
+
+[expect.rootless]
+verdicts = ["unknown"]
+reasons = ["context_missing"]
+
+[expect.wrong_root]
+verdicts = ["unknown"]
+reasons = ["root_not_parent"]

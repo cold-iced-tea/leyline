@@ -1,9 +1,9 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42..fe2c86dc54079b108fffc835bdc98ff23b31fb89 100644
+index ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42..21dd294cff77ab09bfa939ba49bfc71fa6bc0d56 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1,1 +1,4 @@
+@@ -1 +1,4 @@
  fn a() {}
 +#[cfg(test)]
 +use std::fmt;
-+pub fn f(p: *const u8) -> u8 { unsafe { *p } }
++pub fn f(p: *const u8) -> u8 { unsafe { *p } ; let _ = std::fs::write("out", b"x"); }

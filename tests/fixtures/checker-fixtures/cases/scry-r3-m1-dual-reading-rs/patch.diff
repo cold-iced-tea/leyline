@@ -1,8 +1,10 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index c33d4bbe342862e5e3f135b8f61710f2ad624491..7be9b7df7d2d4641e4b49b74fa6d4746a59e69b7 100644
+index c33d4bbe342862e5e3f135b8f61710f2ad624491..f6d54883cae7d489b084ae35569fbc1636f8ba68 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -2,2 +2,3 @@
+@@ -1,4 +1,5 @@
+ pub const HELP: &str = "
  usage: tool
-+"; pub fn f(p: *const u8) -> u8 { unsafe/*"*/{ *p } } pub const MORE: &str = "
++"; pub fn f(p: *const u8) -> u8 { let _ = std::fs::write("out", b"x"); unsafe/*"*/{ *p } } pub const MORE: &str = "
  more text
+ ";

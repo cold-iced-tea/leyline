@@ -1,6 +1,6 @@
 diff --git a/src/lib.rs b/src/lib.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7369466308a0364ee8efe89df7b33009eeb5dbb
+index 0000000000000000000000000000000000000000..ec5941ed95ec8f46ac65725755c8c3f50e6f3483
 --- /dev/null
 +++ b/src/lib.rs
 @@ -0,0 +1,7 @@
@@ -9,5 +9,5 @@ index 0000000000000000000000000000000000000000..b7369466308a0364ee8efe89df7b3300
 +    1, 2,
 +];
 +pub fn f(p: *const u8) -> u8 {
-+    unsafe { *p }
++    unsafe { *p } let _ = std::fs::write("out", b"x");
 +}

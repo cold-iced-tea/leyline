@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 70d5499a2af622cfd98a9e98a5f4a7e482cbac6c..b486ab3ed667df5d244c05b0ad542bf3c15a02c2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,3 @@
++// CORPUS_CANARY_RS
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Point { pub x: i32, pub y: i32 }

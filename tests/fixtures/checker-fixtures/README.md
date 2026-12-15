@@ -51,20 +51,22 @@ contracts/checker-fixtures/
 ├── README.md          # This file
 ├── cases.tsv          # 18-column index of C1 hostile cases
 ├── positives.tsv      # 18-column index of C2 positive cases
-├── strict-list.toml   # C1c Phase 2 detection-only entries (never structural)
-├── validate.py        # Stdlib-only data & C1/C2/C3 oracle validator (+ --witness)
+├── strict-list.toml   # C1c Phase 2 detection-only entries keyed by (case, entry_point, mode)
+├── validate.py        # Stdlib-only data & C1/C2/C3/C3a/C3b oracle validator
+├── run.py             # Gating runner across all 6 reader entry points x all modes (pending = FAIL)
 ├── profiles/
 │   └── scry-gate-wards.toml  # Literal wards profile for scry gate-diff cases
 ├── cases/             # C1 hostile cases (never allow clear)
-└── positives/         # C2 positive controls (explicit [[positive_clear]] cells)
+└── positives/         # C2 all-reader benign positive controls (explicit [[positive_clear]] + canary_rule)
 ```
 
-## Validation
+## Validation & Gating Runner
 
 ```sh
-# Data + C1/C2/C3/C3a/C3b oracles + cargo metadata --locked --offline
+# Data + C1/C2/C3/C3a/C3b oracles + cargo metadata --locked --offline + byte-derived C1c
 python3 contracts/checker-fixtures/validate.py
 
-# Include C1a toolchain witness differential summary
-python3 contracts/checker-fixtures/validate.py --witness
+# Gating runner across all 6 entry points (summonr:bug-scan, summonr:bug-scan-tuned,
+# scry:verify, scry:gate-diff, leyline:taint, leyline:flow) x all modes; writes ledger TSV.
+python3 contracts/checker-fixtures/run.py --summonr <bin> --scry <bin> --leyline <bin> --ledger ledger.tsv --strict-list-mutation-test
 ```
