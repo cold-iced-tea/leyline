@@ -1,0 +1,12 @@
+diff --git a/pkg/util.py b/pkg/util.py
+index 6c04cdcfd293555ac470db57578215d182a76d60..1111111111111111111111111111111111111111 100644
+--- a/pkg/util.py
++++ b/pkg/util.py
+@@ -1,6 +1,5 @@
+ def normalize(key):
+-    cleaned = key.strip()
+-    return cleaned.lower()
++    return key.strip().lower()
+ 
+ 
+ def total(values):

@@ -216,7 +216,32 @@ fn looks_like_unified_diff_and_sink_guard_name_heuristics() {
             "expected guard for {kw}"
         );
     }
-    assert_eq!(infer_sink_or_guard_from_name("compute_sum"), None);
+    assert_eq!(infer_sink_or_guard_from_name("checkInput"), Some("guard"));
+    assert_eq!(
+        infer_sink_or_guard_from_name("verifySignature"),
+        Some("guard")
+    );
+    // Negated / unchecked methods must never be treated as guards.
+    for non_guard in [
+        "unreachable_unchecked",
+        "std::hint::unreachable_unchecked",
+        "get_unchecked",
+        "from_utf8_unchecked",
+        "getUnchecked",
+        "unverified_read",
+        "unguarded_call",
+        "unvalidated",
+        "unauthenticated",
+        "skip_check",
+        "bypass_auth",
+        "compute_sum",
+    ] {
+        assert_eq!(
+            infer_sink_or_guard_from_name(non_guard),
+            None,
+            "must not classify {non_guard} as guard or sink"
+        );
+    }
 }
 
 #[test]

@@ -620,22 +620,73 @@ fn role_for_edge(kind: &str, dir: Direction) -> Option<&'static str> {
     crate::marain::cpg_role_for_edge(kind, dir).map(::marain::CpgRole::as_str)
 }
 
-fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {
+/// Name fragments that mark a callee as a sink (it executes, writes, applies, deletes or
+/// sends). Shared by `@aspect` taint tags and the `taint`/`flow` diff checkers.
+pub(crate) const SINK_WORDS: &[&str] = &["exec", "write", "apply", "delete", "send"];
+/// Name fragments that mark a callee as a guard (it verifies, checks, validates, guards,
+/// redacts or authenticates).
+pub(crate) const GUARD_WORDS: &[&str] = &["verify", "check", "validate", "guard", "redact", "auth"];
+
+/// The sink word a name contains, if any (case-insensitive).
+pub(crate) fn sink_word(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("exec")
-        || lower.contains("write")
-        || lower.contains("apply")
-        || lower.contains("delete")
-        || lower.contains("send")
-    {
+    SINK_WORDS.iter().copied().find(|w| lower.contains(w))
+}
+
+/// Split an identifier or qualified path into lowercase ASCII words on non-alphanumeric
+/// separators (`_`, `::`, `.`, `-`) and CamelCase boundaries.
+fn ident_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_camel = !cur.is_empty()
+            && c.is_ascii_uppercase()
+            && (chars[i - 1].is_ascii_lowercase()
+                || (chars[i - 1].is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+        if split_camel {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Negating prefixes that invert a following guard word (e.g. `skip_check`, `bypass_auth`).
+const GUARD_NEGATORS: &[&str] = &[
+    "no", "non", "skip", "bypass", "disable", "without", "ignore",
+];
+
+/// True when a name carries a positive guard word at a word boundary (case-insensitive).
+/// Negated names such as `unreachable_unchecked`, `get_unchecked`, `from_utf8_unchecked`,
+/// `unverified`, `unguarded`, `unauthenticated`, `skip_check`, or `bypass_auth` are NOT guards.
+pub(crate) fn is_guard_name(name: &str) -> bool {
+    let words = ident_words(name);
+    for (idx, word) in words.iter().enumerate() {
+        if GUARD_WORDS.iter().any(|w| word.starts_with(w)) {
+            let negated = idx > 0 && GUARD_NEGATORS.contains(&words[idx - 1].as_str());
+            if !negated {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn infer_sink_or_guard_from_name(name: &str) -> Option<&'static str> {
+    if sink_word(name).is_some() {
         Some("sink")
-    } else if lower.contains("verify")
-        || lower.contains("check")
-        || lower.contains("validate")
-        || lower.contains("guard")
-        || lower.contains("redact")
-        || lower.contains("auth")
-    {
+    } else if is_guard_name(name) {
         Some("guard")
     } else {
         None

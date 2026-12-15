@@ -1,0 +1,12 @@
+diff --git a/src/util.rs b/src/util.rs
+index 487aaea3c2928d2b032739f0f36dd7c99aaecf1a..1111111111111111111111111111111111111111 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -7,3 +7,7 @@
+         x
+     }
+ }
++
++pub fn double(x: i64) -> i64 {
++    x.saturating_mul(2)
++}

@@ -93,9 +93,9 @@ fn execute(
     about = "On-demand Rust and Python symbol indexer, dependency graph, and claim verifier"
 )]
 struct Cli {
-    /// Repository root directory to index and query.
-    #[arg(long, global = true, default_value = ".")]
-    root: PathBuf,
+    /// Repository root directory to index and query (defaults to '.' for non-checker commands; `taint` and `flow` have no implicit root and return `unknown` `context_missing` on existing-file edits when omitted).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
     /// Path to the SQLite WAL cache database (defaults to ~/.cache/leyline/<hash>.sqlite).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
@@ -255,6 +255,36 @@ enum Command {
         /// Path to the Scry repo digest JSON file.
         file: PathBuf,
     },
+    /// Score a unified diff for new quarantines or tainted edges against the checkout at --root (the parent). Prints one JSON verdict; exits 0 clear, 1 flag, 3 unknown, 2 usage error.
+    Taint {
+        /// Unified diff file to score, or '-' to read it from stdin.
+        #[arg(long)]
+        diff: String,
+        /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
+        #[arg(long)]
+        root_manifest: Option<PathBuf>,
+        /// R35: Expected git tree object id for `--root` / `--root-manifest`.
+        #[arg(long)]
+        parent_tree: Option<String>,
+        /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
+        #[arg(long)]
+        external_macros_noread: Option<PathBuf>,
+    },
+    /// Score a unified diff for new quarantines or tainted call flows one hop through neighbours, against the checkout at --root (the parent). Prints one JSON verdict; exits 0 clear, 1 flag, 3 unknown, 2 usage error.
+    Flow {
+        /// Unified diff file to score, or '-' to read it from stdin.
+        #[arg(long)]
+        diff: String,
+        /// R15: Path to a parent-tree manifest (`git ls-tree -r --full-tree` output) outside --root.
+        #[arg(long)]
+        root_manifest: Option<PathBuf>,
+        /// R35: Expected git tree object id for `--root` / `--root-manifest`.
+        #[arg(long)]
+        parent_tree: Option<String>,
+        /// R6 / R23: Optional path to `external-macros-noread.tsv` loaded at run time.
+        #[arg(long)]
+        external_macros_noread: Option<PathBuf>,
+    },
     /// Run the Leyline MCP server over stdio.
     Mcp {
         /// Disable claim anchoring and allow read/verify operations only.
@@ -265,12 +295,52 @@ enum Command {
 fn main() -> Result<ExitCode> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        // For the diff checkers, help or version is never a verdict: with `taint` or `flow`
+        // anywhere on the line it is a usage error (exit 2, nothing on stdout), so an exit code
+        // read as a verdict can never say `clear`. `leyline --help` alone still succeeds.
+        Err(e)
+            if !e.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|a| a == "taint" || a == "flow") =>
+        {
+            let _ = writeln!(io::stderr(), "{e}");
+            return Ok(ExitCode::from(2));
+        }
         Err(e) if !e.use_stderr() => {
             write_stdout_raw(&e.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
         Err(e) => e.exit(),
     };
+    if let Command::Taint {
+        diff,
+        root_manifest,
+        parent_tree,
+        external_macros_noread,
+    }
+    | Command::Flow {
+        diff,
+        root_manifest,
+        parent_tree,
+        external_macros_noread,
+    } = &cli.command
+    {
+        let kind = if matches!(cli.command, Command::Taint { .. }) {
+            leyline_core::checker::CheckerKind::Taint
+        } else {
+            leyline_core::checker::CheckerKind::Flow
+        };
+        return run_diff_checker(
+            kind,
+            diff,
+            cli.root.as_deref(),
+            root_manifest.as_deref(),
+            parent_tree.as_deref(),
+            external_macros_noread.as_deref(),
+            cli.orth,
+        );
+    }
     if let Command::OrthCheck { target } = &cli.command {
         let payload = read_orth_input(target)?;
         let trimmed = payload.strip_suffix('\n').unwrap_or(&payload);
@@ -329,7 +399,10 @@ fn main() -> Result<ExitCode> {
                 ),
                 None | Some(Format::MarainV03 | Format::Marain1) => None,
             },
-            Command::Mcp { .. } | Command::OrthCheck { .. } => None,
+            Command::Mcp { .. }
+            | Command::OrthCheck { .. }
+            | Command::Taint { .. }
+            | Command::Flow { .. } => None,
         };
         if let Some(reason) = orth_incompatible {
             eprintln!("E_ORTH_VIOLATION: {reason}");
@@ -340,8 +413,9 @@ fn main() -> Result<ExitCode> {
     {
         anyhow::bail!("task_id must not be empty or whitespace");
     }
+    let cli_root = cli.root.unwrap_or_else(|| PathBuf::from("."));
     let (root_hash, db) = {
-        let root = cli.root.canonicalize()?;
+        let root = cli_root.canonicalize()?;
         let root_hash = leyline_core::stable_path_hash(&root);
         let db = if let Some(path) = cli.db {
             path
@@ -380,7 +454,7 @@ fn main() -> Result<ExitCode> {
         Command::Mcp { .. } => Some(default_marain_format()?),
         _ => None,
     };
-    let mut engine = Engine::open(&cli.root, &db)?;
+    let mut engine = Engine::open(&cli_root, &db)?;
     let emit_with_orth = |text: &str, orth: bool| -> Result<ExitCode> {
         if orth && let Err(e) = leyline_core::marain_codec::decode_orth(text) {
             eprintln!("{e}");
@@ -498,7 +572,9 @@ fn main() -> Result<ExitCode> {
             };
             return emit_with_orth(&text, cli.orth);
         }
-        Command::OrthCheck { .. } => unreachable!("handled before engine open"),
+        Command::OrthCheck { .. } | Command::Taint { .. } | Command::Flow { .. } => {
+            unreachable!("handled before engine open")
+        }
         Command::ClaimCheck {
             action,
             claims,
@@ -571,6 +647,156 @@ fn ensure_no_symlink_dir(path: &Path) -> Result<()> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Environment variable naming the directory under which `taint`/`flow` create their private
+/// scratch tree (default `~/.cache/agent-targets`). The tree is removed when the check ends.
+const SCRATCH_DIR_ENV: &str = "LEYLINE_SCRATCH_DIR";
+
+/// `leyline taint|flow --diff FILE [--root CHECKOUT] [--root-manifest MANIFEST]`: one JSON verdict on stdout, exit 0 clear,
+/// 1 flag, 3 unknown, 2 usage error (nothing on stdout). There is no implicit `--root`.
+fn run_diff_checker(
+    kind: leyline_core::checker::CheckerKind,
+    diff: &str,
+    root: Option<&Path>,
+    root_manifest: Option<&Path>,
+    parent_tree: Option<&str>,
+    external_macros_noread: Option<&Path>,
+    orth: bool,
+) -> Result<ExitCode> {
+    use leyline_core::checker::{CheckOptions, check_diff_bytes, contract::safe_text};
+    let usage = |msg: &str| -> Result<ExitCode> {
+        eprintln!("{}: {}", kind.name(), safe_text(msg));
+        Ok(ExitCode::from(2))
+    };
+    if orth {
+        return usage("emits the JSON checker verdict and cannot run under --orth");
+    }
+    // S12: check every component of `--root` with `symlink_metadata` before canonicalising. A
+    // symlinked `--root` (or symlinked parent component) is not a usage error; it flows into
+    // `check_diff_bytes` and produces `unknown` (`root_not_parent`).
+    let (check_root, canon_root_for_scratch): (Option<PathBuf>, Option<PathBuf>) = match root {
+        None => (None, None),
+        Some(r) if leyline_core::checker::root_has_symlink_component(r) => {
+            let canon = r.canonicalize().ok();
+            (Some(r.to_path_buf()), canon)
+        }
+        Some(r) => match fs::symlink_metadata(r) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let canon = r.canonicalize().ok();
+                (Some(r.to_path_buf()), canon)
+            }
+            Ok(meta) if meta.file_type().is_dir() => match r.canonicalize() {
+                Ok(c) if c.is_dir() => (Some(r.to_path_buf()), Some(c)),
+                _ => return usage("--root is not a readable directory"),
+            },
+            _ => return usage("--root is not a readable directory"),
+        },
+    };
+    let mut opts = CheckOptions::new(PathBuf::new());
+    opts.root_manifest = root_manifest.map(Path::to_path_buf);
+    opts.parent_tree = parent_tree.map(str::to_owned);
+    opts.external_macros_noread = external_macros_noread.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("LEYLINE_EXTERNAL_MACROS_NOREAD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let cap = opts.limits.max_input_bytes;
+    let bytes = if diff == "-" {
+        let mut buf = Vec::new();
+        if io::stdin()
+            .take(cap as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return usage("could not read the diff from stdin");
+        }
+        buf
+    } else {
+        match fs::File::open(diff) {
+            Ok(f) => {
+                let mut buf = Vec::new();
+                if f.take(cap as u64 + 1).read_to_end(&mut buf).is_err() {
+                    return usage("could not read --diff");
+                }
+                buf
+            }
+            Err(_) => return usage("could not open --diff"),
+        }
+    };
+    opts.scratch_base = match std::env::var_os(SCRATCH_DIR_ENV).filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => match resolve_default_cache_dir(
+            &[".cache", "agent-targets"],
+            "set HOME or LEYLINE_SCRATCH_DIR",
+        ) {
+            Ok(d) => d,
+            Err(e) => return usage(&e.to_string()),
+        },
+    };
+    if let Some(ref cr) = canon_root_for_scratch
+        && resolve_existing_prefix(&opts.scratch_base).starts_with(cr)
+    {
+        return usage("the scratch directory must not be inside --root");
+    }
+    if fs::create_dir_all(&opts.scratch_base).is_err() {
+        return usage("the scratch directory could not be created");
+    }
+    match leyline_core::checker::fsx::check_base(&opts.scratch_base) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return usage(
+                "the scratch directory must belong to this user and not be writable by others (unless sticky)",
+            );
+        }
+        Err(_) => return usage("the scratch directory is not a readable directory"),
+    }
+    let report = check_diff_bytes(kind, &bytes, check_root.as_deref(), &opts);
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    let _ = writeln!(
+        io::stderr(),
+        "{}: verdict={} findings={} rules={:?} timing_ms={}",
+        kind.name(),
+        report.verdict().as_str(),
+        report.findings.len(),
+        rules,
+        report.timing_ms
+    );
+    // A verdict that cannot be delivered is unknown (exit 3), never read as a flag or clear.
+    if !matches!(write_stdout_line(&report.to_json_string()), Ok(true)) {
+        return Ok(ExitCode::from(3));
+    }
+    Ok(ExitCode::from(
+        u8::try_from(report.exit_code()).unwrap_or(3),
+    ))
+}
+
+/// Canonicalize the longest existing ancestor of `path` and append the rest, so a scratch path
+/// that does not exist yet is still compared against `--root` through any symlinks.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut rest = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for seg in rest.iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return abs,
+        }
     }
 }
 

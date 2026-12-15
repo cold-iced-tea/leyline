@@ -1,4 +1,5 @@
 pub mod aspect;
+pub mod checker;
 mod db;
 pub mod dbsp;
 pub mod foil;
