@@ -283,6 +283,10 @@ pub struct Neighbours {
     pub ambiguous: usize,
     /// Source files over the per-file cap that were not scanned for neighbours.
     pub unscanned_large: usize,
+    /// `.rs` / `.py` entries the walk could not read: symlinks, special or unreadable files,
+    /// names that are not plain paths. Python can still import such a file, so a flow verdict
+    /// that never saw it cannot be clear.
+    pub skipped: usize,
     pub walked: usize,
 }
 
@@ -334,14 +338,26 @@ pub fn find_neighbours(
                 "a directory under the root could not be walked; neighbours unknown",
             ));
         };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        let is_file = entry.file_type().is_some_and(|t| t.is_file());
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        if is_dir {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let Some(rel) = rel.to_str() else { continue };
+        let Some(rel) = rel.to_str() else {
+            if lang_of(&rel.to_string_lossy()).is_some() {
+                out.skipped += 1;
+            }
+            continue;
+        };
         let Some(lang) = lang_of(rel) else { continue };
+        if !is_file {
+            // A symlink or special file named like source: never followed, but counted.
+            out.skipped += 1;
+            continue;
+        }
         out.walked += 1;
         if out.walked > budget.max_walk_files {
             return Err(Finding::abstain(
@@ -359,7 +375,11 @@ pub fn find_neighbours(
                 "time budget exhausted while finding neighbours",
             ));
         }
-        if touched_paths.contains(rel) || !is_safe_rel(rel) {
+        if touched_paths.contains(rel) {
+            continue;
+        }
+        if !is_safe_rel(rel) {
+            out.skipped += 1;
             continue;
         }
         let bytes = match read_confined(root, rel, budget.max_file_bytes) {
@@ -368,8 +388,11 @@ pub fn find_neighbours(
                 out.unscanned_large += 1;
                 continue;
             }
-            // Symlinks and special files are not source the index would read either.
-            Err(_) => continue,
+            // Symlinks and special files are not read, but they are counted.
+            Err(_) => {
+                out.skipped += 1;
+                continue;
+            }
         };
         scanned_bytes = scanned_bytes.saturating_add(bytes.len());
         if scanned_bytes > budget.max_scan_bytes {

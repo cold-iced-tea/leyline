@@ -7,31 +7,35 @@
 //! `--root` is only read, never written, and no symlink is followed out of it.
 //!
 //! - `taint` flags a new quarantine (a touched file that no longer parses) or a new tainted
-//!   edge: a call from a non-test symbol to a sink-class callee (a name containing `exec`,
-//!   `write`, `apply`, `delete` or `send`) when that symbol makes no guard-class call (`verify`,
-//!   `check`, `validate`, `guard`, `redact`, `auth`). The word lists are the ones `@aspect`
-//!   already uses for its taint tags.
-//! - `flow` flags a new quarantine or a new tainted flow: a resolved call from a non-test,
-//!   unguarded symbol to a symbol that has a tainted edge, one hop through the neighbours.
+//!   edge: a call from a symbol to a sink-class callee (a name containing `exec`, `write`,
+//!   `apply`, `delete` or `send`) when that symbol makes no guard-class call (`verify`, `check`,
+//!   `validate`, `guard`, `redact`, `auth`). The word lists are the ones `@aspect` already uses
+//!   for its taint tags.
+//! - `flow` flags a new quarantine or a new tainted flow: a resolved call from an unguarded
+//!   symbol to a symbol that has a tainted edge, one hop through the neighbours.
 //!
-//! The diff grammar is the strict section grammar of scry PR 7 (rule A) and the
-//! coverage-before-clear rule of summonr PR 169 (rule B): `clear` needs every touched code file
-//! to be parsed without anomaly, applied, and indexed on both sides; anything less is `unknown`
-//! with a reason. A flag outranks unknown.
+//! No code is exempt as test code: a new edge or flow in test code is a soft unknown
+//! (`test_path_hit`), never clear. The diff grammar is scry PR 7's strict section grammar
+//! (rule A, [`diff`]), cross-checked read-only against `git apply --numstat` (rule B,
+//! [`git_check`]). Coverage comes before clear: every touched code file must be parsed without
+//! anomaly, applied, and indexed on both sides, `--root` must be the parent (blob ids), and code
+//! arriving by another route (`#[path]`, `include!`, Cargo.toml targets, build scripts, Python
+//! encodings) is unknown with a reason. A flag outranks unknown.
 
 pub mod contract;
 pub mod diff;
+pub mod fsx;
 pub mod git_check;
 pub mod scope;
+pub mod source;
 
 use crate::Engine;
 use contract::{CheckReport, Finding, FindingSink};
 use diff::{Deadline, FileDiff, Limits, Transfer, apply_forward, parse_unified_diff};
-use scope::{Budget, ReadError, is_safe_rel, is_test_path, lang_of, read_confined};
+use scope::{Budget, Lang, ReadError, is_safe_rel, is_test_path, lang_of, read_confined};
+use source::{IncludeKind, RustFacts, TestRegion};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Which comparison a check runs.
@@ -133,8 +137,6 @@ struct Touched {
     transfer: Option<Transfer>,
     pre: Option<String>,
     post: Option<String>,
-    /// Every hunk of the section starts at new-side line 1 (a whole new file).
-    hunks_from_line_1: bool,
 }
 
 fn check_inner(
@@ -187,6 +189,17 @@ fn check_inner(
                 0,
                 "unsafe_path",
                 "a file name in the diff is absolute, escapes the root or is not a plain path",
+            ));
+            continue;
+        }
+        // D3: a build script, or a Cargo.toml change to target paths, compiles code from
+        // places this check does not read.
+        if let Some(line) = build_config_change(f) {
+            sink.push(Finding::abstain(
+                label,
+                line,
+                "code_include",
+                "a build script or a Cargo.toml target path changes, so code may be compiled from files this check does not read; not judged",
             ));
             continue;
         }
@@ -270,6 +283,7 @@ fn check_inner(
 
     // Build both images of every touched file, reading only from --root.
     let mut touched: Vec<Touched> = Vec::new();
+    let mut identity_unproven = false;
     for f in sections {
         let label = f.path();
         let pre = match f.old_path.as_deref() {
@@ -288,18 +302,35 @@ fn check_inner(
                 }
             },
             Some(old) => match read_confined(root, old, budget.max_file_bytes) {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(t) => Some(t),
-                    Err(_) => {
-                        sink.push(Finding::abstain(
-                            label,
-                            0,
-                            "touched_file_unreadable",
-                            "a touched file in the checkout is not UTF-8; not judged",
-                        ));
-                        continue;
+                Ok(bytes) => {
+                    // M3: `--root` is the parent tree, proven by the blob id of each file the
+                    // diff's `index` line names.
+                    match f.index_old.as_deref() {
+                        Some(id) if !blob_id_matches(&bytes, id) => {
+                            sink.push(Finding::abstain(
+                                label,
+                                0,
+                                "root_not_parent",
+                                "the checkout's file is not the blob the diff's index line names, so --root is not the parent; not judged",
+                            ));
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => identity_unproven = true,
                     }
-                },
+                    match String::from_utf8(bytes) {
+                        Ok(t) => Some(t),
+                        Err(_) => {
+                            sink.push(Finding::abstain(
+                                label,
+                                0,
+                                "touched_file_unreadable",
+                                "a touched file in the checkout is not UTF-8; not judged",
+                            ));
+                            continue;
+                        }
+                    }
+                }
                 Err(ReadError::Missing) => {
                     sink.push(Finding::abstain(
                         label,
@@ -362,14 +393,34 @@ fn check_inner(
             ));
             continue;
         }
+        // D4: Python must read the source as the index does.
+        let py_issue = [
+            (f.old_path.as_deref(), pre.as_deref()),
+            (f.new_path.as_deref(), post.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(p, t)| Some((p?, t?)))
+        .filter(|(p, _)| lang_of(p) == Some(Lang::Python))
+        .find_map(|(_, t)| source::python_problem(t));
+        if let Some((rule, line)) = py_issue {
+            sink.push(Finding::abstain(label, line, rule, python_message(rule)));
+            continue;
+        }
         touched.push(Touched {
             old_path: f.old_path.clone(),
             new_path: f.new_path.clone(),
             transfer: f.transfer,
             pre,
             post,
-            hunks_from_line_1: f.hunks.iter().all(|h| h.new_start <= 1),
         });
+    }
+    if identity_unproven {
+        sink.push(Finding::advisory(
+            "",
+            0,
+            "root_identity_unproven",
+            "a changed file has no index line, so --root is assumed, not proven, to be the parent",
+        ));
     }
     if touched.is_empty() {
         return;
@@ -428,6 +479,14 @@ fn check_inner(
             "some names are defined or used in too many files to pick neighbours by",
         ));
     }
+    if neighbours.skipped > 0 {
+        let message = "some .rs or .py entries under the root are symlinks or unreadable and were not scanned";
+        sink.push(match kind {
+            // A caller or callee the walk never saw: the flow verdict cannot be clear.
+            CheckerKind::Flow => Finding::abstain("", 0, "source_files_skipped", message),
+            CheckerKind::Taint => Finding::advisory("", 0, "source_files_skipped", message),
+        });
+    }
     if neighbours.unscanned_large > 0 {
         sink.push(Finding::advisory(
             "",
@@ -455,7 +514,22 @@ fn check_inner(
         return;
     }
 
-    let scratch = match Scratch::create(&opts.scratch_base) {
+    let scratch = match std::fs::create_dir_all(&opts.scratch_base)
+        .and_then(|()| fsx::check_base(&opts.scratch_base))
+    {
+        Ok(Err(_)) => {
+            sink.push(Finding::abstain(
+                "",
+                0,
+                "scratch_unsafe",
+                "the scratch base is not owned by this user, or others can write to it; not judged",
+            ));
+            return;
+        }
+        Ok(Ok(())) => fsx::Scratch::create(&opts.scratch_base),
+        Err(e) => Err(e),
+    };
+    let scratch = match scratch {
         Ok(s) => s,
         Err(_) => {
             sink.push(Finding::abstain(
@@ -470,11 +544,12 @@ fn check_inner(
     let parent_dir = scratch.path.join("parent");
     let child_dir = scratch.path.join("child");
 
-    // Copy neighbours into both sides, then the two images of each touched file.
-    let mut parent_files: BTreeSet<String> = BTreeSet::new();
-    let mut child_files: BTreeSet<String> = BTreeSet::new();
+    // Copy neighbours into both sides, then the two images of each touched file. Every write
+    // goes through the scratch directory's handle, never by path.
+    let mut parent_texts: BTreeMap<String, String> = BTreeMap::new();
+    let mut child_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut bytes_side = 0usize;
-    let mut write_err = false;
+    let mut write_err = scratch.mkdirs("parent").is_err() || scratch.mkdirs("child").is_err();
     for n in &neighbours.files {
         let Ok(bytes) = read_confined(root, n, budget.max_file_bytes) else {
             sink.push(Finding::abstain(
@@ -485,26 +560,92 @@ fn check_inner(
             ));
             return;
         };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if lang_of(n) == Some(Lang::Python)
+            && let Some((rule, line)) = source::python_problem(&text)
+        {
+            sink.push(Finding::abstain(n, line, rule, python_message(rule)));
+        }
         bytes_side = bytes_side.saturating_add(bytes.len());
-        write_err |= write_rel(&parent_dir, n, &bytes).is_err();
-        write_err |= write_rel(&child_dir, n, &bytes).is_err();
-        parent_files.insert(n.clone());
-        child_files.insert(n.clone());
+        write_err |= scratch.write(&format!("parent/{n}"), &bytes).is_err();
+        write_err |= scratch.write(&format!("child/{n}"), &bytes).is_err();
+        parent_texts.insert(n.clone(), text.clone());
+        child_texts.insert(n.clone(), text);
     }
     for t in &touched {
         if let (Some(p), Some(x)) = (&t.old_path, &t.pre) {
             bytes_side = bytes_side.saturating_add(x.len());
-            write_err |= write_rel(&parent_dir, p, x.as_bytes()).is_err();
-            parent_files.insert(p.clone());
+            write_err |= scratch.write(&format!("parent/{p}"), x.as_bytes()).is_err();
+            parent_texts.insert(p.clone(), x.clone());
             if t.transfer == Some(Transfer::Copy) {
-                write_err |= write_rel(&child_dir, p, x.as_bytes()).is_err();
-                child_files.insert(p.clone());
+                write_err |= scratch.write(&format!("child/{p}"), x.as_bytes()).is_err();
+                child_texts.insert(p.clone(), x.clone());
             }
         }
         if let (Some(p), Some(x)) = (&t.new_path, &t.post) {
             bytes_side = bytes_side.saturating_add(x.len());
-            write_err |= write_rel(&child_dir, p, x.as_bytes()).is_err();
-            child_files.insert(p.clone());
+            write_err |= scratch.write(&format!("child/{p}"), x.as_bytes()).is_err();
+            child_texts.insert(p.clone(), x.clone());
+        }
+    }
+    let parent_files: BTreeSet<String> = parent_texts.keys().cloned().collect();
+    let child_files: BTreeSet<String> = child_texts.keys().cloned().collect();
+    // The parent image of each child file: a renamed or copied file's old path, else itself.
+    let mut parent_of: BTreeMap<String, Option<String>> = child_files
+        .iter()
+        .map(|f| (f.clone(), parent_files.contains(f).then(|| f.clone())))
+        .collect();
+    for t in &touched {
+        if let Some(new) = &t.new_path {
+            parent_of.insert(new.clone(), t.pre.as_ref().and(t.old_path.clone()));
+        }
+    }
+    let rust_facts = |texts: &BTreeMap<String, String>| -> BTreeMap<String, RustFacts> {
+        texts
+            .iter()
+            .filter(|(p, _)| lang_of(p) == Some(Lang::Rust))
+            .filter_map(|(p, t)| Some((p.clone(), source::rust_facts(t)?)))
+            .collect()
+    };
+    let parent_rust = rust_facts(&parent_texts);
+    let child_rust = rust_facts(&child_texts);
+    drop(parent_texts);
+    drop(child_texts);
+
+    // Fix 4 / D3: code pulled in from another file must be a Rust file this check indexes.
+    // Every `#[path]` and `include!` is checked; an `include_str!`/`include_bytes!` when the
+    // diff adds it.
+    for (p, facts) in &child_rust {
+        let before: BTreeSet<(IncludeKind, Option<String>)> = parent_of
+            .get(p)
+            .and_then(|o| o.as_ref())
+            .and_then(|o| parent_rust.get(o))
+            .map(|f| {
+                f.includes
+                    .iter()
+                    .map(|i| (i.kind, i.target.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for inc in &facts.includes {
+            if inc.kind == IncludeKind::IncludeData
+                && before.contains(&(inc.kind, inc.target.clone()))
+            {
+                continue;
+            }
+            let indexed = inc
+                .target
+                .as_deref()
+                .and_then(|t| resolve_include(p, t))
+                .is_some_and(|r| lang_of(&r) == Some(Lang::Rust) && child_files.contains(&r));
+            if !indexed {
+                sink.push(Finding::abstain(
+                    p,
+                    inc.line,
+                    "code_include",
+                    "a #[path] or include! names a file that is not a Rust file this check indexes, so compiled code is not read; not judged",
+                ));
+            }
         }
     }
     if bytes_side > budget.max_index_bytes.saturating_mul(2) {
@@ -516,10 +657,7 @@ fn check_inner(
         ));
         return;
     }
-    if write_err
-        || fs::create_dir_all(&parent_dir).is_err()
-        || fs::create_dir_all(&child_dir).is_err()
-    {
+    if write_err {
         sink.push(Finding::abstain(
             "",
             0,
@@ -601,6 +739,18 @@ fn check_inner(
         }
     }
 
+    // M2: a neighbour the flow rests on must be indexed on both sides.
+    for n in &neighbours.files {
+        if parent.quarantined.contains_key(n) || child.quarantined.contains_key(n) {
+            sink.push(Finding::abstain(
+                n,
+                0,
+                "neighbour_not_indexed",
+                "a neighbour file does not parse on one side, so its calls are unknown; not judged",
+            ));
+        }
+    }
+
     // Parent ids of renamed files are compared under their new path.
     let renames: Vec<(String, String)> = touched
         .iter()
@@ -654,33 +804,56 @@ fn check_inner(
         }
     }
 
-    // Test exemptions (threat T6). By path: a crate-level Rust `tests/`, `benches/` or
-    // `examples/` directory, or a Python `test_*.py` / `*_test.py` under `tests/` or `test/`
-    // (never `conftest.py` or a `testing/` package; see `scope::is_test_path`). By in-file
-    // marker (`#[test]`, `#[cfg(test)]`, `def test_`): only when the parent already marked that
-    // symbol as test code, or when the file is new, so its one hunk starts at line 1. A marker
-    // this diff adds to an existing file never exempts code.
-    let path_test: BTreeMap<String, bool> = parent
-        .files
+    // D1: no code is exempt. Both sides are derived in full; a new hit in what would have
+    // been test code is a soft unknown (`test_path_hit`), never clear. Test code is:
+    // - a test path (`scope::is_test_path`): a crate-level Rust `tests/`, `benches/` or
+    //   `examples/` file, or a Python `test_*.py` / `*_test.py` under `tests/` or `test/`;
+    // - a Python function the index names as a test (`test_*`);
+    // - a Rust item under `#[test]` or a required `cfg(test)` whose attribute chain the diff did
+    //   not change (the same region key exists in the file's parent image).
+    let parent_derived = derive(&parent);
+    let child_derived = derive(&child);
+    let child_regions: BTreeMap<&str, &[TestRegion]> = child_rust
         .iter()
-        .chain(child.files.iter())
-        .map(|f| (f.clone(), is_test_path(f, root)))
+        .map(|(p, f)| (p.as_str(), f.regions.as_slice()))
         .collect();
-    let is_path_test = |file: &str| path_test.get(file).copied().unwrap_or(false);
-    let parent_test_ids: BTreeSet<String> = parent.test_ids.iter().map(|id| map_id(id)).collect();
-    let new_whole_files: BTreeSet<&str> = touched
+    let parent_keys: BTreeMap<&str, BTreeSet<String>> = parent_rust
         .iter()
-        .filter(|t| t.old_path.is_none() && t.hunks_from_line_1)
-        .filter_map(|t| t.new_path.as_deref())
+        .map(|(p, f)| (p.as_str(), source::region_keys(f)))
         .collect();
-    let parent_derived = derive(&parent, &|id, s| {
-        is_path_test(&s.file) || parent.test_ids.contains(id)
-    });
-    let child_derived = derive(&child, &|id, s| {
-        is_path_test(&s.file)
-            || (child.test_ids.contains(id)
-                && (parent_test_ids.contains(id) || new_whole_files.contains(s.file.as_str())))
-    });
+    let in_test_code = |id: &str| -> bool {
+        let Some(s) = child.syms.get(id) else {
+            return false;
+        };
+        if is_test_path(&s.file, root) {
+            return true;
+        }
+        match lang_of(&s.file) {
+            Some(Lang::Python) => child.test_ids.contains(id),
+            Some(Lang::Rust) => {
+                let Some(region) = child_regions.get(s.file.as_str()).and_then(|rs| {
+                    rs.iter()
+                        .find(|r| r.start_line <= s.span.0 && s.span.1 <= r.end_line)
+                }) else {
+                    return false;
+                };
+                parent_of
+                    .get(&s.file)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|o| parent_keys.get(o))
+                    .is_some_and(|keys| keys.contains(&region.key))
+            }
+            None => false,
+        }
+    };
+    let test_hit = |file: &str, line: usize| {
+        Finding::abstain(
+            file,
+            line,
+            "test_path_hit",
+            "the new sink call or flow is in test code, which is checked like any other code and never cleared",
+        )
+    };
 
     let parent_taint: BTreeSet<(String, String)> = parent_derived
         .taint
@@ -692,6 +865,10 @@ fn check_inner(
             for ((src, word), (file, line)) in &child_derived.taint {
                 if no_baseline.contains(file) || parent_taint.contains(&(src.clone(), word.clone()))
                 {
+                    continue;
+                }
+                if in_test_code(src) {
+                    sink.push(test_hit(file, *line));
                     continue;
                 }
                 sink.push(Finding::hazard(
@@ -714,6 +891,10 @@ fn check_inner(
                 if no_baseline.contains(file)
                     || parent_flow.contains(&(caller.clone(), callee.clone()))
                 {
+                    continue;
+                }
+                if in_test_code(caller) {
+                    sink.push(test_hit(file, *line));
                     continue;
                 }
                 sink.push(Finding::hazard(
@@ -739,8 +920,8 @@ struct Facts {
     quarantined: BTreeMap<String, usize>,
     /// Symbols with call refs: their file, test marker, guard calls and sink calls.
     syms: BTreeMap<String, Sym>,
-    /// Every non-quarantined symbol the index marks as test code (`#[test]`, `def test_`, a
-    /// `#[cfg(test)]` module).
+    /// Every non-quarantined symbol the index marks as test code. Only its Python names
+    /// (`def test_*`) are used, and only to classify a hit as `test_path_hit`.
     test_ids: BTreeSet<String>,
     /// Resolved calls: (caller, callee, caller file, line).
     calls: Vec<(String, String, String, usize)>,
@@ -749,11 +930,13 @@ struct Facts {
 #[derive(Debug)]
 struct Sym {
     file: String,
+    /// First and last line of the symbol (its attributes included).
+    span: (usize, usize),
     guarded: bool,
     sinks: BTreeMap<&'static str, usize>,
 }
 
-/// Tainted edges and flows of one side, given which symbols are exempt as test code.
+/// Tainted edges and flows of one side. No symbol is exempt.
 #[derive(Debug, Default)]
 struct Derived {
     /// (symbol, sink word) -> (file, first line).
@@ -762,11 +945,11 @@ struct Derived {
     flow: BTreeMap<(String, String), (String, usize)>,
 }
 
-fn derive(facts: &Facts, exempt: &dyn Fn(&str, &Sym) -> bool) -> Derived {
+fn derive(facts: &Facts) -> Derived {
     let mut out = Derived::default();
     let mut tainted: BTreeSet<&str> = BTreeSet::new();
     for (id, s) in &facts.syms {
-        if s.guarded || s.sinks.is_empty() || exempt(id, s) {
+        if s.guarded || s.sinks.is_empty() {
             continue;
         }
         tainted.insert(id.as_str());
@@ -782,7 +965,7 @@ fn derive(facts: &Facts, exempt: &dyn Fn(&str, &Sym) -> bool) -> Derived {
         let Some(s) = facts.syms.get(src) else {
             continue;
         };
-        if s.guarded || exempt(src, s) {
+        if s.guarded {
             continue;
         }
         let e = out
@@ -835,7 +1018,7 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
     }
 
     let mut st = db.prepare(
-        "SELECT r.src, n.file_path, r.target, r.line FROM refs r \
+        "SELECT r.src, n.file_path, r.target, r.line, n.start_line, n.end_line FROM refs r \
          JOIN nodes n ON n.id = r.src WHERE r.kind = 'CALLS' AND n.quarantined = 0",
     )?;
     let rows = st.query_map([], |r| {
@@ -844,13 +1027,17 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
         ))
     })?;
+    let as_line = |l: i64| usize::try_from(l.max(1)).unwrap_or(1);
     for row in rows {
-        let (src, file, target, line) = row?;
-        let line = usize::try_from(line.max(1)).unwrap_or(1);
+        let (src, file, target, line, start, end) = row?;
+        let line = as_line(line);
         let s = facts.syms.entry(src).or_insert_with(|| Sym {
             file,
+            span: (as_line(start), as_line(end)),
             guarded: false,
             sinks: BTreeMap::new(),
         });
@@ -888,49 +1075,144 @@ fn read_facts(engine: &Engine) -> rusqlite::Result<Facts> {
     Ok(facts)
 }
 
-/// Write `bytes` to `dir/rel` (`rel` is a checked safe relative path).
-fn write_rel(dir: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
-    debug_assert!(is_safe_rel(rel));
-    let path = dir.join(rel);
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
+/// D3: a build script anywhere, or a Cargo.toml change that names target paths (`path =`,
+/// `build =`, `[[bin]]`, `[lib]`, `members`). Returns the line to report.
+fn build_config_change(f: &FileDiff) -> Option<usize> {
+    let names = f.all_names();
+    let base = |n: &str| n.rsplit('/').next().unwrap_or(n).to_owned();
+    let changed = || {
+        f.hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .filter(|l| l.kind != diff::LineKind::Context)
+    };
+    if names.iter().any(|n| base(n) == "build.rs") {
+        return Some(changed().next().map_or(0, |l| l.new_no.max(l.old_no)));
     }
-    fs::write(path, bytes)
-}
-
-/// A private scratch directory, removed on drop.
-struct Scratch {
-    path: PathBuf,
-}
-
-static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
-
-impl Scratch {
-    fn create(base: &Path) -> std::io::Result<Self> {
-        fs::create_dir_all(base)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!(
-            "leyline-check-{}-{nanos:x}-{seq}",
-            std::process::id()
-        ));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+    if names.iter().any(|n| base(n) == "Cargo.toml") {
+        if f.binary || f.transfer.is_some() {
+            return Some(0);
         }
-        builder.create(&path)?;
-        Ok(Scratch { path })
+        return changed()
+            .find(|l| cargo_line_names_targets(&l.text))
+            .map(|l| l.new_no.max(l.old_no));
     }
+    None
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+fn cargo_line_names_targets(text: &str) -> bool {
+    let t: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+        .collect();
+    if t.contains("[[bin]]") || t.contains("[lib]") || t.contains("members") {
+        return true;
+    }
+    ["path=", "build="].iter().any(|key| {
+        t.match_indices(key).any(|(i, _)| {
+            t[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        })
+    })
+}
+
+/// Resolve an include target relative to the including file's directory. `None` when it is
+/// absolute or leaves the root.
+fn resolve_include(file: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') || target.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    let out = parts.join("/");
+    is_safe_rel(&out).then_some(out)
+}
+
+/// The git blob id of `bytes` begins with `id` (SHA-1, or SHA-256 for a longer id).
+fn blob_id_matches(bytes: &[u8], id: &str) -> bool {
+    if id.bytes().all(|b| b == b'0') {
+        return false;
+    }
+    let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+    data.extend_from_slice(bytes);
+    let full = if id.len() > 40 {
+        use sha2::Digest;
+        hex(&sha2::Sha256::digest(&data))
+    } else {
+        hex(&sha1(&data))
+    };
+    full.starts_with(id)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// SHA-1 (FIPS 180-4), used only for git blob ids.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn python_message(rule: &str) -> &'static str {
+    if rule == "python_source_encoding" {
+        "a Python file declares a source encoding other than UTF-8, ASCII or Latin-1, so Python reads it differently from this check; not judged"
+    } else {
+        "a Python file has a non-ASCII character outside strings and comments, which Python may fold into another name; not judged"
     }
 }
 

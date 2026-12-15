@@ -277,6 +277,18 @@ enum Command {
 fn main() -> Result<ExitCode> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        // For the diff checkers, help or version is never a verdict: with `taint` or `flow`
+        // anywhere on the line it is a usage error (exit 2, nothing on stdout), so an exit code
+        // read as a verdict can never say `clear`. `leyline --help` alone still succeeds.
+        Err(e)
+            if !e.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|a| a == "taint" || a == "flow") =>
+        {
+            let _ = writeln!(io::stderr(), "{e}");
+            return Ok(ExitCode::from(2));
+        }
         Err(e) if !e.use_stderr() => {
             write_stdout_raw(&e.to_string())?;
             return Ok(ExitCode::SUCCESS);
@@ -660,9 +672,22 @@ fn run_diff_checker(
     if resolve_existing_prefix(&opts.scratch_base).starts_with(&root) {
         return usage("the scratch directory must not be inside --root");
     }
+    if fs::create_dir_all(&opts.scratch_base).is_err() {
+        return usage("the scratch directory could not be created");
+    }
+    match leyline_core::checker::fsx::check_base(&opts.scratch_base) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return usage(
+                "the scratch directory must belong to this user and not be writable by others (unless sticky)",
+            );
+        }
+        Err(_) => return usage("the scratch directory is not a readable directory"),
+    }
     let report = check_diff_bytes(kind, &bytes, &root, &opts);
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "{}: verdict={} findings={} rules={:?} timing_ms={}",
         kind.name(),
         report.verdict().as_str(),
@@ -670,7 +695,10 @@ fn run_diff_checker(
         rules,
         report.timing_ms
     );
-    write_stdout_line(&report.to_json_string())?;
+    // A verdict that cannot be delivered is unknown (exit 3), never read as a flag or clear.
+    if !matches!(write_stdout_line(&report.to_json_string()), Ok(true)) {
+        return Ok(ExitCode::from(3));
+    }
     Ok(ExitCode::from(
         u8::try_from(report.exit_code()).unwrap_or(3),
     ))

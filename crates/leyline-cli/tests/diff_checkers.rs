@@ -159,3 +159,97 @@ fn smoke_fixtures_get_a_verdict_on_both_languages() {
         }
     }
 }
+
+/// Stage 4 round 1, L1: help next to a checker command is a usage error (exit 2, nothing on
+/// stdout), so an exit code read as a verdict never says clear. Help alone still succeeds.
+#[test]
+fn b_l1_help_with_a_checker_is_a_usage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let diff = scratch.path().join("d.diff");
+    std::fs::write(&diff, ADD_WRITE).unwrap();
+    let d = diff.to_str().unwrap();
+    for args in [
+        vec!["taint", "--diff", d, "-h"],
+        vec!["flow", "--diff", d, "--help"],
+        vec!["taint", "--help"],
+        vec!["help", "flow"],
+        vec!["flow", "-V"],
+    ] {
+        let out = run(root.path(), scratch.path(), &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!out.stdout.is_empty());
+}
+
+/// Stage 4 round 1, L3: a verdict that cannot be written to stdout exits 3 (unknown), never 1
+/// or 0.
+#[cfg(target_os = "linux")]
+#[test]
+fn b_l3_a_stdout_write_failure_exits_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("app")).unwrap();
+    std::fs::write(
+        root.path().join("app/store.py"),
+        "def save(path, data):\n    return len(data)\n",
+    )
+    .unwrap();
+    let diff = scratch.path().join("d.diff");
+    std::fs::write(&diff, CLEAN).unwrap();
+    for text in [CLEAN, ADD_WRITE] {
+        std::fs::write(&diff, text).unwrap();
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+            .args(["taint", "--diff", diff.to_str().unwrap(), "--root"])
+            .arg(root.path())
+            .env("LEYLINE_SCRATCH_DIR", scratch.path().join("s"))
+            .stdout(full)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(out.code(), Some(3));
+    }
+}
+
+/// Stage 4 round 1, M4: a scratch base others can write to (without the sticky bit) is refused
+/// as a usage error; a sticky shared base is accepted.
+#[cfg(unix)]
+#[test]
+fn b_m4_a_scratch_base_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("app")).unwrap();
+    std::fs::write(
+        root.path().join("app/store.py"),
+        "def save(path, data):\n    return len(data)\n",
+    )
+    .unwrap();
+    let diff = scratch.path().join("d.diff");
+    std::fs::write(&diff, CLEAN).unwrap();
+    let base = scratch.path().join("ww");
+    std::fs::create_dir(&base).unwrap();
+    for (mode, want) in [(0o777, 2), (0o775, 2), (0o1777, 0), (0o700, 0)] {
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+        let out = run(
+            root.path(),
+            &base,
+            &["taint", "--diff", diff.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(want), "mode {mode:o}");
+        if want == 2 {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}

@@ -152,12 +152,18 @@ pub fn git_version(program: Option<&str>, deadline: &Deadline) -> Option<String>
 }
 
 fn run_git(program: &Path, args: &[&str], stdin_text: &str, deadline: &Deadline) -> GitRun {
-    let child = git_command(program)
-        .args(args)
+    let mut cmd = git_command(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    // Its own process group, so a child git leaves behind can be killed with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(_) => return GitRun::Missing,
@@ -172,13 +178,24 @@ fn run_git(program: &Path, args: &[&str], stdin_text: &str, deadline: &Deadline)
         drop(stdin);
     });
     let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Neither helper thread is ever joined: a process that keeps the pipes open past the
+    // deadline must not hold the check (the threads end when the pipes close).
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(s) = stdout.as_mut() {
             let _ = s.read_to_end(&mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
+    drop(writer);
+    let pgid = child.id();
+    let timeout = |child: &mut std::process::Child| {
+        super::fsx::kill_group(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        GitRun::Timeout
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -186,16 +203,23 @@ fn run_git(program: &Path, args: &[&str], stdin_text: &str, deadline: &Deadline)
             Err(_) => break None,
         }
         if deadline.expired() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
-            let _ = reader.join();
-            return GitRun::Timeout;
+            return timeout(&mut child);
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let _ = writer.join();
-    let out = reader.join().unwrap_or_default();
+    // git has exited; anything still holding stdout is a leftover of its process group.
+    let out = loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(buf) => break buf,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.expired() {
+                    super::fsx::kill_group(pgid);
+                    return GitRun::Timeout;
+                }
+            }
+        }
+    };
     match status {
         Some(st) if st.success() => GitRun::Ok(out),
         _ => GitRun::Refused,

@@ -178,6 +178,9 @@ pub enum Anomaly {
     MisplacedMarker { line: usize },
     /// A name with an empty, `.` or `..` component (no applier writes it; never classified).
     InvalidPath,
+    /// A new file (`--- /dev/null`) whose hunks are not exactly one `-0,0 +1,N` hunk: the
+    /// new-start number of a hunk proves nothing, so no other shape is read.
+    NewFileHunkShape,
     /// A gitlink (`160000`) section whose lines are not all `Subproject commit <hex>`.
     GitlinkContent,
     /// Extended headers contradict each other or the `---`/`+++` pair, or repeat.
@@ -204,6 +207,7 @@ impl Anomaly {
             Anomaly::GitlinkContent => "gitlink_content",
             Anomaly::HeaderConflict { .. } => "header_conflict",
             Anomaly::HunkTooLarge { .. } => "hunk_too_large",
+            Anomaly::NewFileHunkShape => "new_file_hunk_shape",
         }
     }
 
@@ -231,6 +235,9 @@ impl Anomaly {
             }
             Anomaly::HeaderConflict { .. } => "extended headers conflict or repeat",
             Anomaly::HunkTooLarge { .. } => "hunk header declares more lines than the cap",
+            Anomaly::NewFileHunkShape => {
+                "a new file is not exactly one hunk from line 1 (-0,0 +1,N); not read"
+            }
             Anomaly::MisplacedMarker { .. } => {
                 "no-newline marker is not after the last line of its side; lines may be joined"
             }
@@ -246,6 +253,7 @@ impl Anomaly {
             Anomaly::Binary
             | Anomaly::NameMismatch
             | Anomaly::InvalidPath
+            | Anomaly::NewFileHunkShape
             | Anomaly::GitlinkContent => 0,
             Anomaly::NonstandardMarker { line }
             | Anomaly::HunkCountMismatch { line }
@@ -329,6 +337,8 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
     pub anomalies: Vec<Anomaly>,
     pub names: SectionNames,
+    /// The old blob id of an `index <old>..<new>` line (lowercase hex, possibly abbreviated).
+    pub index_old: Option<String>,
     /// Opened by `diff --git` (else a traditional `---`/`+++` section).
     git: bool,
     new_file_mode: bool,
@@ -441,6 +451,17 @@ impl FileDiff {
         };
 
         let mut bad: Vec<Anomaly> = Vec::new();
+        // A new file is one hunk `-0,0 +1,N` (or no hunk at all for an empty file).
+        if new
+            && !deleted
+            && !(self.hunks.is_empty()
+                || (self.hunks.len() == 1 && {
+                    let h = &self.hunks[0];
+                    h.old_start == 0 && h.old_len == 0 && h.new_start == 1 && h.new_len > 0
+                }))
+        {
+            bad.push(Anomaly::NewFileHunkShape);
+        }
         // /dev/null sides against hunk content and against the mode headers.
         for h in &self.hunks {
             if (new && h.old_len > 0) || (deleted && h.new_len > 0) {
@@ -652,13 +673,13 @@ fn is_hex_id(s: &str) -> bool {
 
 /// `index <hex>..<hex>` with an optional single-space mode. `Some(None)` when there is no mode,
 /// `None` when the line is malformed.
-fn parse_index_line(rest: &str) -> Option<Option<u32>> {
+fn parse_index_line(rest: &str) -> Option<(String, Option<u32>)> {
     let (ids, mode) = match rest.split_once(' ') {
         Some((ids, mode)) => (ids, Some(parse_mode(mode)?)),
         None => (rest, None),
     };
     let (a, b) = ids.split_once("..")?;
-    (is_hex_id(a) && is_hex_id(b)).then_some(mode)
+    (is_hex_id(a) && is_hex_id(b)).then(|| (a.to_ascii_lowercase(), mode))
 }
 
 /// `Subproject commit <hex>`, the only line a gitlink diff holds.
@@ -931,6 +952,30 @@ fn is_mbox_header(line: &str) -> bool {
     .any(|p| line.starts_with(p))
 }
 
+/// `Some(ok)` for a `Content-Type` / `Content-Transfer-Encoding` header, `None` for any other.
+/// Allowed: `Content-Transfer-Encoding: 7bit | 8bit | binary`, and `Content-Type: text/plain`
+/// with at most a `charset` of UTF-8 or US-ASCII and `format=fixed`. A message in any other
+/// encoding or type (quoted-printable, base64, multipart, another charset) is not read as the
+/// patch an applier would see.
+fn mime_header_ok(line: &str) -> Option<bool> {
+    if let Some(v) = line.strip_prefix("Content-Transfer-Encoding: ") {
+        let v = v.trim().to_ascii_lowercase();
+        return Some(matches!(v.as_str(), "7bit" | "8bit" | "binary"));
+    }
+    let v = line.strip_prefix("Content-Type: ")?;
+    let mut parts = v.split(';').map(|p| p.trim().to_ascii_lowercase());
+    if parts.next().as_deref() != Some("text/plain") {
+        return Some(false);
+    }
+    Some(parts.all(|p| {
+        let p = p.replace('"', "");
+        matches!(
+            p.as_str(),
+            "charset=utf-8" | "charset=us-ascii" | "format=fixed"
+        )
+    }))
+}
+
 /// Lines that abort the parse wherever they appear outside hunk content.
 fn is_unsupported_format(line: &str) -> bool {
     line.starts_with("diff --cc ")
@@ -1016,6 +1061,8 @@ struct Parser {
     eof_old: bool,
     eof_new: bool,
     max_hunk_lines: usize,
+    /// The last mbox header was a checked MIME header: no folded continuation may follow.
+    mime_header_last: bool,
 }
 
 impl Parser {
@@ -1199,8 +1246,12 @@ impl Parser {
         } else if let Some(rest) = line.strip_prefix("index ") {
             kind = H_INDEX;
             match parse_index_line(rest) {
-                Some(Some(m)) => f.mode_types.push(m & 0o170000),
-                Some(None) => {}
+                Some((old, mode)) => {
+                    f.index_old = Some(old);
+                    if let Some(m) = mode {
+                        f.mode_types.push(m & 0o170000);
+                    }
+                }
                 None => ok = false,
             }
         } else if line.starts_with("similarity index ") || line.starts_with("dissimilarity index ")
@@ -1420,9 +1471,19 @@ impl Parser {
             Between::Free if line.starts_with("From ") => Between::MboxHeaders,
             Between::Free | Between::Diffstat if line == "-- " => Between::Signature,
             Between::MboxHeaders if line.is_empty() => Between::MboxBody,
-            Between::MboxHeaders
-                if is_mbox_header(line) || line.starts_with(' ') || line.starts_with('\t') =>
-            {
+            Between::MboxHeaders if is_mbox_header(line) => {
+                // Only plain text, in an identity transfer encoding, is read as a patch.
+                let mime = mime_header_ok(line);
+                if mime == Some(false) {
+                    return unsupported;
+                }
+                self.mime_header_last = mime.is_some();
+                Between::MboxHeaders
+            }
+            Between::MboxHeaders if line.starts_with(' ') || line.starts_with('\t') => {
+                if self.mime_header_last {
+                    return unsupported;
+                }
                 Between::MboxHeaders
             }
             Between::MboxBody => Between::MboxBody,
@@ -1611,6 +1672,7 @@ pub fn parse_unified_diff(
         eof_old: false,
         eof_new: false,
         max_hunk_lines: limits.max_hunk_lines,
+        mime_header_last: false,
     };
     let body = input.strip_suffix('\n').unwrap_or(input);
     for (idx, raw_line) in body.split('\n').enumerate() {

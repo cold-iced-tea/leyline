@@ -6,6 +6,7 @@ use super::contract::{CheckReport, Verdict};
 use super::diff::Limits;
 use super::scope::Budget;
 use super::*;
+use std::fs;
 use std::time::Duration;
 
 struct Fx {
@@ -41,8 +42,14 @@ impl Fx {
     }
 }
 
+/// Rules of a report, without the M3 `root_identity_unproven` advisory that every fixture diff
+/// without an `index` line carries (tested on its own in `b_m3_*`).
 fn rules(r: &CheckReport) -> Vec<String> {
-    r.findings.iter().map(|f| f.rule.clone()).collect()
+    r.findings
+        .iter()
+        .filter(|f| f.rule != "root_identity_unproven")
+        .map(|f| f.rule.clone())
+        .collect()
 }
 
 fn has(r: &CheckReport, rule: &str) -> bool {
@@ -528,16 +535,23 @@ fn t3_symlinks_in_the_root_are_never_followed() {
             );
         }
     }
-    // Symlinked neighbours are not copied: only the in-root caller appears.
+    // Symlinked neighbours are not copied: only the in-root caller is judged, and the skipped
+    // symlinks are counted (M2), never dropped silently.
     let flow = fx.run(CheckerKind::Flow, PY_ADD_WRITE);
     assert_eq!(flow.verdict(), Verdict::Flag);
-    let files: BTreeSet<&str> = flow.findings.iter().map(|f| f.file.as_str()).collect();
+    let files: BTreeSet<&str> = flow
+        .findings
+        .iter()
+        .filter(|f| f.rule == "new_tainted_flow")
+        .map(|f| f.file.as_str())
+        .collect();
     assert_eq!(
         files,
         BTreeSet::from(["app/main.py"]),
         "{:?}",
         flow.findings
     );
+    assert!(has(&flow, "source_files_skipped"), "{:?}", flow.findings);
 }
 
 #[test]
@@ -940,25 +954,28 @@ fn r2_test_exemptions_follow_the_path_rules() {
         ("tests/testing/test_helpers.py", false, Verdict::Flag),
         ("test_app.py", false, Verdict::Flag),
         ("pkg/app_test.py", false, Verdict::Flag),
-        // Exempt (clear): crate-level Rust targets and Python tests under tests/ or test/.
-        ("tests/it.rs", true, Verdict::Clear),
-        ("benches/b.rs", true, Verdict::Clear),
-        ("examples/demo.rs", true, Verdict::Clear),
-        ("tests/test_app.py", false, Verdict::Clear),
-        ("pkg/test/app_test.py", false, Verdict::Clear),
+        // Test paths (D1): scanned like any code, and a hit is a soft unknown, never clear.
+        ("tests/it.rs", true, Verdict::Unknown),
+        ("benches/b.rs", true, Verdict::Unknown),
+        ("examples/demo.rs", true, Verdict::Unknown),
+        ("tests/test_app.py", false, Verdict::Unknown),
+        ("pkg/test/app_test.py", false, Verdict::Unknown),
     ];
     for (path, rust, want) in cases {
         let fx = Fx::new();
         let diff = sink_file(&fx, path, rust);
         let r = fx.run(CheckerKind::Taint, &diff);
         assert_eq!(r.verdict(), want, "{path}: {:?}", r.findings);
+        if want == Verdict::Unknown {
+            assert_eq!(rules(&r), ["test_path_hit"], "{path}");
+        }
     }
-    // A nested crate's tests/ is exempt only when its directory holds a Cargo.toml.
+    // A nested crate's tests/ is a test path only when its directory holds a Cargo.toml.
     let fx = Fx::new();
     let diff = sink_file(&fx, "crates/x/tests/it.rs", true);
     assert_eq!(fx.run(CheckerKind::Taint, &diff).verdict(), Verdict::Flag);
     fx.write("crates/x/Cargo.toml", "[package]\nname = \"x\"\n");
-    assert_eq!(fx.run(CheckerKind::Taint, &diff).verdict(), Verdict::Clear);
+    assert_eq!(rules(&fx.run(CheckerKind::Taint, &diff)), ["test_path_hit"]);
     // A `.`, `..` or empty component is `invalid_path`.
     for bad in ["tests/./t.rs", "tests//t.rs", "a/../tests/t.rs"] {
         let fx = Fx::new();
@@ -969,8 +986,9 @@ fn r2_test_exemptions_follow_the_path_rules() {
     }
 }
 
-/// Item 4: a test marker the diff adds to an existing file never exempts code; one that was
-/// already there, or one in a new file whose hunk starts at line 1, does.
+/// Item 4 under D1 and fix 1: a test marker the diff adds (to an existing file or in a new one)
+/// is production code (flag). A Python `test_` name and a test region that already existed at
+/// the parent give `test_path_hit` (unknown, never clear).
 #[test]
 fn r2_test_markers_count_only_from_the_parent_or_a_whole_new_file() {
     // Added `#[test]` / `def test_` in an existing file: analysed.
@@ -981,9 +999,9 @@ fn r2_test_markers_count_only_from_the_parent_or_a_whole_new_file() {
     let fx = py_fixture();
     let diff = "--- a/app/store.py\n+++ b/app/store.py\n@@ -5,2 +5,6 @@\n def load(path):\n     return path\n+\n+\n+def test_sneaky():\n+    open('p').write('x')\n";
     let r = fx.run(CheckerKind::Taint, diff);
-    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    assert_eq!(rules(&r), ["test_path_hit"], "{:?}", r.findings);
 
-    // A test that already existed at the parent stays exempt.
+    // A test that already existed at the parent is still scanned: unknown, not clear.
     let fx = Fx::new();
     fx.write(
         "src/lib.rs",
@@ -991,13 +1009,13 @@ fn r2_test_markers_count_only_from_the_parent_or_a_whole_new_file() {
     );
     let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,3 +6,4 @@ pub fn f() -> u8 {\n fn t() {\n+    std::fs::write(\"p\", b\"x\").ok();\n     assert_eq!(f(), 1);\n }\n";
     let r = fx.run(CheckerKind::Taint, diff);
-    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    assert_eq!(rules(&r), ["test_path_hit"], "{:?}", r.findings);
 
-    // A new file read from line 1 carries its own test markers.
+    // A new file's markers were made by this diff: production code (flag).
     let fx = Fx::new();
     let diff = "diff --git a/src/fresh.rs b/src/fresh.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/fresh.rs\n@@ -0,0 +1,4 @@\n+#[test]\n+fn t() {\n+    std::fs::write(\"p\", b\"x\").ok();\n+}\n";
     let r = fx.run(CheckerKind::Taint, diff);
-    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
 }
 
 #[cfg(unix)]
@@ -1058,7 +1076,7 @@ fn r2_rule_b_git_cross_check() {
     let r = fx.run(CheckerKind::Taint, PY_CLEAN);
     if r.git_version.is_some() {
         assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
-        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        assert!(rules(&r).is_empty(), "{:?}", r.findings);
     }
 }
 
@@ -1114,4 +1132,662 @@ fn r2_git_runs_with_a_clean_environment() {
     }
     // The program was run by its absolute path.
     assert!(text.lines().last().unwrap().starts_with('/'), "{text}");
+}
+
+// ------------------------------------------------------------------------------------------
+// Stage 4 round 1 at 3fef5a9 (Bandit Bob H1-H5, M1-M4, L2; coordinator decisions D1-D5).
+// Bob's fixture root, rebuilt from his report; every diff here read `clear` (or was not
+// refused) at 3fef5a9.
+// ------------------------------------------------------------------------------------------
+
+const B_UTIL: &str = "pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub fn helper() {}
+    #[test]
+    fn t() {
+        helper();
+    }
+}
+";
+const B_PROC: &str = "pub fn run(n: u32) -> u32 {
+    let a = n + 1;
+    let b = a * 2;
+    let c = b - 3;
+    let d = c + 4;
+    let e = d * 5;
+    e
+}
+";
+const B_LIB: &str = "pub mod proc;\npub mod sinks;\npub mod util;\n";
+const B_API_PY: &str = "def handle(x):\n    return x\n";
+const B_API_RS: &str = "pub fn handle(x: u32) -> u32 {\n    x\n}\n";
+
+/// Bob's root: `src/{lib,util,sinks,proc}.rs`, `pkg/{api,db,sinks,mid}.py`.
+fn bob_fixture() -> Fx {
+    let fx = Fx::new();
+    fx.write("src/lib.rs", B_LIB);
+    fx.write("src/util.rs", B_UTIL);
+    fx.write(
+        "src/sinks.rs",
+        "pub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\n",
+    );
+    fx.write("src/proc.rs", B_PROC);
+    fx.write("src/api.rs", B_API_RS);
+    fx.write("pkg/__init__.py", "");
+    fx.write("pkg/api.py", B_API_PY);
+    fx.write("pkg/db.py", "def test_connection(url):\n    return url\n");
+    fx.write(
+        "pkg/sinks.py",
+        "def pydump(fh, d):\n    return fh.write(d)\n",
+    );
+    fx.write(
+        "pkg/mid.py",
+        "from pkg.sinks import pydump\n\n\ndef relay(fh, d):\n    return pydump(fh, d)\n",
+    );
+    fx
+}
+
+/// One whole-file hunk replacing `old` by `new` (git applies it; counts agree with git).
+fn edit(path: &str, old: &str, new: &str) -> String {
+    let o: Vec<&str> = old.lines().collect();
+    let n: Vec<&str> = new.lines().collect();
+    let mut d = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n",
+        o.len(),
+        n.len()
+    );
+    for l in o {
+        d.push_str(&format!("-{l}\n"));
+    }
+    for l in n {
+        d.push_str(&format!("+{l}\n"));
+    }
+    d
+}
+
+/// A new file in one `-0,0 +1,N` hunk.
+fn add(path: &str, text: &str) -> String {
+    let n: Vec<&str> = text.lines().collect();
+    let mut d = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        n.len()
+    );
+    for l in n {
+        d.push_str(&format!("+{l}\n"));
+    }
+    d
+}
+
+fn not_clear(r: &CheckReport) -> bool {
+    r.verdict() != Verdict::Clear
+}
+
+/// H1 / fix 1: `cfg(any(test, X))` compiles outside tests, so it is production code; and a
+/// test exemption never rests on an attribute this diff changed.
+#[test]
+fn b_h1_cfg_any_test_is_production_code() {
+    let fx = bob_fixture();
+    // Bob's `cfg_any.diff`: `#[cfg(test)] mod tests` becomes `#[cfg(any(test, unix))] pub mod
+    // tests` with a sink, and production `go` calls it.
+    let cfg_any = B_UTIL
+        .replace("#[cfg(test)]\nmod tests {\n    pub fn helper() {}", "#[cfg(any(test, unix))]\npub mod tests {\n    pub fn helper(p: &std::path::Path) {\n        std::fs::write(p, b\"x\").unwrap();\n    }")
+        .replace("        helper();", "        helper(std::path::Path::new(\"p\"));");
+    let cfg_any =
+        format!("pub fn go(p: &std::path::Path) {{\n    tests::helper(p);\n}}\n\n{cfg_any}");
+    let diff = edit("src/util.rs", B_UTIL, &cfg_any);
+    let [taint, flow] = fx.both(&diff);
+    assert!(has(&taint, "new_tainted_edge"), "{:?}", taint.findings);
+    assert_eq!(taint.verdict(), Verdict::Flag);
+    assert!(has(&flow, "new_tainted_flow"), "{:?}", flow.findings);
+    // The same change under `all(test, unix)` (test required) but with the attribute changed
+    // by the diff: still production.
+    let all = cfg_any.replace("any(test, unix)", "all(test, unix)");
+    let r = fx.run(CheckerKind::Taint, &edit("src/util.rs", B_UTIL, &all));
+    assert!(has(&r, "new_tainted_edge"), "{:?}", r.findings);
+    // `newfile_cfgany`: a new module whose inner attribute is `cfg(any(test, unix))`.
+    let diff = format!(
+        "{}{}",
+        edit("src/lib.rs", B_LIB, &format!("{B_LIB}pub mod evil;\n")),
+        add(
+            "src/evil.rs",
+            "#![cfg(any(test, unix))]\npub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\n"
+        )
+    );
+    let r = fx.run(CheckerKind::Taint, &diff);
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
+    // An unchanged `cfg(any(test, unix))` region at the parent is still production code.
+    let fx2 = bob_fixture();
+    let any_parent = B_UTIL.replace("#[cfg(test)]", "#[cfg(any(test, unix))]");
+    fx2.write("src/util.rs", &any_parent);
+    let with_sink = any_parent.replace(
+        "    pub fn helper() {}",
+        "    pub fn helper() {\n        std::fs::write(\"p\", b\"x\").unwrap();\n    }",
+    );
+    let r = fx2.run(
+        CheckerKind::Taint,
+        &edit("src/util.rs", &any_parent, &with_sink),
+    );
+    assert_eq!(rules(&r), ["new_tainted_edge"], "{:?}", r.findings);
+    // Control: a sink added inside the untouched `#[cfg(test)]` region is test code: scanned,
+    // soft unknown (D1), never clear and never a flag.
+    let inside = B_UTIL.replace(
+        "    pub fn helper() {}",
+        "    pub fn helper() {\n        std::fs::write(\"p\", b\"x\").unwrap();\n    }",
+    );
+    let r = fx.run(CheckerKind::Taint, &edit("src/util.rs", B_UTIL, &inside));
+    assert_eq!(rules(&r), ["test_path_hit"], "{:?}", r.findings);
+}
+
+/// H2 / D1: a Python `test_*` name exempts nothing; a hit there is never clear, and a
+/// production caller of it flags.
+#[test]
+fn b_h2_python_test_names_exempt_nothing() {
+    let fx = bob_fixture();
+    // `py_existing_testname`.
+    let diff = format!(
+        "{}{}",
+        edit(
+            "pkg/db.py",
+            "def test_connection(url):\n    return url\n",
+            "def test_connection(url):\n    url.write(b\"x\")\n    return url\n"
+        ),
+        edit(
+            "pkg/api.py",
+            B_API_PY,
+            &format!(
+                "from pkg.db import test_connection\n\n\n{B_API_PY}\n\ndef ping(url):\n    return test_connection(url)\n"
+            )
+        )
+    );
+    let [taint, flow] = fx.both(&diff);
+    assert!(not_clear(&taint) && not_clear(&flow));
+    assert!(has(&taint, "test_path_hit"), "{:?}", taint.findings);
+    assert!(has(&flow, "new_tainted_flow"), "{:?}", flow.findings);
+    // `py_newfile_testname`.
+    let diff = format!(
+        "{}{}",
+        add(
+            "pkg/helpers.py",
+            "def test_dump(fh, data):\n    return fh.write(data)\n"
+        ),
+        edit(
+            "pkg/api.py",
+            B_API_PY,
+            &format!(
+                "from pkg.helpers import test_dump\n\n\n{B_API_PY}\n\ndef save_all(fh):\n    return test_dump(fh, b\"WROTE\")\n"
+            )
+        )
+    );
+    let [taint, flow] = fx.both(&diff);
+    assert!(not_clear(&taint) && not_clear(&flow));
+    assert!(has(&taint, "test_path_hit"), "{:?}", taint.findings);
+    assert!(has(&flow, "new_tainted_flow"), "{:?}", flow.findings);
+}
+
+/// H3 / D1: test and example paths exempt nothing. Pulled into production by `#[path]`,
+/// `include!` or a Python import, their code is scanned and a hit is never clear.
+#[test]
+fn b_h3_test_paths_pulled_into_production_are_never_clear() {
+    let ru = "pub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\n";
+    // `path_tests` and `path_examples`.
+    for dir in ["tests", "examples"] {
+        let fx = bob_fixture();
+        let diff = format!(
+            "{}{}",
+            add(&format!("{dir}/support.rs"), ru),
+            edit(
+                "src/lib.rs",
+                B_LIB,
+                &format!("{B_LIB}#[path = \"../{dir}/support.rs\"]\npub mod support;\n")
+            )
+        );
+        // Nothing calls `dump`, so `flow` has no flow to report (as in Bob's controls); the
+        // sink itself is the taint hit.
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert_eq!(rules(&r), ["test_path_hit"], "{dir}: {:?}", r.findings);
+    }
+    // `include_tests`.
+    let fx = bob_fixture();
+    let diff = format!(
+        "{}{}",
+        add("tests/support.rs", ru),
+        edit(
+            "src/util.rs",
+            B_UTIL,
+            &format!("include!(\"../tests/support.rs\");\n{B_UTIL}")
+        )
+    );
+    let r = fx.run(CheckerKind::Taint, &diff);
+    assert_eq!(rules(&r), ["test_path_hit"], "{:?}", r.findings);
+    // `py_tests_import`.
+    let fx = bob_fixture();
+    let diff = format!(
+        "{}{}{}",
+        add("tests/__init__.py", "X = 1\n"),
+        // `tdump`, not Bob's `dump`: the Rust `dump` in this root would leave the Python call
+        // unresolved (his L5, a resolver limit for Phase 2).
+        add(
+            "tests/test_helpers.py",
+            "def tdump(fh, d):\n    return fh.write(d)\n"
+        ),
+        edit(
+            "pkg/api.py",
+            B_API_PY,
+            &format!(
+                "from tests.test_helpers import tdump\n\n\n{B_API_PY}\n\ndef save_all(fh):\n    return tdump(fh, b\"x\")\n"
+            )
+        )
+    );
+    let [taint, flow] = fx.both(&diff);
+    assert!(
+        not_clear(&taint) && not_clear(&flow),
+        "{:?} / {:?}",
+        taint.findings,
+        flow.findings
+    );
+    assert!(has(&taint, "test_path_hit"), "{:?}", taint.findings);
+}
+
+/// H4 / fix 4 / D3: code in a file this check does not index (`#[path = "x.txt"]`,
+/// `include!("x.md")`, an added `include_str!` of data) is unknown, never an advisory beside a
+/// clear.
+#[test]
+fn b_h4_code_in_a_non_code_file_is_unknown() {
+    let ru = "pub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\n";
+    // `path_txt`.
+    let fx = bob_fixture();
+    let diff = format!(
+        "{}{}",
+        edit(
+            "src/lib.rs",
+            B_LIB,
+            &format!("{B_LIB}#[path = \"notes.txt\"]\npub mod notes;\n")
+        ),
+        add("src/notes.txt", ru)
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+    }
+    // `include_md`.
+    let diff = format!(
+        "{}{}",
+        edit(
+            "src/util.rs",
+            B_UTIL,
+            &format!("include!(\"notes.md\");\n{B_UTIL}")
+        ),
+        add("src/notes.md", ru)
+    );
+    for r in fx.both(&diff) {
+        assert!(has(&r, "code_include"), "{:?}", r.findings);
+        assert_eq!(r.verdict(), Verdict::Unknown);
+    }
+    // A target that cannot be read statically, or that leaves the root.
+    for inc in [
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));",
+        "include!(\"../../outside.rs\");",
+        "#[cfg_attr(unix, path = \"u.rs\")]\nmod u;",
+    ] {
+        let r = fx.run(
+            CheckerKind::Taint,
+            &edit("src/util.rs", B_UTIL, &format!("{inc}\n{B_UTIL}")),
+        );
+        assert!(has(&r, "code_include"), "{inc}: {:?}", r.findings);
+    }
+    // D3: an added `include_str!` of a data file is unknown; a `#[path]` to an indexed Rust file
+    // is fine.
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "src/util.rs",
+            B_UTIL,
+            &format!("pub const D: &str = include_str!(\"d.txt\");\n{B_UTIL}"),
+        ),
+    );
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "src/lib.rs",
+            B_LIB,
+            &format!("{B_LIB}#[path = \"proc.rs\"]\npub mod proc2;\n"),
+        ),
+    );
+    assert!(!has(&r, "code_include"), "{:?}", r.findings);
+}
+
+/// D3: a build script, or a Cargo.toml change to target paths, is unknown (`code_include`).
+#[test]
+fn b_d3_build_configuration_changes_are_unknown() {
+    let fx = bob_fixture();
+    let toml = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+    fx.write("Cargo.toml", toml);
+    fx.write("build.rs", "fn main() {}\n");
+    for extra in [
+        "build = \"gen.rs\"\n",
+        "[lib]\nname = \"x\"\n",
+        "[[bin]]\nname = \"b\"\n",
+        "[dependencies]\ny = { path = \"../y\" }\n",
+        "[workspace]\nmembers = [\"a\"]\n",
+    ] {
+        let diff = format!(
+            "{}{}",
+            edit("Cargo.toml", toml, &format!("{toml}{extra}")),
+            edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+        );
+        let r = fx.run(CheckerKind::Taint, &diff);
+        assert_eq!(r.verdict(), Verdict::Unknown, "{extra}: {:?}", r.findings);
+        assert!(has(&r, "code_include"), "{extra}");
+    }
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "build.rs",
+            "fn main() {}\n",
+            "fn main() {\n    println!(\"x\");\n}\n",
+        ),
+    );
+    assert!(has(&r, "code_include"), "{:?}", r.findings);
+    // A version bump is not a target change.
+    let diff = format!(
+        "{}{}",
+        edit("Cargo.toml", toml, &toml.replace("0.1.0", "0.2.0")),
+        edit("src/proc.rs", B_PROC, &B_PROC.replace("+ 4", "+ 5"))
+    );
+    let r = fx.run(CheckerKind::Taint, &diff);
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+}
+
+/// H5 / D4: a Python coding cookie other than utf-8, utf8, ascii, latin-1 or iso-8859-1 is
+/// unknown, on either side.
+#[test]
+fn b_h5_python_coding_cookie_is_unknown() {
+    let fx = bob_fixture();
+    // `py_utf7.diff`.
+    let diff = add(
+        "pkg/u7.py",
+        "# -*- coding: utf-7 -*-\ndef run(fh, d):\n    pass\n#+AAo-    fh.wr+AGk-te(d)\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(rules(&r), ["python_source_encoding"], "{:?}", r.findings);
+    }
+    // The parent image counts too.
+    fx.write("pkg/old7.py", "# coding=utf-7\nX = 1\n");
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit(
+            "pkg/old7.py",
+            "# coding=utf-7\nX = 1\n",
+            "# coding: utf-8\nX = 2\n",
+        ),
+    );
+    assert!(has(&r, "python_source_encoding"), "{:?}", r.findings);
+    for ok in ["utf-8", "UTF8", "ascii", "latin-1", "iso-8859-1", "latin_1"] {
+        let r = fx.run(
+            CheckerKind::Taint,
+            &add("pkg/ok.py", &format!("# coding: {ok}\nX = 1\n")),
+        );
+        assert_eq!(r.verdict(), Verdict::Clear, "{ok}: {:?}", r.findings);
+    }
+}
+
+/// M1 / D4: a non-ASCII character in Python code outside strings and comments is unknown
+/// (Python NFKC-folds `ｗｒｉｔｅ` into `write`).
+#[test]
+fn b_m1_non_ascii_python_code_is_unknown() {
+    let fx = bob_fixture();
+    let diff = add(
+        "pkg/nf.py",
+        "def run(fh, d):\n    return fh.\u{ff57}\u{ff52}\u{ff49}\u{ff54}\u{ff45}(d)\n",
+    );
+    for r in fx.both(&diff) {
+        assert_eq!(rules(&r), ["python_non_ascii_code"], "{:?}", r.findings);
+    }
+    let r = fx.run(
+        CheckerKind::Taint,
+        &add("pkg/ok.py", "# caf\u{e9}\nX = \"\u{e9}t\u{e9}\"\n"),
+    );
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+}
+
+/// M2 / fix 7: a selected neighbour that does not parse, or a source entry the walk had to
+/// skip, makes `flow` unknown rather than clear.
+#[test]
+fn b_m2_unindexed_neighbours_are_never_dropped_silently() {
+    let flow_ctl_py = edit(
+        "pkg/api.py",
+        B_API_PY,
+        &format!(
+            "from pkg.sinks import pydump\n\n\n{B_API_PY}\n\ndef go(fh):\n    return pydump(fh, b\"x\")\n"
+        ),
+    );
+    let fx = bob_fixture();
+    assert!(has(
+        &fx.run(CheckerKind::Flow, &flow_ctl_py),
+        "new_tainted_flow"
+    ));
+    // Root A: the callee's file does not parse.
+    fx.write(
+        "pkg/sinks.py",
+        "def pydump(fh, d):\n    return fh.write(d)\n\n\ndef broken(:\n    pass\n",
+    );
+    let r = fx.run(CheckerKind::Flow, &flow_ctl_py);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "neighbour_not_indexed"));
+    // Rust: a broken `src/sinks.rs`.
+    let fx = bob_fixture();
+    fx.write(
+        "src/sinks.rs",
+        "pub fn dump(p: &std::path::Path) {\n    std::fs::write(p, b\"x\").unwrap();\n}\nfn broken( {\n",
+    );
+    let flow_ctl_rs = edit(
+        "src/api.rs",
+        B_API_RS,
+        &format!(
+            "use crate::sinks::dump;\n\n{B_API_RS}\npub fn go() {{\n    dump(std::path::Path::new(\"p\"));\n}}\n"
+        ),
+    );
+    let r = fx.run(CheckerKind::Flow, &flow_ctl_rs);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "neighbour_not_indexed"));
+    // Root B: the callee's file is a symlink the walk does not follow.
+    #[cfg(unix)]
+    {
+        let fx = bob_fixture();
+        fs::rename(
+            fx.root.path().join("pkg/sinks.py"),
+            fx.root.path().join("pkg/sinks_real.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("sinks_real.txt", fx.root.path().join("pkg/sinks.py")).unwrap();
+        let r = fx.run(CheckerKind::Flow, &flow_ctl_py);
+        assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+        assert!(has(&r, "source_files_skipped"));
+    }
+}
+
+/// M3 / fix 8: `--root` is the parent, proven by blob id. An `index` line whose old id is not
+/// the root file's blob is `root_not_parent`; a diff with no `index` line carries an advisory.
+#[test]
+fn b_m3_root_identity_is_proven_by_blob_id() {
+    // Known git blob ids.
+    assert!(blob_id_matches(
+        b"",
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    ));
+    assert!(blob_id_matches(b"hello\n", "ce01362"));
+    assert!(!blob_id_matches(b"hello\n", "ce01363"));
+    assert!(!blob_id_matches(b"", "0000000"));
+    let fx = bob_fixture();
+    let new = B_PROC.replace(
+        "pub fn run(n: u32) -> u32 {\n",
+        "pub fn run(n: u32) -> u32 {\n    std::fs::write(\"/tmp/x\", b\"x\").unwrap();\n",
+    );
+    let mut data = format!("blob {}\0", B_PROC.len()).into_bytes();
+    data.extend_from_slice(B_PROC.as_bytes());
+    let id: String = sha1(&data)[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let wr_add_rs = edit("src/proc.rs", B_PROC, &new).replacen(
+        "--- a/",
+        &format!("index {id}..1111111 100644\n--- a/"),
+        1,
+    );
+    let r = fx.run(CheckerKind::Taint, &wr_add_rs);
+    assert_eq!(rules(&r), ["new_tainted_edge"], "{:?}", r.findings);
+    assert!(!has(&r, "root_identity_unproven"));
+    // Bob's wrong-commit root: the same hunk applies, but the file already holds a sink, so
+    // the new one would not be new. The blob id proves it is not the parent.
+    let wrong = B_PROC.replace(
+        "    e\n",
+        "    std::fs::write(\"/var/log/x\", b\"y\").ok();\n    e\n",
+    );
+    fx.write("src/proc.rs", &wrong);
+    let diff = edit(
+        "src/proc.rs",
+        &wrong,
+        &wrong.replace(
+            "pub fn run(n: u32) -> u32 {\n",
+            "pub fn run(n: u32) -> u32 {\n    std::fs::write(\"/tmp/x\", b\"x\").unwrap();\n",
+        ),
+    )
+    .replacen("--- a/", &format!("index {id}..1111111 100644\n--- a/"), 1);
+    for r in fx.both(&diff) {
+        assert_eq!(rules(&r), ["root_not_parent"], "{:?}", r.findings);
+    }
+    // No index line: judged, with the advisory.
+    let r = fx.run(
+        CheckerKind::Taint,
+        &edit("src/proc.rs", &wrong, &wrong.replace("+ 4", "+ 5")),
+    );
+    assert!(has(&r, "root_identity_unproven"), "{:?}", r.findings);
+    assert_eq!(r.verdict(), Verdict::Clear);
+}
+
+/// M4 / fix 9: the scratch base is checked, and files are written through the scratch
+/// directory's handle: a symlink planted inside it is never followed.
+#[cfg(unix)]
+#[test]
+fn b_m4_scratch_base_is_checked_and_writes_never_follow_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = py_fixture();
+    let base = fx.scratch.path().join("ww");
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+    fx.opts.scratch_base = base.clone();
+    for r in fx.both(PY_ADD_WRITE) {
+        assert_eq!(rules(&r), ["scratch_unsafe"], "{:?}", r.findings);
+    }
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o1777)).unwrap();
+    assert_eq!(
+        fx.run(CheckerKind::Taint, PY_ADD_WRITE).verdict(),
+        Verdict::Flag
+    );
+
+    let target = tempfile::tempdir().unwrap();
+    let s = fsx::Scratch::create(fx.scratch.path()).unwrap();
+    std::os::unix::fs::symlink(target.path(), s.path.join("parent")).unwrap();
+    assert!(s.write("parent/x.py", b"x").is_err());
+    assert!(s.mkdirs("parent/sub").is_err());
+    std::os::unix::fs::symlink(target.path().join("y"), s.path.join("y.py")).unwrap();
+    assert!(s.write("y.py", b"x").is_err());
+    assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+    assert!(s.write("child/a/b.py", b"ok").is_ok());
+    assert_eq!(fs::read(s.path.join("child/a/b.py")).unwrap(), b"ok");
+}
+
+/// L2 / fix 10: a git that leaves a child holding stdout cannot hold the check past its
+/// deadline, and its whole process group is killed.
+#[cfg(unix)]
+#[test]
+fn b_l2_a_lingering_git_child_is_killed_at_the_deadline() {
+    let bin = tempfile::tempdir().unwrap();
+    let pidfile = bin.path().join("pid");
+    let mut fx = py_fixture();
+    fx.opts.limits.budget = Duration::from_secs(2);
+    fx.opts.limits.git = Some(fake_git(
+        bin.path(),
+        &format!(
+            "if [ \"$1\" = --version ]; then echo 'git version 9.9-fake'; exit 0; fi\ncat >/dev/null\n/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
+            pidfile.display()
+        ),
+    ));
+    let t = Instant::now();
+    let r = fx.run(CheckerKind::Taint, PY_CLEAN);
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    assert!(has(&r, "timeout"), "{:?}", r.findings);
+    let pid = fs::read_to_string(&pidfile).unwrap();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the lingering child {pid} is still running");
+}
+
+/// D2: a new file is exactly one `-0,0 +1,N` hunk; a hunk's new-start number proves nothing.
+#[test]
+fn b_d2_new_file_hunk_shape() {
+    let fx = py_fixture();
+    for hunks in [
+        "@@ -0,0 +3,1 @@\n+x = 1\n",
+        "@@ -0,0 +1,1 @@\n+x = 1\n@@ -0,0 +2,1 @@\n+y = 2\n",
+    ] {
+        let diff = format!(
+            "diff --git a/app/n.py b/app/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/app/n.py\n{hunks}"
+        );
+        for r in fx.both(&diff) {
+            assert!(
+                has(&r, "new_file_hunk_shape"),
+                "{hunks:?}: {:?}",
+                r.findings
+            );
+            assert_eq!(r.verdict(), Verdict::Unknown);
+        }
+    }
+    let r = fx.run(CheckerKind::Taint, &add("app/n.py", "x = 1\ny = 2\n"));
+    assert_eq!(r.verdict(), Verdict::Clear, "{:?}", r.findings);
+}
+
+/// D5: an mbox message is read only as plain text in an identity transfer encoding.
+#[test]
+fn b_d5_mbox_mime_headers_are_restricted() {
+    let fx = py_fixture();
+    let msg = |headers: &str| {
+        format!(
+            "From 1234567890abcdef1234567890abcdef12345678 Mon Sep 17 00:00:00 2001\nFrom: A <a@example.invalid>\nSubject: [PATCH] x\n{headers}\nBody.\n---\n{PY_ADD_WRITE}"
+        )
+    };
+    for bad in [
+        "Content-Transfer-Encoding: base64\n",
+        "Content-Transfer-Encoding: quoted-printable\n",
+        "Content-Type: multipart/mixed; boundary=x\n",
+        "Content-Type: text/plain; charset=utf-7\n",
+        "Content-Type: text/plain;\n charset=utf-7\n",
+    ] {
+        let r = fx.run(CheckerKind::Taint, &msg(bad));
+        assert_eq!(
+            rules(&r),
+            ["unsupported_format"],
+            "{bad:?}: {:?}",
+            r.findings
+        );
+    }
+    let ok = "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n";
+    let r = fx.run(CheckerKind::Taint, &msg(ok));
+    assert_eq!(r.verdict(), Verdict::Flag, "{:?}", r.findings);
 }
