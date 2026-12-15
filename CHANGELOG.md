@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **`find` marks a hit exact only when identity is proven.** A hit without a `match_kind` reads as exact (and as Marain's default `conf=exact`). It now stays unmarked only when the query is the hit's full symbol ID, or a bare name that exactly one healthy symbol of the requested kind carries. Prefix, signature, file-path and ambiguous same-name header hits keep their rank but carry the existing `match_kind: "relaxed"` grade (`match=relaxed`, `conf=heuristic` in Marain). No wire format changes.
+- Edge grades audited: only `CONTAINS` (syntax tree) and `IMPORTS` (the import statement's own text) are `static_exact`; every name-resolved edge (`CALLS`, `TESTS`, `INHERITS_OR_IMPLEMENTS`, `USES_TYPE`) stays `static_heuristic`. `tests/retrieval_honesty.rs` pins this over same-name, glob-import, re-export, trait-dispatch and Python dynamic-attribute fixtures.
+- `scripts/devset.py`: a reproducible retrieval dev set on 13 pinned repositories outside the Exp 70 slice, used to tune `find`.
+
 - **Marain-1 (`@1.0`) is now the default Marain format** wherever Leyline picks one itself:
   - the `--orth` default for every command (`find`, `deps`, `read`, `aspect`, `writ-match`, `strain`, `foil`);
   - the MCP `format` default, with and without `--orth` (the `tools/list` schema advertises `"default": "marain-1"`).

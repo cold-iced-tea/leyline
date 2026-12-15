@@ -591,10 +591,64 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         }
         return Ok(miss());
     }
+    grade_header_matches(db, q, kind, &mut matches)?;
     if detail == "full" {
         hydrate_full_matches(db, root, &mut matches)?;
     }
     Ok(json!({"status":"ok","matches":matches}))
+}
+
+/// The one healthy symbol a query names with proof, if any.
+///
+/// A `find` hit without a `match_kind` is read as exact (JSON consumers and Marain's default
+/// `conf=exact`), so only identity may stay unmarked: the query is the hit's full symbol ID, or
+/// it is a bare name that exactly one healthy symbol (of the requested kind) carries. A name
+/// shared by symbols in different modules, files, impls or test helpers proves none of them.
+fn proven_exact_id(db: &Connection, q: &str, kind: Option<&str>) -> Result<Option<String>> {
+    let by_id = db
+        .prepare_cached(
+            "SELECT id FROM nodes WHERE id=?1 AND quarantined=0 AND (?2 IS NULL OR kind=?2)",
+        )?
+        .query_row(params![q, kind], |r| r.get::<_, String>(0))
+        .optional()?;
+    if by_id.is_some() {
+        return Ok(by_id);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT id FROM nodes WHERE name=?1 AND quarantined=0 AND (?2 IS NULL OR kind=?2) LIMIT 2",
+    )?;
+    let named = stmt
+        .query_map(params![q, kind], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(match <[String; 1]>::try_from(named) {
+        Ok([only]) => Some(only),
+        Err(_) => None,
+    })
+}
+
+/// Downgrade every header hit that is not proven identity to `relaxed`.
+///
+/// Prefix, signature, file-path and ambiguous same-name header hits are candidates, not
+/// identities, so they carry the existing `relaxed` grade instead of the implicit exact one.
+fn grade_header_matches(
+    db: &Connection,
+    q: &str,
+    kind: Option<&str>,
+    matches: &mut [V],
+) -> Result<()> {
+    if matches.iter().all(|m| m.get("match_kind").is_some()) {
+        return Ok(());
+    }
+    let proven = proven_exact_id(db, q, kind)?;
+    for m in matches.iter_mut() {
+        if m.get("match_kind").is_some() {
+            continue;
+        }
+        if proven.is_none() || m["symbol_id"].as_str() != proven.as_deref() {
+            m["match_kind"] = json!("relaxed");
+        }
+    }
+    Ok(())
 }
 pub fn deps(db: &Connection, a: &V) -> Result<V> {
     let id = required(a, "symbol_id")?;
