@@ -13,7 +13,7 @@
   - `marain-1` is A6.
   - `json` is unchanged, as is the non-`--orth` CLI default of JSON (compact `@aspect` for `aspect`).
 - `writ-match` and `strain` compare stored and fresh `@aspect` digests as decoded `AspectDigest` values instead of raw strings, so v0.3 and Marain-1 `@aspect` lines match each other.
-- marain pinned to the Marain-1 default PR head (`7ce0576`).
+- marain pinned to the cold-iced-tea/marain#7 merge commit (`81a8148`) on marain main.
 
 ### Added
 
