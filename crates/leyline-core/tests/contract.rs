@@ -834,6 +834,158 @@ fn db_open_refuses_journal_symlink_nonregular_sidecars_and_uri_bypass() {
 }
 
 #[test]
+fn lock_probe_child_helper() {
+    let Ok(db_path) = std::env::var("LEYLINE_TEST_LOCK_PROBE_DB") else {
+        return;
+    };
+    let conn = rusqlite::Connection::open(&db_path).expect("child open db");
+    conn.busy_timeout(std::time::Duration::from_millis(0))
+        .expect("child busy_timeout");
+    match conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+        Ok(()) => println!("LOCK_PROBE:ACQUIRED"),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            println!("LOCK_PROBE:BUSY");
+        }
+        Err(e) => panic!("unexpected child SQLite error: {e}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_second_engine_preserves_sqlite_locks_in_process_and_blocks_other_process() {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    fn count_process_locks(path: &std::path::Path) -> usize {
+        let ino = fs::metadata(path).unwrap().ino();
+        let my_pid = std::process::id().to_string();
+        let suffix = format!(":{ino}");
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                fields.get(4) == Some(&my_pid.as_str())
+                    && fields.get(5).is_some_and(|f| f.ends_with(&suffix))
+            })
+            .count()
+    }
+
+    fn run_child_lock_probe(db_path: &std::path::Path) -> String {
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "lock_probe_child_helper", "--nocapture"])
+            .env("LEYLINE_TEST_LOCK_PROBE_DB", db_path)
+            .output()
+            .expect("spawn child lock probe");
+        assert!(
+            out.status.success(),
+            "child probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+    let db = dir.path().join("cache.sqlite");
+    let shm = dir.path().join("cache.sqlite-shm");
+
+    let first = Engine::open(&root, &db).unwrap();
+    #[cfg(target_os = "linux")]
+    let locks_after_first = (count_process_locks(&db), count_process_locks(&shm));
+    #[cfg(target_os = "linux")]
+    assert!(
+        locks_after_first.0 >= 1 && locks_after_first.1 >= 1,
+        "expected SQLite locks on main db and shm after first open, got {locks_after_first:?}"
+    );
+
+    // Hold an active write lock in this process, then open a second Engine on the same cache.
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let second = Engine::open(&root, &db).unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        let locks_after_second = (count_process_locks(&db), count_process_locks(&shm));
+        assert!(
+            locks_after_second.0 >= locks_after_first.0
+                && locks_after_second.1 >= locks_after_first.1,
+            "opening second Engine dropped POSIX locks: before={locks_after_first:?} after={locks_after_second:?}"
+        );
+    }
+
+    // A separate OS process must still be refused the write lock while our lock is held.
+    let during = run_child_lock_probe(&db);
+    assert!(
+        during.contains("LOCK_PROBE:BUSY"),
+        "second process should be refused write lock while first process holds lock, got: {during}"
+    );
+
+    // Once released, the second OS process can acquire the lock cleanly.
+    writer.execute_batch("ROLLBACK;").unwrap();
+    drop((second, writer, first));
+    let after_release = run_child_lock_probe(&db);
+    assert!(
+        after_release.contains("LOCK_PROBE:ACQUIRED"),
+        "second process should acquire lock after release, got: {after_release}"
+    );
+}
+
+#[test]
+fn db_open_supports_in_memory_and_traverse_only_ancestors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ping() -> u32 { 7 }\n").unwrap();
+
+    // 1. `:memory:` SQLite convention remains supported.
+    let mut mem = Engine::open(&root, std::path::Path::new(":memory:")).unwrap();
+    let idx = mem.run("index", &json!({})).unwrap();
+    assert_eq!(idx["status"], "ok", "{idx}");
+    let found = mem.run("find", &json!({"query": "ping"})).unwrap();
+    assert_eq!(found["status"], "ok", "{found}");
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["symbol_id"] == "src/lib.rs:ping"),
+        "{found}"
+    );
+
+    // 2. Execute-only (0111) ancestor directory allows traversal without read permission.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let priv_dir = dir.path().join("private");
+        let cache_dir = priv_dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let db_path = cache_dir.join("index.sqlite");
+        let open_res = Engine::open(&root, &db_path).and_then(|mut e| e.run("index", &json!({})));
+
+        // Restore permissions before asserting so tempdir cleanup always succeeds.
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = open_res.expect("Engine::open must succeed beneath 0111 traverse-only ancestor");
+        assert_eq!(res["status"], "ok", "{res}");
+    }
+}
+
+#[test]
 fn stage4_deps_empty_filtered_edges_vs_missing_symbol_and_clean_notes() {
     let mut r = Repo::new();
     r.write("lib.rs", "pub fn isolated() -> u32 { 7 }\n");
@@ -1296,6 +1448,7 @@ fn graph_check_refuses_symlinked_nonregular_and_oversized_cargo_toml() {
             res["ok"], false,
             "symlinked Cargo.toml must fail closed: {res}"
         );
+        assert_eq!(res["status"], "manifest_error", "{res}");
         assert_eq!(
             res["resolved_import_edges"], 0,
             "symlinked outside Cargo.toml must not resolve crate name: {res}"
@@ -1393,7 +1546,31 @@ fn graph_check_refuses_symlinked_nonregular_and_oversized_cargo_toml() {
             res["ok"], false,
             "FIFO Cargo.toml must fail closed without blocking: {res}"
         );
+        assert_eq!(res["status"], "manifest_error", "{res}");
         assert!(!res["errors"].as_array().unwrap().is_empty(), "{res}");
+    }
+
+    // 4. Member directory with leading space preserves literal name when discovering Cargo.toml.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        fs::create_dir_all(r.0.path().join(" member/src")).unwrap();
+        r.write(" member/src/lib.rs", "pub struct Api;\n");
+        r.write(
+            " member/Cargo.toml",
+            "[package]\nname = \"example_crate\"\nversion = \"0.1.0\"\n",
+        );
+        r.write(
+            "src/lib.rs",
+            "use example_crate::Api;\npub struct A(pub Api);\n",
+        );
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(
+            res["resolved_import_edges"], 1,
+            "leading-space member directory Cargo.toml must still resolve crate name: {res}"
+        );
     }
 }
 

@@ -44,7 +44,7 @@ fn init_fresh_schema(tx: &rusqlite::Transaction<'_>, root: &Path) -> Result<()> 
 
 const SQLITE_SIDECAR_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct ExistingSqliteLeaf {
     len: u64,
@@ -52,32 +52,38 @@ struct ExistingSqliteLeaf {
     ino: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 struct SqlitePathGuard {
     parent_fd: std::os::fd::OwnedFd,
     file_name: std::ffi::OsString,
+    open_path: PathBuf,
     existing_main: Option<ExistingSqliteLeaf>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(unix))]
 struct SqlitePathGuard {
+    open_path: PathBuf,
     existing_len: Option<u64>,
 }
 
 impl SqlitePathGuard {
+    fn open_path(&self) -> &Path {
+        &self.open_path
+    }
+
     fn existing_len(&self) -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(unix)]
         {
             self.existing_main.map(|m| m.len)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(unix))]
         {
             self.existing_len
         }
     }
 
     fn verify_post_open(&self, path: &Path) -> Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             let main_after =
@@ -105,7 +111,7 @@ impl SqlitePathGuard {
             }
             Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(unix))]
         {
             let _ = path;
             Ok(())
@@ -113,81 +119,57 @@ impl SqlitePathGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Inspect a SQLite database file or sidecar relative to a pinned parent directory descriptor
+/// via `fstatat(..., AT_SYMLINK_NOFOLLOW)`. This avoids opening and closing any file descriptor
+/// on the database or sidecar, which on POSIX would release active process-wide `fcntl` locks
+/// held by another live SQLite connection in the same process.
+#[cfg(unix)]
 fn inspect_sqlite_leaf_at(
     dir_fd: std::os::fd::RawFd,
     leaf: &std::ffi::OsStr,
     display_path: &Path,
 ) -> Result<Option<ExistingSqliteLeaf>> {
     use std::ffi::CString;
-    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    const O_NOFOLLOW: i32 = 0o100000;
-    #[cfg(target_os = "linux")]
-    const O_RDONLY: i32 = 0;
-    #[cfg(target_os = "linux")]
-    const O_CLOEXEC: i32 = 0o2000000;
-    #[cfg(target_os = "linux")]
-    const O_NONBLOCK: i32 = 0o4000;
-    #[cfg(target_os = "linux")]
-    const ELOOP_ERRNO: i32 = 40;
-
-    #[cfg(target_os = "macos")]
-    const O_RDONLY: i32 = 0;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(target_os = "macos")]
-    const O_CLOEXEC: i32 = 0x1000000;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(target_os = "macos")]
-    const ELOOP_ERRNO: i32 = 62;
-
-    unsafe extern "C" {
-        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
-    }
 
     let c_leaf = CString::new(leaf.as_bytes())
         .with_context(|| format!("invalid SQLite filename {}", display_path.display()))?;
-    // SAFETY: `dir_fd` is a live directory fd and `c_leaf` is a NUL-terminated filename.
-    let fd = unsafe {
-        openat(
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a live directory fd, `c_leaf` is NUL-terminated, and `st` is valid for writes.
+    let rc = unsafe {
+        libc::fstatat(
             dir_fd,
             c_leaf.as_ptr(),
-            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    if fd < 0 {
+    if rc < 0 {
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::NotFound {
             return Ok(None);
         }
-        if err.raw_os_error() == Some(ELOOP_ERRNO) {
-            anyhow::bail!(
-                "refusing to open symlinked SQLite file {}",
-                display_path.display()
-            );
-        }
         return Err(err)
             .with_context(|| format!("inspecting SQLite path {}", display_path.display()));
     }
-    // SAFETY: `fd` is a newly opened non-negative file descriptor owned by this `File`.
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    let meta = file.metadata()?;
+    // SAFETY: `fstatat` succeeded (returned 0), so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    let file_type = st.st_mode & libc::S_IFMT;
     ensure!(
-        meta.file_type().is_file(),
+        file_type != libc::S_IFLNK,
+        "refusing to open symlinked SQLite file {}",
+        display_path.display()
+    );
+    ensure!(
+        file_type == libc::S_IFREG,
         "refusing to open non-regular SQLite path {}",
         display_path.display()
     );
+    #[allow(clippy::unnecessary_cast)]
     Ok(Some(ExistingSqliteLeaf {
-        len: meta.len(),
-        dev: meta.dev(),
-        ino: meta.ino(),
+        len: u64::try_from(st.st_size).unwrap_or(0),
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
     }))
 }
 
@@ -201,46 +183,23 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
         path.display()
     );
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
 
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        const O_DIRECTORY: i32 = 0o200000;
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_DIRECTORY: i32 = 0o40000;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NOFOLLOW: i32 = 0o100000;
+        // Use search-only directory descriptors (`O_PATH` on Linux, `O_SEARCH` on macOS) so
+        // execute-only (mode 0111) ancestor directories can be traversed without read permission.
         #[cfg(target_os = "linux")]
-        const O_RDONLY: i32 = 0;
-        #[cfg(target_os = "linux")]
-        const O_CLOEXEC: i32 = 0o2000000;
-        #[cfg(target_os = "linux")]
-        const ELOOP_ERRNO: i32 = 40;
-        #[cfg(target_os = "linux")]
-        const ENOTDIR_ERRNO: i32 = 20;
-
+        const DIR_TRAVERSE_FLAGS: libc::c_int =
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         #[cfg(target_os = "macos")]
-        const O_RDONLY: i32 = 0;
-        #[cfg(target_os = "macos")]
-        const O_DIRECTORY: i32 = 0x100000;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(target_os = "macos")]
-        const O_CLOEXEC: i32 = 0x1000000;
-        #[cfg(target_os = "macos")]
-        const ELOOP_ERRNO: i32 = 62;
-        #[cfg(target_os = "macos")]
-        const ENOTDIR_ERRNO: i32 = 20;
-
-        unsafe extern "C" {
-            fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
-        }
+        const DIR_TRAVERSE_FLAGS: libc::c_int =
+            libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const DIR_TRAVERSE_FLAGS: libc::c_int =
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
         let abs_path = if path.is_absolute() {
             path.to_path_buf()
@@ -251,12 +210,14 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
             .parent()
             .context("refusing SQLite database path without a parent directory")?;
 
-        let root_file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_CLOEXEC)
-            .open("/")
-            .context("opening filesystem root for SQLite path validation")?;
-        let mut dir_fd: OwnedFd = root_file.into();
+        // SAFETY: `c"/"` is a static NUL-terminated path and flags open a directory fd.
+        let root_fd = unsafe { libc::open(c"/".as_ptr(), DIR_TRAVERSE_FLAGS & !libc::O_NOFOLLOW) };
+        if root_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("opening filesystem root for SQLite path validation");
+        }
+        // SAFETY: `root_fd` is a newly opened non-negative file descriptor owned by this scope.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
         let mut walk = PathBuf::from("/");
 
         for comp in parent.components() {
@@ -265,14 +226,9 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
                 std::path::Component::Prefix(_) => {}
                 std::path::Component::ParentDir => {
                     walk.push("..");
-                    let c_dotdot = CString::new("..").unwrap();
-                    // SAFETY: `dir_fd` is a live directory fd and `c_dotdot` is NUL-terminated.
+                    // SAFETY: `dir_fd` is a live directory fd and `c".."` is NUL-terminated.
                     let fd = unsafe {
-                        openat(
-                            dir_fd.as_raw_fd(),
-                            c_dotdot.as_ptr(),
-                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                        )
+                        libc::openat(dir_fd.as_raw_fd(), c"..".as_ptr(), DIR_TRAVERSE_FLAGS)
                     };
                     if fd < 0 {
                         let err = std::io::Error::last_os_error();
@@ -290,15 +246,11 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
                     })?;
                     // SAFETY: `dir_fd` is a live directory fd and `c_part` is a NUL-terminated component.
                     let fd = unsafe {
-                        openat(
-                            dir_fd.as_raw_fd(),
-                            c_part.as_ptr(),
-                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                        )
+                        libc::openat(dir_fd.as_raw_fd(), c_part.as_ptr(), DIR_TRAVERSE_FLAGS)
                     };
                     if fd < 0 {
                         let err = std::io::Error::last_os_error();
-                        if matches!(err.raw_os_error(), Some(ELOOP_ERRNO) | Some(ENOTDIR_ERRNO)) {
+                        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
                             anyhow::bail!(
                                 "refusing to open SQLite database beneath symlinked directory or non-directory {}",
                                 walk.display()
@@ -329,12 +281,18 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
         Ok(SqlitePathGuard {
             parent_fd: dir_fd,
             file_name: file_name.to_os_string(),
+            open_path: abs_path,
             existing_main,
         })
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(unix))]
     {
+        ensure!(
+            !path.to_string_lossy().starts_with("file:"),
+            "refusing SQLite URI path {}",
+            path.display()
+        );
         if let Some(parent) = path.parent() {
             let mut walk = PathBuf::new();
             for comp in parent.components() {
@@ -401,7 +359,10 @@ fn inspect_and_pin_sqlite_paths(path: &Path) -> Result<SqlitePathGuard> {
                 }
             }
         }
-        Ok(SqlitePathGuard { existing_len })
+        Ok(SqlitePathGuard {
+            open_path: path.to_path_buf(),
+            existing_len,
+        })
     }
 }
 
@@ -522,17 +483,28 @@ impl Engine {
     pub fn open(root: &Path, path: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "invalid root");
-        let guard = inspect_and_pin_sqlite_paths(path)?;
-        preflight_verify_existing_db(&root, path, guard.existing_len())?;
-        let is_new_file = guard.existing_len().is_none();
-        let mut db = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        guard.verify_post_open(path)?;
+        let (is_new_file, mut db) = if path == Path::new(":memory:") {
+            let db = Connection::open_in_memory_with_flags(
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            (true, db)
+        } else {
+            let guard = inspect_and_pin_sqlite_paths(path)?;
+            let open_path = guard.open_path();
+            preflight_verify_existing_db(&root, open_path, guard.existing_len())?;
+            let is_new_file = guard.existing_len().is_none();
+            let db = Connection::open_with_flags(
+                open_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            guard.verify_post_open(open_path)?;
+            (is_new_file, db)
+        };
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         if is_new_file {
             let _ = db.execute_batch("PRAGMA page_size=16384;");

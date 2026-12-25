@@ -484,10 +484,30 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
+fn validate_literal_rel_manifest_path(rel_toml: &str) -> Result<&str> {
+    ensure!(
+        !rel_toml.is_empty() && !rel_toml.bytes().any(|b| b == 0),
+        "refusing invalid manifest path `{rel_toml}`"
+    );
+    let path = Path::new(rel_toml);
+    ensure!(
+        !path.is_absolute(),
+        "refusing absolute manifest path `{rel_toml}`"
+    );
+    let mut has_component = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_component = true,
+            _ => anyhow::bail!("refusing invalid manifest path `{rel_toml}`"),
+        }
+    }
+    ensure!(has_component, "refusing empty manifest path `{rel_toml}`");
+    Ok(rel_toml)
+}
+
 fn read_confined_manifest(root: &Path, rel_toml: &str) -> Result<Option<String>> {
-    let norm = crate::aspect::normalize_rel_path(rel_toml)
-        .with_context(|| format!("refusing invalid manifest path `{rel_toml}`"))?;
-    let file = match query::open_confined_regular_file(root, &norm) {
+    let rel = validate_literal_rel_manifest_path(rel_toml)?;
+    let file = match query::open_confined_regular_file(root, rel) {
         Ok(file) => file,
         Err(err) if is_not_found(&err) => return Ok(None),
         Err(err) => return Err(err),
@@ -495,13 +515,13 @@ fn read_confined_manifest(root: &Path, rel_toml: &str) -> Result<Option<String>>
     let mut buf = Vec::new();
     file.take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .with_context(|| format!("reading manifest `{norm}`"))?;
+        .with_context(|| format!("reading manifest `{rel}`"))?;
     ensure!(
         buf.len() <= MAX_MANIFEST_BYTES,
-        "refusing oversized manifest `{norm}` exceeding {MAX_MANIFEST_BYTES} bytes"
+        "refusing oversized manifest `{rel}` exceeding {MAX_MANIFEST_BYTES} bytes"
     );
     let text =
-        String::from_utf8(buf).with_context(|| format!("invalid UTF-8 in manifest `{norm}`"))?;
+        String::from_utf8(buf).with_context(|| format!("invalid UTF-8 in manifest `{rel}`"))?;
     Ok(Some(text))
 }
 

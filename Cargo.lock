@@ -443,6 +443,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ignore",
+ "libc",
  "marain",
  "rusqlite",
  "serde_json",
