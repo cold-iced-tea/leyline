@@ -17,3 +17,6 @@ unicode-normalization="0.1"
 marain = { git = "https://github.com/cold-iced-tea/marain.git", rev = "81a8148c9ca3241cf2a745a57c664bb1586d303e" }
 [dev-dependencies]
 tempfile="3"
+
+[target.'cfg(unix)'.dependencies]
+libc="0.2"

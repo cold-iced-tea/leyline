@@ -3445,3 +3445,46 @@ fn bad_marain_format_env_only_fails_where_a_marain_default_is_needed() {
         );
     }
 }
+
+#[test]
+fn cli_db_in_memory_and_literal_file_uri_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ping() -> u32 { 1 }\n").unwrap();
+
+    // 1. `--db :memory:` succeeds cleanly without creating a `:memory:` file on disk.
+    let mem_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .current_dir(dir.path())
+        .args(["--root", "repo", "--db", ":memory:", "index"])
+        .output()
+        .unwrap();
+    assert!(
+        mem_out.status.success(),
+        "--db :memory: failed: {}",
+        String::from_utf8_lossy(&mem_out.stderr)
+    );
+    assert!(
+        !dir.path().join(":memory:").exists(),
+        ":memory: must not create an on-disk file"
+    );
+
+    // 2. With an existing parent directory (CWD), a `file:` URI query string is NOT interpreted
+    //    as SQLite URI mode=memory; instead SQLite opens the literal path on disk (proving
+    //    SQLITE_OPEN_URI is disabled).
+    let literal_name = "file:uri_literal.sqlite?mode=memory";
+    let lit_out = Command::new(env!("CARGO_BIN_EXE_leyline"))
+        .current_dir(dir.path())
+        .args(["--root", "repo", "--db", literal_name, "index"])
+        .output()
+        .unwrap();
+    assert!(
+        lit_out.status.success(),
+        "literal file: name failed: {}",
+        String::from_utf8_lossy(&lit_out.stderr)
+    );
+    assert!(
+        dir.path().join(literal_name).is_file(),
+        "SQLITE_OPEN_URI must be disabled so `{literal_name}` opens as a literal file, not memory"
+    );
+}

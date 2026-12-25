@@ -1,9 +1,12 @@
 //! Polyglot Rust + Python module-level IMPORTS graph resolution and cycle detection.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use tree_sitter::{Node, Parser};
 
 const MAX_USE_TREE_DEPTH: usize = 64;
+/// Hard cap on `Cargo.toml` manifest bytes read during graph crate discovery (1 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 pub fn check(db: &Connection, root: &Path, args: &V) -> Result<V> {
     let check_cycles = args["cycles"].as_bool().unwrap_or(true);
@@ -37,7 +40,9 @@ pub fn check(db: &Connection, root: &Path, args: &V) -> Result<V> {
         .filter(|(_, lang)| lang.as_str() == "rust")
         .map(|(p, _)| p.as_str())
         .collect();
-    let rs_crates = discover_rust_crates(root, &rs_files);
+    let mut errors: Vec<String> = Vec::new();
+    let rs_crates = discover_rust_crates(root, &rs_files, &mut errors);
+    let has_manifest_errors = !errors.is_empty();
 
     let mut py_parser = Parser::new();
     py_parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
@@ -50,7 +55,6 @@ pub fn check(db: &Connection, root: &Path, args: &V) -> Result<V> {
     }
 
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut errors: Vec<String> = Vec::new();
     let mut estmt = db.prepare(
         "SELECT src_id, dst_id, src_file FROM edges WHERE kind='IMPORTS' ORDER BY src_file, id",
     )?;
@@ -126,6 +130,8 @@ pub fn check(db: &Connection, root: &Path, args: &V) -> Result<V> {
         "quarantined_files"
     } else if !symlinked_files.is_empty() {
         "symlinked_files"
+    } else if has_manifest_errors {
+        "manifest_error"
     } else {
         "parse_limit_exceeded"
     };
@@ -470,8 +476,59 @@ fn resolve_python_import(
 
 // ---------- Rust IMPORTS resolution ----------
 
-fn parse_cargo_toml_crate_name(toml_path: &Path) -> Option<String> {
-    let text = fs::read_to_string(toml_path).ok()?;
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn validate_literal_rel_manifest_path(rel_toml: &str) -> Result<&str> {
+    ensure!(
+        !rel_toml.is_empty() && !rel_toml.bytes().any(|b| b == 0),
+        "refusing invalid manifest path `{rel_toml}`"
+    );
+    let path = Path::new(rel_toml);
+    ensure!(
+        !path.is_absolute(),
+        "refusing absolute manifest path `{rel_toml}`"
+    );
+    let mut has_component = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_component = true,
+            _ => anyhow::bail!("refusing invalid manifest path `{rel_toml}`"),
+        }
+    }
+    ensure!(has_component, "refusing empty manifest path `{rel_toml}`");
+    Ok(rel_toml)
+}
+
+fn read_confined_manifest(root: &Path, rel_toml: &str) -> Result<Option<String>> {
+    let rel = validate_literal_rel_manifest_path(rel_toml)?;
+    let file = match query::open_confined_regular_file(root, rel) {
+        Ok(file) => file,
+        Err(err) if is_not_found(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading manifest `{rel}`"))?;
+    ensure!(
+        buf.len() <= MAX_MANIFEST_BYTES,
+        "refusing oversized manifest `{rel}` exceeding {MAX_MANIFEST_BYTES} bytes"
+    );
+    let text =
+        String::from_utf8(buf).with_context(|| format!("invalid UTF-8 in manifest `{rel}`"))?;
+    Ok(Some(text))
+}
+
+fn parse_cargo_toml_crate_name(root: &Path, rel_toml: &str) -> Result<Option<String>> {
+    let Some(text) = read_confined_manifest(root, rel_toml)? else {
+        return Ok(None);
+    };
     let mut section = String::new();
     let mut pkg_name: Option<String> = None;
     let mut lib_name: Option<String> = None;
@@ -526,28 +583,43 @@ fn parse_cargo_toml_crate_name(toml_path: &Path) -> Option<String> {
             }
         }
     }
-    lib_name.or(pkg_name)
+    Ok(lib_name.or(pkg_name))
 }
 
 /// Map normalized Rust crate name (hyphens replaced by underscores) -> crate `src` prefix
 /// (e.g. `"leyline_core" -> "crates/leyline-core/src"`, or root `"my_crate" -> "src"`).
-fn discover_rust_crates(root: &Path, rs_files: &HashSet<&str>) -> HashMap<String, String> {
+fn discover_rust_crates(
+    root: &Path,
+    rs_files: &HashSet<&str>,
+    errors: &mut Vec<String>,
+) -> HashMap<String, String> {
     let mut crates = HashMap::new();
-    for &path in rs_files {
+    let mut sorted_rs: Vec<&str> = rs_files.iter().copied().collect();
+    sorted_rs.sort_unstable();
+    for path in sorted_rs {
         if path == "src/lib.rs" {
-            if let Some(name) = parse_cargo_toml_crate_name(&root.join("Cargo.toml")) {
-                crates.insert(name, "src".to_owned());
+            match parse_cargo_toml_crate_name(root, "Cargo.toml") {
+                Ok(Some(name)) => {
+                    crates.insert(name, "src".to_owned());
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(format!("Cargo.toml: {e}")),
             }
         } else if let Some(prefix) = path.strip_suffix("/src/lib.rs") {
-            let toml_name = parse_cargo_toml_crate_name(&root.join(prefix).join("Cargo.toml"));
-            let crate_name = toml_name.or_else(|| {
-                prefix
-                    .rsplit('/')
-                    .next()
-                    .map(|dir_name| dir_name.replace('-', "_"))
-            });
-            if let Some(name) = crate_name {
-                crates.insert(name, format!("{prefix}/src"));
+            let rel_toml = format!("{prefix}/Cargo.toml");
+            match parse_cargo_toml_crate_name(root, &rel_toml) {
+                Ok(toml_name) => {
+                    let crate_name = toml_name.or_else(|| {
+                        prefix
+                            .rsplit('/')
+                            .next()
+                            .map(|dir_name| dir_name.replace('-', "_"))
+                    });
+                    if let Some(name) = crate_name {
+                        crates.insert(name, format!("{prefix}/src"));
+                    }
+                }
+                Err(e) => errors.push(format!("{rel_toml}: {e}")),
             }
         }
     }

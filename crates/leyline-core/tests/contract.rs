@@ -749,6 +749,243 @@ fn stage4_foreign_db_and_symlink_guards_fail_closed() {
 }
 
 #[test]
+fn db_open_refuses_journal_symlink_nonregular_sidecars_and_uri_bypass() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("lib.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+    // 1. A `file:` URI string must never be interpreted as a SQLite URI that bypasses
+    //    ancestor/symlink checks or foreign-DB preflight.
+    let foreign_db = dir.path().join("foreign_uri.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE; CREATE TABLE external(k TEXT); INSERT INTO external VALUES('keep');",
+        )
+        .unwrap();
+    }
+    let before_bytes = fs::read(&foreign_db).unwrap();
+    let uri_path = std::path::PathBuf::from(format!("file://{}?mode=rw", foreign_db.display()));
+    assert!(
+        Engine::open(&src_dir, &uri_path).is_err(),
+        "file: URI path must not bypass preflight or open foreign DB"
+    );
+    assert_eq!(
+        fs::read(&foreign_db).unwrap(),
+        before_bytes,
+        "foreign DB must remain bitwise untouched when passed via file: URI"
+    );
+
+    // 2. Symlinked and non-regular `-journal` sidecars must be refused before opening SQLite.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let db_with_j = dir.path().join("with_journal.sqlite");
+        let journal_target = dir.path().join("journal_victim.txt");
+        fs::write(&journal_target, "precious-journal").unwrap();
+        let symlink_journal = dir.path().join("with_journal.sqlite-journal");
+        symlink(&journal_target, &symlink_journal).unwrap();
+        assert!(
+            Engine::open(&src_dir, &db_with_j).is_err(),
+            "symlinked -journal must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&journal_target).unwrap(),
+            "precious-journal"
+        );
+
+        let db_with_dangling_j = dir.path().join("dangling_journal.sqlite");
+        symlink(
+            dir.path().join("missing_journal_target"),
+            dir.path().join("dangling_journal.sqlite-journal"),
+        )
+        .unwrap();
+        assert!(
+            Engine::open(&src_dir, &db_with_dangling_j).is_err(),
+            "dangling symlink -journal must be rejected"
+        );
+
+        // 3. FIFO at main DB or sidecar must be rejected immediately without blocking.
+        let fifo_db = dir.path().join("fifo.sqlite");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_db)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            Engine::open(&src_dir, &fifo_db).is_err(),
+            "FIFO main DB path must be rejected without blocking"
+        );
+
+        let db_with_fifo_j = dir.path().join("fifo_journal.sqlite");
+        let fifo_j = dir.path().join("fifo_journal.sqlite-journal");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_j)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            Engine::open(&src_dir, &db_with_fifo_j).is_err(),
+            "FIFO -journal sidecar must be rejected without blocking"
+        );
+    }
+}
+
+#[test]
+fn lock_probe_child_helper() {
+    let Ok(db_path) = std::env::var("LEYLINE_TEST_LOCK_PROBE_DB") else {
+        return;
+    };
+    let conn = rusqlite::Connection::open(&db_path).expect("child open db");
+    conn.busy_timeout(std::time::Duration::from_millis(0))
+        .expect("child busy_timeout");
+    match conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+        Ok(()) => println!("LOCK_PROBE:ACQUIRED"),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            println!("LOCK_PROBE:BUSY");
+        }
+        Err(e) => panic!("unexpected child SQLite error: {e}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_second_engine_preserves_sqlite_locks_in_process_and_blocks_other_process() {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    fn count_process_locks(path: &std::path::Path) -> usize {
+        let ino = fs::metadata(path).unwrap().ino();
+        let my_pid = std::process::id().to_string();
+        let suffix = format!(":{ino}");
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                fields.get(4) == Some(&my_pid.as_str())
+                    && fields.get(5).is_some_and(|f| f.ends_with(&suffix))
+            })
+            .count()
+    }
+
+    fn run_child_lock_probe(db_path: &std::path::Path) -> String {
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "lock_probe_child_helper", "--nocapture"])
+            .env("LEYLINE_TEST_LOCK_PROBE_DB", db_path)
+            .output()
+            .expect("spawn child lock probe");
+        assert!(
+            out.status.success(),
+            "child probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+    let db = dir.path().join("cache.sqlite");
+    let shm = dir.path().join("cache.sqlite-shm");
+
+    let first = Engine::open(&root, &db).unwrap();
+    #[cfg(target_os = "linux")]
+    let locks_after_first = (count_process_locks(&db), count_process_locks(&shm));
+    #[cfg(target_os = "linux")]
+    assert!(
+        locks_after_first.0 >= 1 && locks_after_first.1 >= 1,
+        "expected SQLite locks on main db and shm after first open, got {locks_after_first:?}"
+    );
+
+    // Hold an active write lock in this process, then open a second Engine on the same cache.
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let second = Engine::open(&root, &db).unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        let locks_after_second = (count_process_locks(&db), count_process_locks(&shm));
+        assert!(
+            locks_after_second.0 >= locks_after_first.0
+                && locks_after_second.1 >= locks_after_first.1,
+            "opening second Engine dropped POSIX locks: before={locks_after_first:?} after={locks_after_second:?}"
+        );
+    }
+
+    // A separate OS process must still be refused the write lock while our lock is held.
+    let during = run_child_lock_probe(&db);
+    assert!(
+        during.contains("LOCK_PROBE:BUSY"),
+        "second process should be refused write lock while first process holds lock, got: {during}"
+    );
+
+    // Once released, the second OS process can acquire the lock cleanly.
+    writer.execute_batch("ROLLBACK;").unwrap();
+    drop((second, writer, first));
+    let after_release = run_child_lock_probe(&db);
+    assert!(
+        after_release.contains("LOCK_PROBE:ACQUIRED"),
+        "second process should acquire lock after release, got: {after_release}"
+    );
+}
+
+#[test]
+fn db_open_supports_in_memory_and_traverse_only_ancestors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ping() -> u32 { 7 }\n").unwrap();
+
+    // 1. `:memory:` SQLite convention remains supported.
+    let mut mem = Engine::open(&root, std::path::Path::new(":memory:")).unwrap();
+    let idx = mem.run("index", &json!({})).unwrap();
+    assert_eq!(idx["status"], "ok", "{idx}");
+    let found = mem.run("find", &json!({"query": "ping"})).unwrap();
+    assert_eq!(found["status"], "ok", "{found}");
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["symbol_id"] == "src/lib.rs:ping"),
+        "{found}"
+    );
+
+    // 2. Execute-only (0111) ancestor directory allows traversal without read permission.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let priv_dir = dir.path().join("private");
+        let cache_dir = priv_dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let db_path = cache_dir.join("index.sqlite");
+        let open_res = Engine::open(&root, &db_path).and_then(|mut e| e.run("index", &json!({})));
+
+        // Restore permissions before asserting so tempdir cleanup always succeeds.
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = open_res.expect("Engine::open must succeed beneath 0111 traverse-only ancestor");
+        assert_eq!(res["status"], "ok", "{res}");
+    }
+}
+
+#[test]
 fn stage4_deps_empty_filtered_edges_vs_missing_symbol_and_clean_notes() {
     let mut r = Repo::new();
     r.write("lib.rs", "pub fn isolated() -> u32 { 7 }\n");
@@ -1185,6 +1422,156 @@ fn graph_check_fails_closed_on_symlinked_source_files() {
             && marain.contains("@symlinked_file link.py"),
         "{marain}"
     );
+}
+
+#[test]
+fn graph_check_refuses_symlinked_nonregular_and_oversized_cargo_toml() {
+    // 1. Symlinked Cargo.toml pointing outside the repository must not be followed.
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let outside_toml = outside.path().join("Cargo.toml");
+        fs::write(
+            &outside_toml,
+            "[package]\nname = \"outside-secret\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        r.write("src/main.rs", "use outside_secret::Api;\nfn main() {}\n");
+        std::os::unix::fs::symlink(&outside_toml, r.0.path().join("Cargo.toml")).unwrap();
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "symlinked Cargo.toml must fail closed: {res}"
+        );
+        assert_eq!(res["status"], "manifest_error", "{res}");
+        assert_eq!(
+            res["resolved_import_edges"], 0,
+            "symlinked outside Cargo.toml must not resolve crate name: {res}"
+        );
+        assert!(
+            !res["errors"].as_array().unwrap().is_empty(),
+            "expected manifest error in graph-check output: {res}"
+        );
+
+        // 1b. Symlinked subcrate Cargo.toml must also fail closed without following links.
+        let mut sub_repo = Repo::new();
+        fs::create_dir_all(sub_repo.0.path().join("src")).unwrap();
+        fs::create_dir_all(sub_repo.0.path().join("crates/sub/src")).unwrap();
+        sub_repo.write("crates/sub/src/lib.rs", "pub struct SubApi;\n");
+        sub_repo.write(
+            "src/lib.rs",
+            "use outside_secret::SubApi;\npub struct Use(pub SubApi);\n",
+        );
+        std::os::unix::fs::symlink(
+            &outside_toml,
+            sub_repo.0.path().join("crates/sub/Cargo.toml"),
+        )
+        .unwrap();
+
+        let sub_res = sub_repo.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            sub_res["ok"], false,
+            "symlinked subcrate Cargo.toml must fail closed: {sub_res}"
+        );
+        assert_eq!(
+            sub_res["resolved_import_edges"], 0,
+            "symlinked subcrate Cargo.toml must not resolve outside crate name: {sub_res}"
+        );
+        assert!(
+            !sub_res["errors"].as_array().unwrap().is_empty(),
+            "expected subcrate manifest error in graph-check output: {sub_res}"
+        );
+    }
+
+    // 2. Oversized Cargo.toml (> 1 MiB) must be refused without unbounded reading.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct BigApi;\n");
+        r.write("src/main.rs", "use huge_crate::BigApi;\nfn main() {}\n");
+        let mut big = "# ".to_owned();
+        big.push_str(&"a".repeat(1024 * 1024 + 64));
+        big.push_str("\n[package]\nname = \"huge-crate\"\nversion = \"0.1.0\"\n");
+        r.write("Cargo.toml", &big);
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "oversized Cargo.toml must fail closed: {res}"
+        );
+        assert_eq!(
+            res["resolved_import_edges"], 0,
+            "oversized Cargo.toml must not be parsed past size cap: {res}"
+        );
+        assert!(
+            !res["errors"].as_array().unwrap().is_empty(),
+            "expected manifest size error in graph-check output: {res}"
+        );
+    }
+
+    // 3. Non-regular Cargo.toml (FIFO on Unix, directory everywhere) must fail closed without blocking.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        fs::create_dir(r.0.path().join("Cargo.toml")).unwrap();
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "directory Cargo.toml must fail closed: {res}"
+        );
+        assert!(!res["errors"].as_array().unwrap().is_empty(), "{res}");
+    }
+
+    #[cfg(unix)]
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        let fifo = r.0.path().join("Cargo.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "FIFO Cargo.toml must fail closed without blocking: {res}"
+        );
+        assert_eq!(res["status"], "manifest_error", "{res}");
+        assert!(!res["errors"].as_array().unwrap().is_empty(), "{res}");
+    }
+
+    // 4. Member directory with leading space preserves literal name when discovering Cargo.toml.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        fs::create_dir_all(r.0.path().join(" member/src")).unwrap();
+        r.write(" member/src/lib.rs", "pub struct Api;\n");
+        r.write(
+            " member/Cargo.toml",
+            "[package]\nname = \"example_crate\"\nversion = \"0.1.0\"\n",
+        );
+        r.write(
+            "src/lib.rs",
+            "use example_crate::Api;\npub struct A(pub Api);\n",
+        );
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(
+            res["resolved_import_edges"], 1,
+            "leading-space member directory Cargo.toml must still resolve crate name: {res}"
+        );
+    }
 }
 
 #[test]
