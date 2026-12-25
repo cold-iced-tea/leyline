@@ -749,6 +749,91 @@ fn stage4_foreign_db_and_symlink_guards_fail_closed() {
 }
 
 #[test]
+fn db_open_refuses_journal_symlink_nonregular_sidecars_and_uri_bypass() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("lib.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+    // 1. A `file:` URI string must never be interpreted as a SQLite URI that bypasses
+    //    ancestor/symlink checks or foreign-DB preflight.
+    let foreign_db = dir.path().join("foreign_uri.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&foreign_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE; CREATE TABLE external(k TEXT); INSERT INTO external VALUES('keep');",
+        )
+        .unwrap();
+    }
+    let before_bytes = fs::read(&foreign_db).unwrap();
+    let uri_path = std::path::PathBuf::from(format!("file://{}?mode=rw", foreign_db.display()));
+    assert!(
+        Engine::open(&src_dir, &uri_path).is_err(),
+        "file: URI path must not bypass preflight or open foreign DB"
+    );
+    assert_eq!(
+        fs::read(&foreign_db).unwrap(),
+        before_bytes,
+        "foreign DB must remain bitwise untouched when passed via file: URI"
+    );
+
+    // 2. Symlinked and non-regular `-journal` sidecars must be refused before opening SQLite.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let db_with_j = dir.path().join("with_journal.sqlite");
+        let journal_target = dir.path().join("journal_victim.txt");
+        fs::write(&journal_target, "precious-journal").unwrap();
+        let symlink_journal = dir.path().join("with_journal.sqlite-journal");
+        symlink(&journal_target, &symlink_journal).unwrap();
+        assert!(
+            Engine::open(&src_dir, &db_with_j).is_err(),
+            "symlinked -journal must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&journal_target).unwrap(),
+            "precious-journal"
+        );
+
+        let db_with_dangling_j = dir.path().join("dangling_journal.sqlite");
+        symlink(
+            dir.path().join("missing_journal_target"),
+            dir.path().join("dangling_journal.sqlite-journal"),
+        )
+        .unwrap();
+        assert!(
+            Engine::open(&src_dir, &db_with_dangling_j).is_err(),
+            "dangling symlink -journal must be rejected"
+        );
+
+        // 3. FIFO at main DB or sidecar must be rejected immediately without blocking.
+        let fifo_db = dir.path().join("fifo.sqlite");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_db)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            Engine::open(&src_dir, &fifo_db).is_err(),
+            "FIFO main DB path must be rejected without blocking"
+        );
+
+        let db_with_fifo_j = dir.path().join("fifo_journal.sqlite");
+        let fifo_j = dir.path().join("fifo_journal.sqlite-journal");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_j)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            Engine::open(&src_dir, &db_with_fifo_j).is_err(),
+            "FIFO -journal sidecar must be rejected without blocking"
+        );
+    }
+}
+
+#[test]
 fn stage4_deps_empty_filtered_edges_vs_missing_symbol_and_clean_notes() {
     let mut r = Repo::new();
     r.write("lib.rs", "pub fn isolated() -> u32 { 7 }\n");
@@ -1185,6 +1270,131 @@ fn graph_check_fails_closed_on_symlinked_source_files() {
             && marain.contains("@symlinked_file link.py"),
         "{marain}"
     );
+}
+
+#[test]
+fn graph_check_refuses_symlinked_nonregular_and_oversized_cargo_toml() {
+    // 1. Symlinked Cargo.toml pointing outside the repository must not be followed.
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let outside_toml = outside.path().join("Cargo.toml");
+        fs::write(
+            &outside_toml,
+            "[package]\nname = \"outside-secret\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        r.write("src/main.rs", "use outside_secret::Api;\nfn main() {}\n");
+        std::os::unix::fs::symlink(&outside_toml, r.0.path().join("Cargo.toml")).unwrap();
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "symlinked Cargo.toml must fail closed: {res}"
+        );
+        assert_eq!(
+            res["resolved_import_edges"], 0,
+            "symlinked outside Cargo.toml must not resolve crate name: {res}"
+        );
+        assert!(
+            !res["errors"].as_array().unwrap().is_empty(),
+            "expected manifest error in graph-check output: {res}"
+        );
+
+        // 1b. Symlinked subcrate Cargo.toml must also fail closed without following links.
+        let mut sub_repo = Repo::new();
+        fs::create_dir_all(sub_repo.0.path().join("src")).unwrap();
+        fs::create_dir_all(sub_repo.0.path().join("crates/sub/src")).unwrap();
+        sub_repo.write("crates/sub/src/lib.rs", "pub struct SubApi;\n");
+        sub_repo.write(
+            "src/lib.rs",
+            "use outside_secret::SubApi;\npub struct Use(pub SubApi);\n",
+        );
+        std::os::unix::fs::symlink(
+            &outside_toml,
+            sub_repo.0.path().join("crates/sub/Cargo.toml"),
+        )
+        .unwrap();
+
+        let sub_res = sub_repo.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            sub_res["ok"], false,
+            "symlinked subcrate Cargo.toml must fail closed: {sub_res}"
+        );
+        assert_eq!(
+            sub_res["resolved_import_edges"], 0,
+            "symlinked subcrate Cargo.toml must not resolve outside crate name: {sub_res}"
+        );
+        assert!(
+            !sub_res["errors"].as_array().unwrap().is_empty(),
+            "expected subcrate manifest error in graph-check output: {sub_res}"
+        );
+    }
+
+    // 2. Oversized Cargo.toml (> 1 MiB) must be refused without unbounded reading.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct BigApi;\n");
+        r.write("src/main.rs", "use huge_crate::BigApi;\nfn main() {}\n");
+        let mut big = "# ".to_owned();
+        big.push_str(&"a".repeat(1024 * 1024 + 64));
+        big.push_str("\n[package]\nname = \"huge-crate\"\nversion = \"0.1.0\"\n");
+        r.write("Cargo.toml", &big);
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "oversized Cargo.toml must fail closed: {res}"
+        );
+        assert_eq!(
+            res["resolved_import_edges"], 0,
+            "oversized Cargo.toml must not be parsed past size cap: {res}"
+        );
+        assert!(
+            !res["errors"].as_array().unwrap().is_empty(),
+            "expected manifest size error in graph-check output: {res}"
+        );
+    }
+
+    // 3. Non-regular Cargo.toml (FIFO on Unix, directory everywhere) must fail closed without blocking.
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        fs::create_dir(r.0.path().join("Cargo.toml")).unwrap();
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "directory Cargo.toml must fail closed: {res}"
+        );
+        assert!(!res["errors"].as_array().unwrap().is_empty(), "{res}");
+    }
+
+    #[cfg(unix)]
+    {
+        let mut r = Repo::new();
+        fs::create_dir_all(r.0.path().join("src")).unwrap();
+        r.write("src/lib.rs", "pub struct Api;\n");
+        let fifo = r.0.path().join("Cargo.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let res = r.run("graph-check", json!({"cycles": true}));
+        assert_eq!(
+            res["ok"], false,
+            "FIFO Cargo.toml must fail closed without blocking: {res}"
+        );
+        assert!(!res["errors"].as_array().unwrap().is_empty(), "{res}");
+    }
 }
 
 #[test]
