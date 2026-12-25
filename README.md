@@ -4,7 +4,7 @@ Leyline indexes Rust and Python on demand. The core crate owns parsing, hashing,
 
 ## Quick start
 
-Use Rust 1.88 or newer and a C compiler for bundled SQLite and the tree-sitter grammars. Run from the workspace directory.
+Use Rust 1.89 or newer and a C compiler for bundled SQLite and the tree-sitter grammars. Run from the workspace directory.
 
 ```sh
 cargo build --locked
