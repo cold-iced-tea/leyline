@@ -930,3 +930,124 @@ fn regression_bb_r20_0016_validate_scry_endpoint_rejects_hangul_braille_cgj_and_
         );
     }
 }
+
+#[test]
+fn bundled_sqlite_version_meets_minimum_and_reopens_existing_db_consistently() {
+    // SQLite >= 3.54.0 is required for the WAL/page-size cache disclosure fix.
+    assert!(
+        rusqlite::version_number() >= 3_054_000,
+        "bundled SQLite {} ({}) is older than 3.54.0",
+        rusqlite::version(),
+        rusqlite::version_number()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"compat-check\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub mod helper;\npub fn entry(x: i32) -> i32 { helper::scale(x) + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/helper.rs"),
+        "pub fn scale(v: i32) -> i32 { v * 2 }\n",
+    )
+    .unwrap();
+
+    let db_path = dir.path().join("leyline.sqlite");
+    let (find_before, read_before, deps_before, graph_before, claim_payload) = {
+        let mut engine = Engine::open(dir.path(), &db_path).unwrap();
+        let idx = engine.run("index", &json!({"task_id": "t1"})).unwrap();
+        assert_eq!(idx["status"], "ok");
+
+        let find = engine
+            .run("find", &json!({"task_id": "t1", "query": "entry"}))
+            .unwrap();
+        let read = engine
+            .run(
+                "read",
+                &json!({"task_id": "t1", "symbol_id": "src/lib.rs:entry", "include_imports": true}),
+            )
+            .unwrap();
+        let deps = engine
+            .run(
+                "deps",
+                &json!({"task_id": "t1", "symbol_id": "src/lib.rs:entry"}),
+            )
+            .unwrap();
+        let graph = engine
+            .run("graph-check", &json!({"task_id": "t1", "cycles": true}))
+            .unwrap();
+        let claim = json!({
+            "task_id": "t1",
+            "action": "anchor",
+            "claims": [{
+                "claim_id": "c1",
+                "tier": "impl",
+                "status": "TRUE",
+                "symbol_id": read["symbol_id"],
+                "expected_sig_hash": read["signature_hash"],
+                "expected_body_hash": read["body_hash"],
+                "expected_doc_hash": read["doc_hash"],
+            }]
+        });
+        let anchored = engine.run("claim-check", &claim).unwrap();
+        assert_eq!(anchored["status"], "ok");
+        (find, read, deps, graph, claim)
+    };
+
+    // Reopen existing DB and verify identical answers without re-indexing.
+    let mut reopened = Engine::open(dir.path(), &db_path).unwrap();
+    let find_after = reopened
+        .run("find", &json!({"task_id": "t2", "query": "entry"}))
+        .unwrap();
+    assert_eq!(find_after["matches"], find_before["matches"]);
+    assert_eq!(find_after["_meta"]["indexed_files_updated"], 0);
+
+    let read_after = reopened
+        .run(
+            "read",
+            &json!({"task_id": "t2", "symbol_id": "src/lib.rs:entry", "include_imports": true}),
+        )
+        .unwrap();
+    assert_eq!(read_after["source"], read_before["source"]);
+    assert_eq!(read_after["signature_hash"], read_before["signature_hash"]);
+    assert_eq!(read_after["body_hash"], read_before["body_hash"]);
+    assert_eq!(read_after["_meta"]["indexed_files_updated"], 0);
+
+    let deps_after = reopened
+        .run(
+            "deps",
+            &json!({"task_id": "t2", "symbol_id": "src/lib.rs:entry"}),
+        )
+        .unwrap();
+    assert_eq!(deps_after["edges"], deps_before["edges"]);
+
+    let graph_after = reopened
+        .run("graph-check", &json!({"task_id": "t2", "cycles": true}))
+        .unwrap();
+    assert_eq!(graph_after["ok"], graph_before["ok"]);
+    assert_eq!(
+        graph_after["resolved_import_edges"],
+        graph_before["resolved_import_edges"]
+    );
+
+    let verify = reopened
+        .run(
+            "claim-check",
+            &json!({
+                "task_id": "t2",
+                "action": "verify",
+                "claims": claim_payload["claims"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(verify["status"], "ok");
+    assert_eq!(verify["nodes"][0]["id"], "c1");
+    assert_eq!(verify["nodes"][0]["status"], "TRUE");
+}
