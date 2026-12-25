@@ -58,7 +58,7 @@ fn quarantine_indexed_file(
             if rust { "rust" } else { "python" },
             time,
             hash,
-            0usize,
+            0i64,
             now(),
             ctime
         ],
@@ -85,7 +85,7 @@ fn quarantine_indexed_file(
     db.execute(
         "INSERT OR IGNORE INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
-            path, "file", name, path, 1usize, 1usize, "", "", "", "", true, false, 0usize, 0usize
+            path, "file", name, path, 1i64, 1i64, "", "", "", "", true, false, 0i64, 0i64
         ],
     )?;
     changed.definitions(db, path)?;
@@ -370,7 +370,7 @@ pub(super) fn refresh(db: &Connection, root: &Path) -> Result<(Changed, bool, Ve
                 extracted,
             } => {
                 db.prepare_cached("INSERT INTO files VALUES(?,?,?,?,?,?,?) ON CONFLICT(file_path) DO UPDATE SET mtime_ns=excluded.mtime_ns,sha256=excluded.sha256,line_count=excluded.line_count,last_indexed_at=excluded.last_indexed_at,ctime_ns=excluded.ctime_ns")?
-                    .execute(params![rel_path, if *rust { "rust" } else { "python" }, time, hash, line_count, indexed_at, ctime])?;
+                    .execute(params![rel_path, if *rust { "rust" } else { "python" }, time, hash, i64::try_from(*line_count)?, indexed_at, ctime])?;
                 if *has_existing {
                     changed.definitions(db, rel_path)?;
                 } else {
@@ -596,7 +596,7 @@ pub(super) fn ingest(db: &Connection, v: &V) -> Result<()> {
     for ((endpoint_a, endpoint_b), weight) in validated {
         db.execute(
             "INSERT OR REPLACE INTO arches VALUES(?,?,?)",
-            params![endpoint_a, endpoint_b, weight],
+            params![endpoint_a, endpoint_b, i64::try_from(weight)?],
         )?;
     }
     Ok(())

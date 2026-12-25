@@ -199,9 +199,16 @@ WHERE ((?4=0 AND n.quarantined=0) OR (?4!=0 AND n.quarantined!=0)) AND n.kind!='
 ORDER BY (n.kind IN ('module','class','trait')),b.rank,n.id LIMIT ?3";
 const NODE_BY_ID_SQL: &str = "SELECT n.id,n.start_line,n.end_line,n.kind,n.signature,n.signature_hash,n.body_hash,n.doc_hash,n.quarantined,n.file_path,n.start_byte,n.end_byte FROM nodes n WHERE n.id=?1";
 
+fn row_usize(r: &rusqlite::Row, idx: usize) -> rusqlite::Result<usize> {
+    let v = r.get::<_, i64>(idx)?;
+    usize::try_from(v).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Integer, Box::new(e))
+    })
+}
+
 fn node(r: &rusqlite::Row, fold: bool) -> rusqlite::Result<V> {
     let t = |i: usize| r.get::<_, String>(i);
-    let i = |j: usize| r.get::<_, usize>(j);
+    let i = |j: usize| row_usize(r, j);
     if fold {
         Ok(json!({
             "symbol_id": t(0)?,
@@ -230,8 +237,8 @@ pub fn read(db: &Connection, root: &Path, id: &str, imports: bool) -> Result<V> 
         .query_row([id], |r| {
             Ok((
                 node(r, false)?,
-                r.get::<_, usize>(10)?,
-                r.get::<_, usize>(11)?,
+                row_usize(r, 10)?,
+                row_usize(r, 11)?,
                 r.get::<_, String>(12)?,
             ))
         })
@@ -407,8 +414,8 @@ fn evaluate_node_by_id(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, usize>(3)?,
-                r.get::<_, usize>(4)?,
+                row_usize(r, 3)?,
+                row_usize(r, 4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
             ))
@@ -514,9 +521,10 @@ fn header_candidates(
     } else {
         limit
     };
+    let pool_i64 = i64::try_from(pool)?;
     let mut rows = db
         .prepare_cached(FIND_SQL)?
-        .query_map(params![terms, kind, q, pool, q_flag], |r| {
+        .query_map(params![terms, kind, q, pool_i64, q_flag], |r| {
             let (v, test) = node_with_test(r, detail == "fold")?;
             let id = r.get_ref(0)?.as_str()?;
             let name = r.get_ref(13)?.as_str()?;
@@ -587,9 +595,10 @@ fn find_candidates(
             } else {
                 limit
             };
+            let pool_i64 = i64::try_from(pool)?;
             let mut body_matches = db
                 .prepare_cached(BODY_FTS_SQL)?
-                .query_map(params![body_terms, kind, pool, q_flag], |r| {
+                .query_map(params![body_terms, kind, pool_i64, q_flag], |r| {
                     node_with_test(r, detail == "fold")
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -629,6 +638,7 @@ fn find_candidates(
         if !fallback_tokens.is_empty() {
             let or_terms = fts_terms(&fallback_tokens, false, " OR ");
             let pool = relaxed_pool(limit);
+            let pool_i64 = i64::try_from(pool)?;
             let mut seen = HashSet::new();
             let mut confident: Vec<(bool, V)> = Vec::new();
             let mut non_test_count = 0usize;
@@ -638,7 +648,7 @@ fn find_candidates(
                 }
                 let rows = db
                     .prepare_cached(sql)?
-                    .query_map(params![or_terms, kind, pool, q_flag], |r| {
+                    .query_map(params![or_terms, kind, pool_i64, q_flag], |r| {
                         node_with_test(r, detail == "fold")
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -800,8 +810,8 @@ fn rank_by_evidence(
             continue;
         }
         let sym_kind = r.get_ref(2)?.as_str()?;
-        let start_byte = r.get::<_, usize>(5)?;
-        let end_byte = r.get::<_, usize>(6)?;
+        let start_byte = row_usize(r, 5)?;
+        let end_byte = row_usize(r, 6)?;
         let sig = r.get_ref(7)?.as_str()?;
         let body = r.get_ref(8)?.as_str()?;
         let sig_for_ev =
@@ -1032,9 +1042,10 @@ pub fn find(db: &Connection, root: &Path, a: &V) -> Result<V> {
         0,
     )?;
     if healthy_header.is_empty() {
+        let limit_i64 = i64::try_from(limit)?;
         let exact_quarantined = db
             .prepare_cached(FIND_EXACT_QUARANTINED_SQL)?
-            .query_map(params![kind, q, limit], |r| node(r, detail == "fold"))?
+            .query_map(params![kind, q, limit_i64], |r| node(r, detail == "fold"))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if !exact_quarantined.is_empty() {
             return emit_find_reply(db, root, detail, exact_quarantined, Some(q), true);
