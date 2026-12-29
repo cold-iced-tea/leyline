@@ -15,6 +15,7 @@ cargo build --locked -j 4
 `graph-check --cycles` resolves Rust and Python `IMPORTS` edges in the working tree and exits `0` when acyclic or `1` on any directed module cycle, quarantined file, or error ([`crates/leyline-cli/src/main.rs`](../crates/leyline-cli/src/main.rs)):
 
 ```sh
+target/debug/leyline --root . index
 target/debug/leyline --root . graph-check --cycles --format marain
 ```
 
@@ -29,7 +30,7 @@ Note: on Leyline's own workspace, `graph-check` currently reports 2 internal Rus
 
 ## Incremental vs. clean parity (`scripts/parity.py`)
 
-[`scripts/parity.py`](../scripts/parity.py) copies indexed sources of each target repository into a temporary directory, adds a caller and target, deletes and restores the target, and asserts that all `nodes`, `identifier_scope_register`, and `edges` rows match a clean from-scratch index. It also checks SQLite WAL mode, foreign-key integrity, and FTS5 integrity (excluding imported co-change data).
+[`scripts/parity.py`](../scripts/parity.py) copies indexed sources of each target repository into a temporary directory, adds a caller and target, deletes and restores the target, and asserts that all `nodes`, `identifier_scope_register`, and `edges` rows match a clean from-scratch index. It also checks SQLite WAL mode, foreign-key integrity, and `nodes_fts` FTS5 integrity (it does not check the separate `nodes_body_fts` index defined in [`crates/leyline-core/src/v3.sql`](../crates/leyline-core/src/v3.sql); imported co-change data is excluded from both sides).
 
 Run it against Leyline itself (or pass additional repository paths, such as local checkouts of `scry` and `summonr`):
 
@@ -63,7 +64,7 @@ python3 scripts/tier1_oracle.py --marain-dir /path/to/marain --parity-target .
 
 ## `leyline <-> marain` main contract gate
 
-[`scripts/marain-main-contract.sh`](../scripts/marain-main-contract.sh) tests `leyline` against `marain`'s `main` branch (or a chosen revision) in an isolated scratch workspace without modifying the committed `marain` pin in [`crates/leyline-core/Cargo.toml`](../crates/leyline-core/Cargo.toml):
+[`scripts/marain-main-contract.sh`](../scripts/marain-main-contract.sh) tests `leyline` against `marain`'s `main` branch (or a chosen revision) in an isolated scratch workspace without modifying the committed `marain` pin in [`crates/leyline-core/Cargo.toml`](../crates/leyline-core/Cargo.toml). Requires Python `3.11` or newer (uses standard-library `tomllib`).
 
 ```sh
 scripts/marain-main-contract.sh
@@ -84,4 +85,4 @@ It exits `0` only when all checks pass and prints a single verdict line on stdou
 MARAIN-MAIN-CONTRACT marain=<sha> pinned=<sha> result=pass
 ```
 
-The same gate runs in GitHub Actions ([`.github/workflows/marain-main-contract.yml`](../.github/workflows/marain-main-contract.yml)) on pull requests, manual dispatch, and a daily schedule.
+Require `result=pass` (exit `0`) before bumping `leyline` or `marain` in downstream Summonr or Scry, and record the `marain=<sha>` value it passed against in the bump notes or PR. The same gate runs in GitHub Actions ([`.github/workflows/marain-main-contract.yml`](../.github/workflows/marain-main-contract.yml)) on pull requests, manual dispatch, and a daily schedule.

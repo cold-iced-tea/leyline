@@ -20,7 +20,7 @@ Use `--format marain-v03` per command, or set `LEYLINE_MARAIN_FORMAT=marain-v03`
 
 - Accepted values: `marain-1` (default when unset) or `marain-v03`.
 - Leyline reads `LEYLINE_MARAIN_FORMAT` only when it needs a Marain default, and fails closed on any other value there. JSON-only commands, commands with an explicit `--format`, and `aspect` without `--orth` never read it.
-- An explicit `--format` flag or MCP `"format"` argument always overrides the environment variable.
+- An explicit CLI `--format` flag overrides the environment variable (and does not read it). Under `mcp`, an explicit `"format"` argument overrides a valid `LEYLINE_MARAIN_FORMAT`, but `leyline mcp` validates `LEYLINE_MARAIN_FORMAT` at startup, so an invalid value aborts MCP startup before any tool call can pass an override ([`crates/leyline-cli/src/main.rs`](../crates/leyline-cli/src/main.rs)).
 - Rolling back between `marain-1` and `marain-v03` requires no database migration.
 
 ## Compact `@aspect` exception
@@ -31,16 +31,17 @@ Writ and tremor stores keep `@aspect` digests as text, and JSON `aspect` fields 
 
 ## Output details and examples
 
-Compact Marain output omits default `dur=durable` and `conf=exact` tokens, trims docstrings in `find` unless `--with-docs` is passed, and caps `deps` at `8` peers per group (`DEFAULT_V03_MAX_PEERS` in [`crates/leyline-core/src/marain.rs`](../crates/leyline-core/src/marain.rs), configurable via `--max-peers` / `--limit`) with truncation markers.
+In `marain-1` and `marain-v03`, compact output omits default `dur=durable` and `conf=exact` tokens, trims docstrings in `find` unless `--with-docs` or `--detail full` is passed, and caps `deps` at `8` peers per group (`DEFAULT_V03_MAX_PEERS` in [`crates/leyline-core/src/marain.rs`](../crates/leyline-core/src/marain.rs), configurable via `--max-peers` / `--limit`) with truncation markers. Legacy `marain` retains docstrings and uses `marain::limits::MAX_EDGES_PER_GROUP` as its default peer cap.
 
-In MCP mode, `leyline_find`, `leyline_deps`, and `leyline_read` return Marain text in `content[0].text` while preserving the original JSON in `structuredContent` and `_meta` (unless `--orth` is enabled, which emits only `content[0].text`). Switching formats counts as the same query for loop tracking.
+In MCP mode without `--orth`, `leyline_find`, `leyline_deps`, and `leyline_read` default to `marain-1` (or `LEYLINE_MARAIN_FORMAT`) in `content[0].text` and also accept `"format": "json"` (returning JSON text in `content[0].text`), while preserving the original JSON in `structuredContent` and `_meta`. Under `--orth`, only `"marain-v03"` and `"marain-1"` are accepted and only `content[0].text` is emitted. Switching formats counts as the same query for loop tracking.
 
 Each Marain frame is a single complete unit: CLI stdout carries one frame plus a trailing newline, and MCP carries it inside one JSON string. Decode frames whole with `marain::decode`; do not split or stream them by line.
 
-Sample outputs from running against this repository:
+Sample outputs from running against this repository (after `cargo build --locked`):
 
 ```sh
 bin=target/debug/leyline
+"$bin" --root . index
 "$bin" --root . --task-id fmt-v03 find find_cycles --limit 1 --format marain-v03
 "$bin" --root . --task-id fmt-legacy find find_cycles --limit 1 --format marain
 "$bin" --root . --task-id fmt-v03-miss find "render quantum skybox" --format marain-v03
@@ -110,4 +111,4 @@ Output:
 - **`hearsay`** (`@hearsay`): unpinned secondary prose claim (rejected under `--orth`).
 - **`writ`**: indexed prior owner ruling matched by `leyline writ-match`.
 - **`tremor` / `strain`**: near-miss precursor tag on a passing run (`tremor`) aggregated into a rolling stress score (`strain`).
-- **`foil`**: AST-forged synthetic defect mutant carrying an unforgeable simulation marker (`@foil sim=true`).
+- **`foil`**: AST-forged synthetic defect mutant labeled with `@foil sim=true` and a deterministic, unkeyed BLAKE3 `foil_digest`.

@@ -6,15 +6,15 @@ This document covers Leyline's storage model, CLI subcommands, MCP tools, symbol
 
 - The default SQLite WAL database lives under `~/.cache/leyline/<hash>.sqlite`, keyed by a 32-character BLAKE3 hash of the canonical repository root (`stable_path_hash` in [`crates/leyline-core/src/lib.rs`](../crates/leyline-core/src/lib.rs)).
 - Pin `--db /absolute/path/graph.sqlite` for integrations. Keep that file private and outside the repository. Each database belongs to one canonical root.
-- Queries walk non-hidden, non-ignored UTF-8 `.rs` and `.py` files, skipping symlinks, build trees (`target`, `node_modules`, `venv`, `__pycache__`), and files larger than `16 MiB` (`MAX_INDEX_FILE_BYTES` in [`crates/leyline-core/src/db/mod.rs`](../crates/leyline-core/src/db/mod.rs), which are isolated via quarantine).
+- Queries walk non-hidden, non-ignored UTF-8 `.rs` and `.py` files, skipping symlinks, `__pycache__`, top-level `target`/`node_modules`/`venv` directories, and nested `target` (next to `Cargo.toml` or containing `CACHEDIR.TAG`), `node_modules` (next to `package.json`), and `venv` (containing `pyvenv.cfg`) directories ([`crates/leyline-core/src/db/index.rs`](../crates/leyline-core/src/db/index.rs)). Nested directories with those names that lack those markers and are not ignored by `.gitignore` rules can still be indexed. Files larger than `16 MiB` (`MAX_INDEX_FILE_BYTES` in [`crates/leyline-core/src/db/mod.rs`](../crates/leyline-core/src/db/mod.rs)) are isolated via quarantine.
 - On Linux, a change to `mtime` or `ctime` triggers a SHA-256 comparison; only changed file contents are re-parsed.
-- Each refresh, claim sweep, query, and frontier update runs inside a single `IMMEDIATE` SQLite transaction. A failed request rolls back the transaction.
+- Each refresh, claim sweep, query, and frontier update runs inside a single `IMMEDIATE` SQLite transaction, which rolls back if the database or query step fails. However, `Engine::run` commits before Marain rendering, `--orth` validation, or CLI stdout writes ([`crates/leyline-core/src/db/mod.rs`](../crates/leyline-core/src/db/mod.rs), [`crates/leyline-cli/src/main.rs`](../crates/leyline-cli/src/main.rs)), so a later rendering or output failure leaves those database updates committed.
 
 ## Queries and MCP tools
 
-Pass `--task-id` on the CLI to isolate loop tracking and claim-check tracking (defaults to `cli`). MCP requires a non-empty `task_id` in every call. CLI options use dashes where MCP uses underscores.
+Pass `--task-id` on the CLI to isolate loop tracking (`query_frontier`) and record the anchoring `run_id` (checked when retrying an identical `anchor` call); defaults to `cli`. Claim IDs are database-wide primary keys ([`crates/leyline-core/src/schema.sql`](../crates/leyline-core/src/schema.sql)), and `claim-check --action verify` looks up claims by `claim_id` alone regardless of `--task-id` ([`crates/leyline-core/src/query.rs`](../crates/leyline-core/src/query.rs)). MCP requires a non-empty `task_id` in every call. CLI options use dashes where MCP uses underscores.
 
-A lookup miss returns `not_found` and `do_not_infer: true`. Loop detection signals (`ok`, `warn`, `halt`) are advisory; visiting a new node resets a task's repeat streak.
+A lookup miss returns `not_found` and `do_not_infer: true`. Note that `find` runs an AND-match body search over `nodes_body_fts` before its comment-masking relaxed-OR evidence gate ([`crates/leyline-core/src/query.rs`](../crates/leyline-core/src/query.rs)), so a multi-word query whose words all appear in a symbol's body (including comments or string literals) can still return a `match_kind: "body"` hit instead of `not_found`. Loop detection signals (`ok`, `warn`, `halt`) are advisory; visiting a new node resets a task's repeat streak.
 
 | MCP tool | CLI subcommand | Inputs and behavior |
 | --- | --- | --- |

@@ -4,7 +4,7 @@ This document covers hash-pinned claim verification (`claim-check`), integrating
 
 ## Hash-pinned claims (`claim-check`)
 
-Claims pin an assertion (`TRUE` or `FALSE`) to the live BLAKE3 hashes of an indexed symbol. When the code changes, Leyline marks affected claims stale (`UNKNOWN`) and reports newly invalidated IDs in `_meta.invalidated_claims` on subsequent queries.
+Claims pin a `TRUE` or `FALSE` verdict to selected BLAKE3 AST fingerprints of an indexed symbol rather than verifying the truth of prose notes or every textual edit. AST hashing skips extra syntax nodes (such as comments and formatting) and hashes documentation separately ([`crates/leyline-core/src/sigil.rs`](../crates/leyline-core/src/sigil.rs)), so only edits to the chosen tier invalidate a claim (`interface` claims survive body edits; `doc` claims survive implementation edits). When a tracked fingerprint changes, Leyline marks affected claims `UNKNOWN` and reports newly invalidated IDs in `_meta.invalidated_claims` on subsequent queries; syntax errors suspend claims as `DIRTY_SUSPENDED` until recovery or `--finalize` ([`crates/leyline-core/src/query.rs`](../crates/leyline-core/src/query.rs)).
 
 Example anchoring and verifying a claim against a symbol in this repository (requires `jq`):
 
@@ -44,7 +44,7 @@ The example files in [`integrations/summonr/`](../integrations/summonr) wire Ley
 - [`integrations/summonr/config.example`](../integrations/summonr/config.example) launches `leyline --root <repo> --db <graph.sqlite> mcp --verify-only`. Replace the placeholder paths with operator-owned paths and scope `--root` to code the agent may read.
 - `--verify-only` rejects attempts to anchor new claims. Keep any anchor-capable process separate and trusted on the same database.
 - The four sample rituals (`leyline-find.yaml`, `leyline-deps.yaml`, `leyline-read.yaml`, `leyline-claim-check.yaml`) each configure `requests: 0`, `tokens: 8192`, `tool_calls: 1`, and `time: 60s`. Summonr's model token accounting does not bound the byte size of a source read.
-- Grants are per read operation in Summonr (for example, `summonr allow leyline-find --from leyline --select leyline_find`).
+- Compile and inscribe the supplied ritual YAML files in Summonr first, then grant each its matching read operation (for example, `summonr allow leyline-find --from leyline --select leyline_find`). Summonr binds grants to the inscribed ritual's content hash and projects saved rituals through its MCP boundary.
 
 To require claim verification before a local held write in a Summonr build that supports Leyline petition checks, configure `petitions.leyline_claims` alongside the MCP reagent:
 
@@ -55,13 +55,14 @@ petitions:
       review-17: "crates/summonr-core/src/core/petitions.rs:Core::apply_held_write"
 ```
 
-The map is keyed by originating ritual, then `claim_id`, with each value naming the required symbol ID. The writing ritual must declare and hold a grant for `leyline.leyline_claim_check` when the write is held and at permit time. Missing access, malformed replies, `UNKNOWN`, and `DIRTY_SUSPENDED` mark the petition stale. Because this is a pre-dispatch check, external edits can still race dispatch.
+The map is keyed by originating ritual, then `claim_id`, with each value naming the required symbol ID. Select the relevant symbols explicitly; `petitions.leyline_claims` does not infer them from arbitrary write payloads (any automatic inference in Summonr is a separate opt-in setting). The writing ritual must declare and hold a grant for `leyline.leyline_claim_check` when the write is held and at permit time; the check runs again under the permit deadline using the intersected grants. Missing access, malformed replies, `UNKNOWN`, and `DIRTY_SUSPENDED` mark the petition stale. An unconfigured ritual retains normal Summonr behavior. Because this is a pre-dispatch check, external edits can still race dispatch. Building Leyline does not change any running Summonr service, owner configuration, or live grants.
 
 ## Scry integration
 
 With `scry-cli` from [Scry](https://github.com/cold-iced-tea/scry) on `PATH`, you can export git co-change history and ingest it into Leyline:
 
 ```sh
+mkdir -p ~/.cache/leyline
 scry-cli digest repo /path/to/repo --commits 60 > ~/.cache/leyline/digest.json
 target/debug/leyline --root /path/to/repo ingest-scry ~/.cache/leyline/digest.json
 ```
@@ -85,7 +86,7 @@ target/debug/leyline --root /path/to/repo ingest-scry ~/.cache/leyline/digest.js
 
 - **`writ-match`**: matches a diff's surface digest and `--threshold` paths/symbols against indexed prior owner rulings (`writs`, stored by default in `~/.cache/leyline/writs/<hash>.json`, override with `--writs`). Matches are capped at `64` (`MAX_WRIT_MATCHES` in [`crates/leyline-core/src/writ.rs`](../crates/leyline-core/src/writ.rs)).
 - **`strain`**: computes a rolling precursor stress score (`leyline-strain/1` JSON or canonical Marain `@strain` + `@tremor` frame) from near-miss `tremor` records stored in `~/.cache/leyline/tremors/<hash>.json` (override with `--tremors`). Observables are baseline-centered `(value - mu_0).max(0.0)` and clamped to `[0.0, 1.0]`. Window defaults to `20` and caps at `256` (`DEFAULT_STRAIN_WINDOW`, `MAX_STRAIN_WINDOW` in [`crates/leyline-core/src/strain.rs`](../crates/leyline-core/src/strain.rs)).
-- **`foil`**: synthesizes bounded AST-guided synthetic defect mutants (`leyline-foil/1` JSON or Marain frame, capped at `16` mutants via `MAX_FOIL_COUNT` in [`crates/leyline-core/src/foil.rs`](../crates/leyline-core/src/foil.rs)), each tagged with an unforgeable `@foil sim=true` simulation marker and `foil_digest`. Example on this repository:
+- **`foil`**: synthesizes bounded AST-guided synthetic defect mutants (`leyline-foil/1` JSON or Marain frame, capped at `16` mutants via `MAX_FOIL_COUNT` in [`crates/leyline-core/src/foil.rs`](../crates/leyline-core/src/foil.rs)), each labeled with `@foil sim=true` and a deterministic, unkeyed BLAKE3 `foil_digest` over its public fields (marking a simulation rather than proving cryptographic origin). Example on this repository (after `cargo build --locked` and `target/debug/leyline --root . index`):
 
   ```sh
   target/debug/leyline --root . --task-id foil-demo foil \

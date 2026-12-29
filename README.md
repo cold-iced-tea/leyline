@@ -8,20 +8,12 @@ Large software projects contain hundreds or thousands of files. When a person �
 
 Leyline solves both locally on your machine:
 
-- **Search and trace connections** without reading every file. Ask where a function lives, what calls it, or which tests cover it. If Leyline does not have a confident answer, it says "not found" rather than guessing.
-- **Check whether saved notes are still true.** A tool can pin a claim to a specific function's exact fingerprint; if that function changes later, Leyline flags the claim as out of date.
+- **Search and trace connections** without reading every file. Ask where a function lives, what calls it, or which tests cover it. When a search does not match well, Leyline tries to say "not found" instead of guessing ([lookup rules and limits](docs/cli-and-indexing.md)).
+- **Check whether saved fingerprints still match.** A tool can pin a note to a function's signature, body, or documentation fingerprint so Leyline flags it if that tracked part changes ([claim tiers and limits](docs/claims-and-integrations.md)).
 
 ## A small example
 
-Running Leyline on its own codebase (`leyline` is written in Rust) and asking what connects to `find_cycles` — the function that checks for circular imports:
-
-```sh
-target/debug/leyline --root . --task-id demo deps \
-  crates/leyline-core/src/graph.rs:find_cycles \
-  --direction in --format marain-1
-```
-
-Output:
+After indexing Leyline's own codebase (written in Rust), asking what connects to `find_cycles` — the function that checks for circular imports — produces:
 
 ```text
 @1.0 demo !
