@@ -33,7 +33,7 @@ Writ and tremor stores keep `@aspect` digests as text, and JSON `aspect` fields 
 
 In `marain-1` and `marain-v03`, compact output omits default `dur=durable` and `conf=exact` tokens, trims docstrings in `find` unless `--with-docs` or `--detail full` is passed, and caps `deps` at `8` peers per group (`DEFAULT_V03_MAX_PEERS` in [`crates/leyline-core/src/marain.rs`](../crates/leyline-core/src/marain.rs), configurable via `--max-peers` / `--limit`) with truncation markers. Legacy `marain` retains docstrings and uses `marain::limits::MAX_EDGES_PER_GROUP` as its default peer cap.
 
-In MCP mode without `--orth`, `leyline_find`, `leyline_deps`, and `leyline_read` default to `marain-1` (or `LEYLINE_MARAIN_FORMAT`) in `content[0].text` and also accept `"format": "json"` (returning JSON text in `content[0].text`), while preserving the original JSON in `structuredContent` and `_meta`. Under `--orth`, only `"marain-v03"` and `"marain-1"` are accepted and only `content[0].text` is emitted. Switching formats counts as the same query for loop tracking.
+In MCP mode without `--orth`, `leyline_find`, `leyline_deps`, and `leyline_read` default to `marain-1` (or `LEYLINE_MARAIN_FORMAT`) in `content[0].text` and also accept `"format": "json"` (returning JSON text in `content[0].text`), while returning the full JSON result in `structuredContent` and repeating its metadata in `_meta`. Under `--orth`, only `"marain-v03"` and `"marain-1"` are accepted and only `content[0].text` is emitted. Switching formats counts as the same query for loop tracking.
 
 Each Marain frame is a single complete unit: CLI stdout carries one frame plus a trailing newline, and MCP carries it inside one JSON string. Decode frames whole with `marain::decode`; do not split or stream them by line.
 
@@ -111,4 +111,4 @@ Output:
 - **`hearsay`** (`@hearsay`): unpinned secondary prose claim (rejected under `--orth`).
 - **`writ`**: indexed prior owner ruling matched by `leyline writ-match`.
 - **`tremor` / `strain`**: near-miss precursor tag on a passing run (`tremor`) aggregated into a rolling stress score (`strain`).
-- **`foil`**: AST-forged synthetic defect mutant labeled with `@foil sim=true` and a deterministic, unkeyed BLAKE3 `foil_digest`.
+- **`foil`**: AST-forged synthetic defect mutant marked as a simulation (`@foil ... sim=true` in `marain-v03`, positional `@foil` in `marain-1`, `"sim": true` in JSON) with a deterministic, unkeyed BLAKE3 `foil_digest`.
