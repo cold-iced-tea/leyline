@@ -109,3 +109,7 @@ Leyline is one piece of a small set of tools for working with code and AI agents
 - [Claims, integrations, and analysis commands](docs/claims-and-integrations.md) — `claim-check`, Summonr MCP and held-write petitions, Scry co-change ingestion, and `aspect` / `writ-match` / `strain` / `foil`.
 - [Verification and tests](docs/verification.md) — test suite, clippy, `graph-check`, incremental parity, Tier 1 oracles, and the `leyline <-> marain` contract gate.
 - [Changelog](CHANGELOG.md) — notable recent changes.
+
+## License
+
+Copyright 2026 Kash ([@cold-iced-tea](https://github.com/cold-iced-tea)). [Apache License 2.0](LICENSE).
