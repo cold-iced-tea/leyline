@@ -1,160 +1,119 @@
 # Leyline
 
-Leyline indexes Rust and Python on demand. The core crate owns parsing, hashing, SQLite and queries. The CLI exposes the same four queries over MCP stdio. Indexing and Scry ingestion are local maintenance commands.
+Leyline reads a software project and builds a local map of how its pieces connect: which functions and types exist, which parts call each other, and which tests check which code.
 
-## Quick start
+## What it is for
 
-Use Rust 1.89 or newer and a C compiler for bundled SQLite and the tree-sitter grammars. Run from the workspace directory.
+Large software projects contain hundreds or thousands of files. When a person — or an AI coding assistant — looks at a piece of code, two things go wrong often: it is hard to see what else in the project depends on it, and notes made earlier go out of date as soon as someone edits a file.
+
+Leyline solves both locally on your machine:
+
+- **Search and trace connections** without reading every file. Ask where a function lives, what calls it, or which tests cover it. If Leyline does not have a confident answer, it says "not found" rather than guessing.
+- **Check whether saved notes are still true.** A tool can pin a claim to a specific function's exact fingerprint; if that function changes later, Leyline flags the claim as out of date.
+
+## A small example
+
+Running Leyline on its own codebase (`leyline` is written in Rust) and asking what connects to `find_cycles` — the function that checks for circular imports:
+
+```sh
+target/debug/leyline --root . --task-id demo deps \
+  crates/leyline-core/src/graph.rs:find_cycles \
+  --direction in --format marain-1
+```
+
+Output:
+
+```text
+@1.0 demo !
+@ crates/leyline-core/src/graph.rs:find_cycles
+  <= CONTAINS
+    crates/leyline-core/src/graph.rs
+  <~ CALLS
+    crates/leyline-core/src/graph.rs:check source
+    crates/leyline-core/src/graph.rs:tests::iterative_find_cycles_handles_deep_chain_without_stack_overflow source
+  <~ TESTS
+    crates/leyline-core/src/graph.rs:tests::iterative_find_cycles_handles_deep_chain_without_stack_overflow guard
+```
+
+In plain English: `find_cycles` lives inside `graph.rs` (`CONTAINS`), is called by `check` and one test (`CALLS`), and is tested by that test (`TESTS`). The `<=` arrow marks a fact read directly from the file structure; `<~` marks a connection matched statically by name rather than a full compiler.
+
+## State today
+
+**Working, early-stage tool** (`0.1.0` in [`crates/leyline-cli/Cargo.toml`](crates/leyline-cli/Cargo.toml)).
+
+- It builds from source, indexes Rust and Python projects into a local SQLite database, and serves both a command-line tool and an MCP server.
+- It is built from source rather than distributed as a pre-built package.
+- It indexes Rust (`.rs`) and Python (`.py`) files only, using tree-sitter syntax parsing and static name matching rather than a full compiler, so some dynamic calls and indirect references are approximate or omitted.
+
+---
+
+## Install and first run
+
+Requires Rust `1.89` or newer ([`Cargo.toml`](Cargo.toml)) and a C compiler for bundled SQLite and the tree-sitter grammars.
+
+From the repository root:
 
 ```sh
 cargo build --locked
 bin=target/debug/leyline
-"$bin" --root ../summonr index
-"$bin" --root ../summonr find apply_held_write --detail fold
-"$bin" --root ../summonr read 'crates/summonr-core/src/core/petitions.rs:Core::apply_held_write' --include-imports
-"$bin" --root ../summonr deps 'crates/summonr-core/src/core/petitions.rs:Core::apply_held_write' --direction out --edge-kinds CALLS --format marain-v03
-"$bin" --root ../summonr mcp
 ```
 
-The default WAL database lives under `~/.cache/leyline`, keyed by canonical root. Pin `--db /absolute/path/graph.sqlite` for integrations. Keep that file private and outside the repository. A database belongs to one canonical root. Queries walk non-hidden, non-ignored UTF-8 .rs and .py files, skipping symlinks, build trees and common virtual environments. On Linux a change to mtime or ctime triggers SHA-256 comparison. Only changed contents are parsed. Each refresh, claim sweep, query and frontier update shares a single immediate transaction. A failed request rolls back the transaction.
-
-## Queries
-
-Pass `--task-id` to isolate loop tracking. MCP requires `task_id` in every call. CLI options use dashes where MCP uses underscores. A lookup miss returns `not_found` and `do_not_infer`. The loop action is advisory. A newly visited node resets the task's streak.
-
-| MCP tool | CLI | Inputs |
-| --- | --- | --- |
-| leyline_find | find QUERY | Optional kind, limit and detail (fold, preview, full). Full caps results at three. |
-| leyline_deps | deps SYMBOL | One hop, direction in/out/both and optional edge_kinds array (comma-separated on CLI). |
-| leyline_read | read SYMBOL | Optional include_imports. A quarantined symbol returns frozen hashes without source. |
-| leyline_claim_check | claim-check | Required action anchor/verify and claims array. Use --claims - to read JSON from stdin. |
-| — | aspect TARGETS | Compact surface digest (50–150 B Marain v0.3 `@aspect`) for file paths or unified diff (`-` for stdin). |
-| — | writ-match TARGETS | Match a diff's compact surface digest and thresholds against indexed prior owner rulings (`writ`s). |
-
-Files use the path as their ID. Other nodes use `path:scope::name`. Repeated definitions with the same name get occurrence suffixes. IDs survive line changes, though reordering duplicate definitions can change their identity. Imports store the source declaration. Static call and type resolution uses unique names, qualification and file locality. Method dispatch through objects, import aliases, macros that generate definitions, and ambiguous targets can leave gaps. TESTS describes direct static calls, so a missing TESTS edge cannot establish lack of coverage.
-
-BLAKE3 hashes separate the interface, implementation and documentation. Positional slots normalize simple Rust let bindings and Python assignments. Complex patterns, captures and Python dynamic scope lack complete compiler-level binding analysis. Tree-sitter reports syntax faults, not type errors. During malformed edits unresolved prior definitions in the affected file stay suspended until recovery. Run `index --finalize` or `claim-check --finalize` at the end of an edit stream to invalidate persistent faults.
-
-## Marain output
-
-The CLI defaults to JSON for existing scripts. Pass `--format` on `find`, `deps`, `read`, `writ-match`, `strain` or `foil` for compact text. The three Marain formats are:
-
-| Format | Output |
-|---|---|
-| `marain-1` | Marain-1 (`@1.0`, A6 "sigil rings"). **This is the default** wherever Leyline picks a Marain format itself: the `--orth` default for every command, and the MCP `format` default (with or without `--orth`). |
-| `marain-v03` | Explicit v0.3 (`@ok/0.3`) framing with `act=ASSERT|PETITION`, CPG roles, and optional `--ego` neighborhood views with `current-attention` cues. Its output is byte-identical to what it produced before Marain-1 became the default. |
-| `marain` | Legacy unversioned `@ok task=...` text for `find`/`deps`/`read`/`graph-check`. On `aspect` it is the compact `<= 150 B` `@aspect` line, the CLI default for `aspect` without `--orth`. On `writ-match`/`strain`/`foil` it is an alias for `marain-v03`. |
-
-**Deliberate exception: the standalone compact `@aspect` line stays v0.3.** `aspect` without `--format` and without `--orth` prints the v0.3 compact line `@aspect sig=[..] taint=[..] motif=[..]`, byte-identical to before, whatever `LEYLINE_MARAIN_FORMAT` says. Summonr and Scry store this line and compare it as a raw string, and `marain::decode` and `orth-check` read it as a headerless frame. The Marain-1 compact line (`@aspect [..] [..] [..]`) is a standalone line, not a frame, so emitting it by default would break both. This exception stays until Summonr and Scry compare decoded digests. `aspect --orth` still prints a whole frame in the default Marain format (`@1.0` unless `LEYLINE_MARAIN_FORMAT=marain-v03`).
-
-**Choosing v0.3 explicitly.** Use the `--format marain-v03` flag per command, or set `LEYLINE_MARAIN_FORMAT=marain-v03` in the environment to make v0.3 the default everywhere Leyline picks a Marain format (`--orth` and MCP). `LEYLINE_MARAIN_FORMAT` accepts `marain-1` (the default when unset) or `marain-v03`. Leyline reads the variable only when it needs a Marain default (an `--orth` command without `--format`, or `mcp`), and any other value fails closed there. JSON-only commands (`index`, `claim-check`, `ingest-scry`, `--format json`), commands with an explicit `--format`, and `aspect` without `--orth` never read it. Leyline has no config file, so this environment variable is the configuration setting. An explicit `--format` or MCP `"format"` always wins over it. Rollback is setting `LEYLINE_MARAIN_FORMAT=marain-v03` (or flipping the default back); there is no data step.
-
-Compact Marain output omits default `dur=durable` and `conf=exact` tokens, trims full docstrings in `find` unless `--with-docs` is passed, and caps `deps` at 8 peers per group (configurable via `--max-peers` / `--limit`) with explicit Marain truncation markers. The MCP tools return Marain text in `content[0].text`. Pass `"format": "marain-v03"` for v0.3 framing, `"format": "marain"` for the legacy text, or `"format": "json"` for JSON text. MCP preserves the original JSON in `structuredContent` and the complete `_meta` envelope, whatever the text format. Switching formats counts as the same query for loop tracking. Claim checks always emit JSON and do not accept a format option. Each Marain frame is one complete unit: CLI stdout carries one frame (plus a trailing newline), and MCP carries it inside one JSON string. Decode it whole with `marain::decode`; never split or stream it by line.
-
-Writ and tremor stores keep `@aspect` digests as text, and the JSON `aspect` field stays the v0.3 compact line. Marain-1 frames still carry a tremor's `aspect_digest` as the v0.3 line, because the marain grammar requires that canonical form for the field in both versions. `writ-match` and `strain` compare them as decoded `AspectDigest` values, never as strings, so stores holding v0.3 or Marain-1 `@aspect` lines keep exact matches across versions.
-
-Wave 3 Plain Engineering Twin glosses: `aspect` = compact surface digest (`@aspect`, `<= 150 B`), `tally` = hash-pinned primary evidence (`@tally`), `hearsay` = unpinned secondary prose claim (`@hearsay`), `writ` = indexed prior owner ruling (`leyline writ-match`).
+Index this repository and run the core queries against it:
 
 ```sh
-id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
-"$bin" --root ../summonr --task-id review find apply_held_write --limit 1 --format marain-v03
-"$bin" --root ../summonr deps "$id" --format marain-v03
-"$bin" --root ../summonr deps "$id" --format marain-v03 --ego
-"$bin" --root ../summonr read "$id" --include-imports --format marain-v03
+"$bin" --root . index
+"$bin" --root . --task-id demo find find_cycles --format marain-1
+"$bin" --root . --task-id demo deps crates/leyline-core/src/graph.rs:find_cycles --direction in --format marain-1
+"$bin" --root . --task-id demo read crates/leyline-core/src/lib.rs:stable_path_hash --format marain-1
+"$bin" --root . --task-id demo find "render quantum skybox" --format marain-1
 ```
 
-The header reports the task ID, file update count, invalidated claim IDs and loop action with hit count. A search might return
+Sample output from `index` and `read`:
+
+```json
+{"_meta":{"indexed_files_updated":38,"invalidated_claims":[],"loop_signal":{"action":"ok","hit_count":0,"near_duplicate_score":0.0,"repeated_exact":false},"quarantined_symbols":[],"task_id":"cli"},"edges":7638,"files":38,"nodes":893,"status":"ok"}
+```
 
 ```text
-@ok task=review updated=0 inv=[] quarantined=0 loop=ok(1)
-src/lib.rs:add [function L1-3] sig=095ad267 body=619caab0 :: pub fn add(x: u32) -> u32
+@1.0 demo !
+@sym crates/leyline-core/src/lib.rs:stable_path_hash [function L42-46]
+@src 256
+/// Deterministic cryptographic cache-key hash for a canonicalized path (32 lowercase hex chars).
+pub fn stable_path_hash(path: &Path) -> String {
+    let hex = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
+    hex.as_str()[..32].to_owned()
+}
 ```
 
-Fold omits the signature text. Full indents each source block under its match. Dependency arrows show direction, edge kind and confidence. Reads use `@sym`, optional `@imports` and `@src` sections. A miss emits `@not_found do_not_infer=true` with the quoted lookup. Quarantined reads and search matches show `@quarantined` with frozen hash prefixes or `-` if no valid hash exists.
-
-Marain shows eight-character hash prefixes. Use a JSON read for the full hashes required when anchoring a claim.
-
-## Claims
-
-This example uses jq to pin a claim to a live implementation.
-
-```sh
-id='crates/summonr-core/src/core/petitions.rs:Core::apply_held_write'
-"$bin" --root ../summonr read "$id" |
-  jq -e 'select(.status=="ok") | [{claim_id:"review-17",symbol_id,tier:"impl",expected_sig_hash:.signature_hash,expected_body_hash:.body_hash}]' |
-  "$bin" --root ../summonr --task-id review claim-check --action anchor --claims -
-"$bin" --root ../summonr --task-id review claim-check --action verify --claims '[{"claim_id":"review-17"}]'
-```
-
-Use a fresh unique claim ID for every new assertion. An anchor accepts status TRUE (default) or FALSE. The interface tier tracks signature changes. The impl tier tracks signature and body. The doc tier accepts expected_doc_hash and otherwise pins the current documentation. The ident tier requires bound_ident and tracks the name and signature. UNKNOWN is terminal. Verification accepts claim IDs alone or additional expected fields. Missing claims, mismatches and suspension fail closed with CLI exit 5. A fresh FALSE is a current negative assertion. The gate checks freshness, not logical truth. Each successful query reports newly invalidated IDs in _meta.invalidated_claims.
-
-## Summonr
-
-The files in [integrations/summonr](integrations/summonr) use the configured MCP reagent. Replace the absolute paths in config.example with paths owned by the operator. Scope the root to code the agent may read. The server runs with `mcp --verify-only` and rejects attempts to anchor. Only the trusted producer should use an anchor-capable process on the same database.
-
-The owner can compile and inscribe the supplied rituals and grant each its matching read operation. For example, `summonr allow leyline-find --from leyline --select leyline_find` grants the search operation. Summonr projects saved rituals through its MCP boundary. The examples set one tool call, no model requests and an 8192-token mana limit. Summonr's model token accounting does not bound the bytes of a source read.
-
-To require verification on a local held write, use a Summonr build containing the Leyline petition check. Add the following owner configuration alongside the MCP reagent.
-
-```yaml
-petitions:
-  leyline_claims:
-    my-write-ritual:
-      review-17: "crates/summonr-core/src/core/petitions.rs:Core::apply_held_write"
-```
-
-The map is keyed by originating ritual, then claim ID, with each value naming the required symbol. Select the relevant symbols explicitly. The gate does not infer them from arbitrary write payloads. The writing ritual must declare and have a grant for leyline.leyline_claim_check when the write is held and at permit time. The check runs again under the permit deadline using the intersected grants. Missing access, malformed replies, UNKNOWN and DIRTY_SUSPENDED mark the petition stale. An unconfigured ritual retains normal Summonr behavior. This is a pre-dispatch check. External edits can still race dispatch. No running service, owner configuration or live grants are changed by building Leyline.
-
-## Scry
-
-```sh
-scry-cli digest repo ../summonr --commits 60 > ~/.cache/leyline/digest.json # requires scry-cli on PATH
-"$bin" --root ../summonr ingest-scry ~/.cache/leyline/digest.json
-```
-
-Ingestion replaces the previous snapshot. It accepts co_change_ghost_arches and focused.file_co_changes with a, b and co_commits. File pairs link directly. Module pairs link representative file nodes in both directions, preferring entry files. Endpoints without indexed source remain in the snapshot for future resolution. Claim checks emit scry-trace/1 JSON suitable for `scry-cli digest trace FILE`. Suspension is represented as unknown truth with the original status retained on the node.
-
-## Precursor Telemetry, Cloister Boundary, and Inoculation
-
-- **`strain`** (rolling precursor stress score from near-miss `tremor` tags on passing runs):
-  `leyline --root <repo> strain <path-or-symbol> [--tremors <path>] [--window 20] [--format json|marain-1|marain-v03]`
-  emits `format: "leyline-strain/1"` (or a canonical Marain `@strain` + `@tremor` frame) computed from per-model baseline-centered observables `(value - mu_0).max(0.0)` strictly clamped to `[0.0, 1.0]`.
-- **`orth`** (strict bijective wire boundary):
-  pass `--orth` to any Marain command (default format `marain-1`, or `LEYLINE_MARAIN_FORMAT`) or run `leyline orth-check <file|->` to enforce canonical bijective Marain-1 or v0.3 wire payloads across cloister walls, failing closed with `E_ORTH_VIOLATION` (exit 1) on loose prose, unpinned `@hearsay`, duplicate attributes, or non-canonical re-encodings.
-- **`foil`** (AST-forged synthetic defect mutant carrying unforgeable simulation marker `@foil sim=true`):
-  `leyline --root <repo> foil <path-or-symbol> [--count 4] [--format json|marain-1|marain-v03]`
-  emits `format: "leyline-foil/1"` (capped at `<= 16` mutants) tagged with unforgeable `@foil sim=true` and `foil_digest`.
-
-## Verification
-
-```sh
-cargo test --locked -j 4 -- --test-threads=4
-cargo clippy --locked --all-targets -j 4 -- -D warnings
-cargo build --locked -j 4
-target/debug/leyline --root . graph-check --cycles --format marain
-python3 scripts/parity.py ../scry ../summonr
-python3 scripts/tier1_oracle.py --marain-dir ../marain --parity-target ../scry --parity-target ../summonr
-(cd ../summonr && cargo test --locked -p summonr-core --lib core::petition_tests)
-```
-
-`graph-check --cycles` resolves Rust and Python `IMPORTS` edges in the working tree and exits `1` on any directed module cycle (`ok: false`, `cycles: [...]`) or `0` when acyclic. `scripts/tier1_oracle.py` runs the fail-closed Tier 1 deterministic oracles (`marain` 10,000-case seeded round-trip + grammar, `leyline` contract matrix + parity) and emits a `leyline-tier1-oracle/1` JSON receipt.
-
-The parity script copies indexed sources to temporary directories, adds a caller and target, deletes and restores the target, and compares all nodes, identifier slots and edges including metadata against a clean build. It also checks WAL, foreign keys and FTS consistency. It excludes imported co-change data from both sides.
-
-### Marain main contract gate (Stage 5 pre-bump check)
-
-Before downstream Summonr or Scry bumps `leyline` or `marain`, Villard runs the `leyline <-> marain` main contract gate as the Stage 5 pre-bump check:
-
-```sh
-scripts/marain-main-contract.sh
-```
-
-The script resolves `marain` `origin/main` to a full SHA, builds `leyline` against it in an isolated scratch workspace under `~/.cache/agent-targets/alcuin-contract` without modifying the committed `marain` pin, and runs the codec/A6 (`@1.0`) round-trip suite, the 10,000-case seeded round-trip invariant, the Marain-1 default and `LEYLINE_MARAIN_FORMAT=marain-v03` checks, the headerless-UID v0.3 default check, and the `scry` + `summonr` parity check (`-j 4`, `--test-threads=4`).
-
-It exits `0` only when every gate passes and prints a single verdict line on stdout:
+And on a query with no confident match (`find "render quantum skybox"`):
 
 ```text
-MARAIN-MAIN-CONTRACT marain=<sha> pinned=<sha> result=pass
+@1.0 demo !
+@not_found "render quantum skybox"
 ```
 
-Require `result=pass` (exit `0`) before bumping, and record the `marain=<sha>` value it passed against in the bump notes or PR. Pass `--pinned` to check the committed `marain` pin, `--marain-rev <ref>` for a specific commit or ref, or `--marain-path <dir>` to test against a local `marain` checkout. The same gate runs automatically in GitHub Actions (`marain-main-contract`) on pull requests, manual dispatch, and a daily schedule.
+To expose the same queries to an AI client over MCP stdio:
+
+```sh
+"$bin" --root . mcp
+```
+
+By default, Leyline stores its SQLite WAL index under `~/.cache/leyline/<hash>.sqlite`, keyed by the canonical repository root ([`crates/leyline-cli/src/main.rs`](crates/leyline-cli/src/main.rs)). Pass `--db /absolute/path/graph.sqlite` to pin the database location for integrations.
+
+## How it fits with Kash's other projects
+
+Leyline is one piece of a small set of tools for working with code and AI agents:
+
+- **Leyline** (this repository): builds the live local symbol graph for Rust and Python and verifies hash-pinned claims against it.
+- **[Summonr](https://github.com/cold-iced-tea/summonr)**: runs AI workflows under explicit permissions. Summonr can invoke Leyline over MCP (`mcp --verify-only`) using the sample configs in [`integrations/summonr/`](integrations/summonr) and check anchored claims before allowing held writes.
+- **[Scry](https://github.com/cold-iced-tea/scry)**: 3D/4D visualization engine for codebases, proofs, and traces. Leyline can ingest git co-change digests from `scry-cli` (`ingest-scry`) and emits `scry-trace/1` JSON from `claim-check`.
+- **[Marain](https://github.com/cold-iced-tea/marain)**: compact, reversible wire grammar used by Leyline's `--format marain-1` (default for MCP and `--orth`), `--format marain-v03`, and `orth-check`.
+- **[Cybernetics Lab](https://github.com/cold-iced-tea/cybernetics-lab)**: benchmarks, assays, and lab notebooks evaluating Summonr, Scry, and Leyline.
+
+## Deeper documentation
+
+- [CLI, MCP tools, and indexing details](docs/cli-and-indexing.md) — all subcommands, symbol IDs, hashing, quarantine behavior, and static-resolution limits.
+- [Marain and wire formats](docs/marain-and-wire-formats.md) — `marain-1`, `marain-v03`, legacy `marain`, `LEYLINE_MARAIN_FORMAT`, the compact `@aspect` exception, and `--orth` / `orth-check`.
+- [Claims, integrations, and analysis commands](docs/claims-and-integrations.md) — `claim-check`, Summonr MCP and held-write petitions, Scry co-change ingestion, and `aspect` / `writ-match` / `strain` / `foil`.
+- [Verification and tests](docs/verification.md) — test suite, clippy, `graph-check`, incremental parity, Tier 1 oracles, and the `leyline <-> marain` contract gate.
+- [Changelog](CHANGELOG.md) — notable recent changes.
